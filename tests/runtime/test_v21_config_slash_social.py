@@ -1401,6 +1401,8 @@ async def test_slash_engine_status_help_skills_jobs_reminders_and_compact(
                 {
                     "id": "rem_1",
                     "status": "active",
+                    "channel": "clawchat_dm",
+                    "channel_id": "dm-owner",
                     "content": "晚上提醒喝水",
                     "next_run_at": 12345,
                 }
@@ -1505,7 +1507,12 @@ async def test_slash_engine_status_help_skills_jobs_reminders_and_compact(
         assert "rem_1" in reminders_list["message"]
         assert "晚上提醒喝水" in reminders_list["message"]
         reminder_cancel = await engine.execute(
-            "xiaohe", "/reminders cancel rem_1"
+            "xiaohe",
+            "/reminders cancel rem_1",
+            user_id="owner",
+            user_role="user",
+            convId="dm-owner",
+            conversationType="direct",
         )
         assert reminder_cancel["ok"] is True
         assert actor.reminder_scheduler.cancelled == ["rem_1"]

@@ -28,6 +28,7 @@ _ENV_PATTERN = re.compile(
     r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}"
 )
 _BOT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_HHMM_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _MAX_ENV_EXPANSION_DEPTH = 10
 
 DEFAULT_BOTS_CONFIG_PATH = "bots.yaml"
@@ -95,16 +96,41 @@ class HeartbeatConfig:
 
     def __post_init__(self) -> None:
         self.enabled = bool(self.enabled)
-        self.min_interval_minutes = max(0, int(self.min_interval_minutes))
-        self.max_interval_minutes = max(0, int(self.max_interval_minutes))
-        self.quiet_hours_start = str(self.quiet_hours_start or "23:30")
-        self.quiet_hours_end = str(self.quiet_hours_end or "08:00")
-        self.max_daily_proactive_posts = max(
-            0, int(self.max_daily_proactive_posts)
-        )
-        self.max_daily_proactive_dms = max(
-            0, int(self.max_daily_proactive_dms)
-        )
+        try:
+            min_interval = int(self.min_interval_minutes)
+            max_interval = int(self.max_interval_minutes)
+            daily_posts = int(self.max_daily_proactive_posts)
+            daily_dms = int(self.max_daily_proactive_dms)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "heartbeat intervals and daily limits must be integers"
+            ) from exc
+        if min_interval < 1:
+            raise ValueError("min_interval_minutes must be >= 1")
+        if max_interval < min_interval:
+            raise ValueError(
+                "max_interval_minutes must be >= min_interval_minutes"
+            )
+        if daily_posts < 0:
+            raise ValueError(
+                "max_daily_proactive_posts must be >= 0"
+            )
+        if daily_dms < 0:
+            raise ValueError("max_daily_proactive_dms must be >= 0")
+        start = str(self.quiet_hours_start or "23:30").strip()
+        end = str(self.quiet_hours_end or "08:00").strip()
+        if not _HHMM_PATTERN.fullmatch(start) or not _HHMM_PATTERN.fullmatch(
+            end
+        ):
+            raise ValueError(
+                "quiet_hours_start and quiet_hours_end must be HH:MM"
+            )
+        self.min_interval_minutes = min_interval
+        self.max_interval_minutes = max_interval
+        self.quiet_hours_start = start
+        self.quiet_hours_end = end
+        self.max_daily_proactive_posts = daily_posts
+        self.max_daily_proactive_dms = daily_dms
 
 
 def load_dotenv_if_present(path: Path | str | None = None) -> bool:

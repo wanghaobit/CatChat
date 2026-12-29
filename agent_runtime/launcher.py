@@ -1449,6 +1449,21 @@ def _handle_update(home: Path, args: Sequence[str]) -> int:
         )
         return 1
 
+    if not options["check"]:
+        head_ref = _git(home, "symbolic-ref", "-q", "HEAD")
+        if head_ref.returncode != 0 or not head_ref.stdout.strip():
+            print(
+                "错误：当前仓库处于 detached HEAD（游离 HEAD）状态，"
+                "无法安全执行 catchat update。",
+                file=sys.stderr,
+            )
+            print(
+                "请先执行 git checkout main（或目标分支）后再重新运行 "
+                "catchat update。",
+                file=sys.stderr,
+            )
+            return 1
+
     remote = options["remote"]
     if not remote:
         origin = _git(home, "remote", "get-url", "origin")

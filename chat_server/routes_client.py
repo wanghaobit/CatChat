@@ -317,7 +317,11 @@ async def update_me(
         user = updated
         await broadcast_user_updated(hub, user)
         new_timezone = str(user.get("timezone") or "")
-        if "timezone" in updates and new_timezone != previous_timezone:
+        if (
+            "timezone" in updates
+            and new_timezone != previous_timezone
+            and user.get("role") == "admin"
+        ):
             try:
                 await bridge.sync_timezone(new_timezone)
             except Exception as exc:  # noqa: BLE001 - best effort

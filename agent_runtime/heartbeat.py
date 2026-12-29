@@ -847,8 +847,8 @@ class IdleHeartbeatEngine:
             elif dm_target is None:
                 gate_reason = "no_dm_channel"
         elif action == "browse_feed":
-            threshold = max(50, 100 - feed_threshold)
-            if impulse < threshold and impulse < 55:
+            threshold = max(55, feed_threshold)
+            if impulse < threshold:
                 gate_reason = "impulse_below_threshold"
         if gate_reason is not None:
             self._audit(

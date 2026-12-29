@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from collections.abc import Mapping
@@ -30,6 +31,8 @@ logger = logging.getLogger("agent_runtime.runtime_overrides")
 
 OVERRIDES_FILENAME = "_runtime_overrides.json"
 UNSET = object()
+_MIN_CONTEXT_WINDOW_TOKENS = 4096
+_HHMM_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 _SOCIAL_FIELDS = (
     "group_reply_threshold",
@@ -342,9 +345,33 @@ def _merge_heartbeat(
         field: getattr(existing, field) for field in _HEARTBEAT_FIELDS
     }
     for key, value in _normalize_heartbeat_raw(raw).items():
-        if value is not None:
+        if value is None:
+            continue
+        if key in {"quiet_hours_start", "quiet_hours_end"}:
+            text = str(value).strip()
+            if not _HHMM_PATTERN.fullmatch(text):
+                raise ValueError(f"{key} must be HH:MM")
+            values[key] = text
+        else:
             values[key] = value
     return HeartbeatConfig(**values)
+
+
+def _validate_context_window_tokens(raw: Any) -> None:
+    normalized = _normalize_llm_raw(raw)
+    value = normalized.get("context_window_tokens")
+    if value is None:
+        return
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "context_window_tokens must be an integer"
+        ) from exc
+    if tokens < _MIN_CONTEXT_WINDOW_TOKENS:
+        raise ValueError(
+            f"context_window_tokens must be >= {_MIN_CONTEXT_WINDOW_TOKENS}"
+        )
 
 
 def _canonical_overrides(raw: Any) -> dict[str, Any]:
@@ -823,6 +850,12 @@ async def update_global_runtime_config(
         ),
         None,
     )
+    if default_key is not None:
+        preview_default = body.get(default_key)
+        if isinstance(preview_default, (Mapping, LlmConfig)):
+            _validate_context_window_tokens(
+                _normalize_llm_raw(preview_default)
+            )
     if timezone_present:
         raw_tz = body.get("timezone")
         tz = validate_timezone(
@@ -855,6 +888,7 @@ async def update_global_runtime_config(
             if not isinstance(raw_default, (Mapping, LlmConfig)):
                 raise ValueError("defaultLlm must be an object")
             incoming_default = _normalize_llm_raw(raw_default)
+            _validate_context_window_tokens(incoming_default)
             old_provider = str(
                 config.defaults.llm.provider or ""
             ).strip()
@@ -937,6 +971,8 @@ async def update_bot_runtime_config(
         else None
     )
     llm_raw = _pick(body, "llmOverride", "llm_override", "llm")
+    if isinstance(llm_raw, Mapping):
+        _validate_context_window_tokens(llm_raw)
     if use_custom is not None:
         bot.use_custom_llm = bool(use_custom)
         if not bot.use_custom_llm:

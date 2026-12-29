@@ -69,6 +69,63 @@ def _event_attr(event: Any, name: str, default: Any = None) -> Any:
     return getattr(event, name, default)
 
 
+def _event_type_from_meta(meta: Mapping[str, Any]) -> str:
+    return str(meta.get("event_type") or meta.get("event") or "")
+
+
+def _is_reminder_meta(meta: Mapping[str, Any]) -> bool:
+    event_type = _event_type_from_meta(meta)
+    if event_type == "reminder.due":
+        return True
+    return bool(
+        meta.get("reminder_id")
+        and not meta.get("job_id")
+        and not event_type.startswith("heartbeat.")
+    )
+
+
+def _job_event_type_from_meta(meta: Mapping[str, Any]) -> str | None:
+    event_type = _event_type_from_meta(meta)
+    if event_type in {"job.completed", "job.failed"}:
+        return event_type
+    if meta.get("job_id") and not event_type.startswith("heartbeat."):
+        job_status = str(meta.get("status") or "").lower()
+        if job_status == "completed":
+            return "job.completed"
+        if job_status in {"failed", "timed_out"}:
+            return "job.failed"
+    return None
+
+
+def _special_batch_event_info(batch: list[Any]) -> dict[str, Any]:
+    reminder_present = False
+    job_event_type: str | None = None
+    reminder_metas: list[dict[str, Any]] = []
+    job_metas: list[dict[str, Any]] = []
+    special_metas: list[dict[str, Any]] = []
+    for event in batch:
+        meta = _event_meta(event)
+        is_reminder = _is_reminder_meta(meta)
+        job_type = _job_event_type_from_meta(meta)
+        if is_reminder:
+            reminder_present = True
+            reminder_metas.append(meta)
+            special_metas.append(meta)
+        if job_type is not None:
+            job_event_type = job_type
+            job_metas.append(meta)
+            if not is_reminder:
+                special_metas.append(meta)
+    return {
+        "reminder_present": reminder_present,
+        "job_event_type": job_event_type,
+        "reminder_metas": reminder_metas,
+        "job_metas": job_metas,
+        "special_metas": special_metas,
+        "directive_meta": special_metas[-1] if special_metas else None,
+    }
+
+
 class BotActor:
     """Strictly serial per-bot executor shared by CLI, DM, groups and feed."""
 
@@ -950,9 +1007,7 @@ class BotActor:
                 index_map[index] = str(external_id)
                 latest_trigger_msg_id = str(external_id)
         latest_meta = _event_meta(batch[-1]) if batch else {}
-        latest_event_type = str(
-            latest_meta.get("event_type") or latest_meta.get("event") or ""
-        )
+        latest_event_type = _event_type_from_meta(latest_meta)
         heartbeat_action = latest_meta.get("heartbeat_action")
         if not heartbeat_action and latest_event_type.startswith(
             "heartbeat."
@@ -964,18 +1019,9 @@ class BotActor:
             "proactive_dm",
         }:
             heartbeat_action = None
-        reminder_present = latest_event_type == "reminder.due" or bool(
-            latest_meta.get("reminder_id") and not latest_meta.get("job_id")
-        )
-        job_event_type: str | None = None
-        if latest_event_type in {"job.completed", "job.failed"}:
-            job_event_type = latest_event_type
-        elif latest_meta.get("job_id"):
-            job_status = str(latest_meta.get("status") or "").lower()
-            if job_status == "completed":
-                job_event_type = "job.completed"
-            elif job_status in {"failed", "timed_out"}:
-                job_event_type = "job.failed"
+        special_event_info = _special_batch_event_info(batch)
+        reminder_present = bool(special_event_info["reminder_present"])
+        job_event_type: str | None = special_event_info["job_event_type"]
         base_mandatory = (
             channel_type in {"cli", "clawchat_dm"}
             or any(bool(_event_attr(event, "was_mentioned", False)) for event in batch)
@@ -987,16 +1033,16 @@ class BotActor:
                 for event in batch
             )
         )
-        if heartbeat_action is not None:
-            mandatory_reply = False
-        elif reminder_present or job_event_type is not None:
+        if reminder_present or job_event_type is not None:
             mandatory_reply = True
+        elif heartbeat_action is not None:
+            mandatory_reply = False
         else:
             mandatory_reply = base_mandatory
         bypass_triage = bool(
-            heartbeat_action is not None
-            or reminder_present
+            reminder_present
             or job_event_type is not None
+            or heartbeat_action is not None
         )
         autonomy_enabled = True
         for event in batch:
@@ -1335,6 +1381,7 @@ class BotActor:
         mandatory_reply: bool,
         social_context: dict[str, Any],
         latest_meta: dict[str, Any],
+        special_metas: list[dict[str, Any]] | None = None,
     ) -> str:
         bots_since = social_context.get("bots_since_last_user", 0)
         try:
@@ -1407,31 +1454,33 @@ class BotActor:
                 "请调用 send_reply 发一条自然轻松的私聊问候或分享；"
                 "如果觉得无需打扰，请调用 stay_silent(reason)。"
             )
-        if event_type == "reminder.due" or (
-            latest_meta.get("reminder_id")
-            and not latest_meta.get("job_id")
-            and not event_type.startswith("heartbeat.")
-        ):
+        directive_metas = (
+            list(special_metas)
+            if special_metas is not None
+            else [latest_meta]
+        )
+        reminder_meta = next(
+            (meta for meta in directive_metas if _is_reminder_meta(meta)),
+            None,
+        )
+        if reminder_meta is not None:
             rendered += (
                 "\n[定时提醒到期] 这是用户之前托付的提醒。请用你自己的自然口吻，"
                 "在原渠道发一条提醒用户的消息（调用 send_reply），"
                 "把提醒内容自然表达出来，不要机械复读系统文案。"
             )
-        if event_type in {"job.completed", "job.failed"} or (
-            latest_meta.get("job_id")
-            and str(latest_meta.get("status") or "") in {
-                "completed",
-                "failed",
-                "timed_out",
-            }
-            and not event_type.startswith("heartbeat.")
-        ):
-            job_id = latest_meta.get("job_id")
-            title = latest_meta.get("title")
-            status = latest_meta.get("status")
-            exit_code = latest_meta.get("exit_code")
+        job_meta = None
+        for meta in reversed(directive_metas):
+            if _job_event_type_from_meta(meta) is not None:
+                job_meta = meta
+                break
+        if job_meta is not None:
+            job_id = job_meta.get("job_id")
+            title = job_meta.get("title")
+            status = job_meta.get("status")
+            exit_code = job_meta.get("exit_code")
             output_tail = str(
-                latest_meta.get("output_tail") or ""
+                job_meta.get("output_tail") or ""
             )[:600]
             rendered += (
                 f"\n[后台任务结果] job_id={job_id} | title={title} | "
@@ -1486,14 +1535,22 @@ class BotActor:
                     )
         try:
             latest_meta = _event_meta(batch[-1]) if batch else {}
-            directive = self._render_turn_directive(
-                channel_type=ctx.channel_type,
-                channel_label=ctx.channel_label,
-                trigger=trigger,
-                mandatory_reply=ctx.mandatory_reply,
-                social_context=ctx.social_context,
-                latest_meta=latest_meta,
+            special_info = _special_batch_event_info(batch)
+            special_metas = list(special_info["special_metas"])
+            directive_meta = (
+                special_metas[-1] if special_metas else latest_meta
             )
+            directive_kwargs: dict[str, Any] = {
+                "channel_type": ctx.channel_type,
+                "channel_label": ctx.channel_label,
+                "trigger": trigger,
+                "mandatory_reply": ctx.mandatory_reply,
+                "social_context": ctx.social_context,
+                "latest_meta": directive_meta,
+            }
+            if special_metas:
+                directive_kwargs["special_metas"] = special_metas
+            directive = self._render_turn_directive(**directive_kwargs)
             running_jobs = await self._running_jobs_snapshot()
             social = getattr(self.bot_config, "social", None)
             try:

@@ -1381,8 +1381,8 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
         assert dm_cap["executed"] is False
         assert dm_cap.get("gate_reason") == "daily_dm_limit"
 
-        # browse_feed threshold / impulse gate.
-        browse_llm = ActionLLM("browse_feed", impulse=58)
+        # browse_feed threshold / impulse gate (threshold=max(55, 60)=60).
+        browse_llm = ActionLLM("browse_feed", impulse=62)
         engine._llm_override = browse_llm
         bot.social = SocialDriveConfig(
             feed_reply_threshold=60,

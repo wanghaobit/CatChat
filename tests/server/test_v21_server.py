@@ -464,6 +464,7 @@ def test_upload_probes_and_returns_image_dimensions(
 def test_update_me_timezone_validation_broadcast_and_sync(
     client: TestClient,
     make_user: Any,
+    admin_headers: dict[str, str],
     bridge: FakeBridge,
 ) -> None:
     user = make_user("tz-user")
@@ -490,23 +491,25 @@ def test_update_me_timezone_validation_broadcast_and_sync(
         assert valid.status_code == 200
         assert valid.json()["user"]["timezone"] == "Asia/Shanghai"
         assert valid.json()["user"]["displayName"] == "时区用户"
-        assert bridge.sync_calls == ["Asia/Shanghai"]
+        # Ordinary users persist personal timezone without overriding global
+        # runtime timezone.
+        assert bridge.sync_calls == []
         event = _recv_type(ws, "user.updated")
         assert event["user"]["id"] == user["user"]["id"]
         assert event["user"]["timezone"] == "Asia/Shanghai"
         assert event["user"]["displayName"] == "时区用户"
 
-        # Unchanged timezone must not trigger runtime sync again.
+        # Unchanged timezone must not trigger runtime sync.
         same = client.put(
             "/api/me",
             headers=user["headers"],
             json={"bio": "新签名", "timezone": "Asia/Shanghai"},
         )
         assert same.status_code == 200
-        assert bridge.sync_calls == ["Asia/Shanghai"]
+        assert bridge.sync_calls == []
         _recv_type(ws, "user.updated")
 
-        # Runtime sync failure is best-effort and must not block the update.
+        # Even if bridge sync would fail, normal user updates are isolated.
         bridge.sync_should_raise = True
         best_effort = client.put(
             "/api/me",
@@ -515,10 +518,10 @@ def test_update_me_timezone_validation_broadcast_and_sync(
         )
         assert best_effort.status_code == 200
         assert best_effort.json()["user"]["timezone"] == "America/New_York"
-        assert bridge.sync_calls[-1] == "America/New_York"
+        assert bridge.sync_calls == []
         _recv_type(ws, "user.updated")
 
-        # Clearing timezone to empty string is allowed and synced.
+        # Clearing personal timezone is allowed without touching runtime.
         cleared = client.put(
             "/api/me",
             headers=user["headers"],
@@ -526,8 +529,79 @@ def test_update_me_timezone_validation_broadcast_and_sync(
         )
         assert cleared.status_code == 200
         assert cleared.json()["user"]["timezone"] == ""
-        assert bridge.sync_calls[-1] == ""
+        assert bridge.sync_calls == []
         _recv_type(ws, "user.updated")
+
+    # Admin timezone changes still best-effort sync the global runtime zone.
+    bridge.sync_should_raise = False
+    admin_update = client.put(
+        "/api/me",
+        headers=admin_headers,
+        json={"timezone": "Asia/Tokyo"},
+    )
+    assert admin_update.status_code == 200
+    assert admin_update.json()["user"]["timezone"] == "Asia/Tokyo"
+    assert bridge.sync_calls == ["Asia/Tokyo"]
+
+    bridge.sync_should_raise = True
+    admin_best_effort = client.put(
+        "/api/me",
+        headers=admin_headers,
+        json={"timezone": "America/New_York"},
+    )
+    assert admin_best_effort.status_code == 200
+    assert admin_best_effort.json()["user"]["timezone"] == "America/New_York"
+    assert bridge.sync_calls == ["Asia/Tokyo", "America/New_York"]
+
+    bridge.sync_should_raise = False
+    admin_cleared = client.put(
+        "/api/me",
+        headers=admin_headers,
+        json={"timezone": ""},
+    )
+    assert admin_cleared.status_code == 200
+    assert admin_cleared.json()["user"]["timezone"] == ""
+    assert bridge.sync_calls == [
+        "Asia/Tokyo",
+        "America/New_York",
+        "",
+    ]
+
+
+def test_round2_timezone_update_only_admin_syncs_runtime(
+    client: TestClient,
+    make_user: Any,
+    admin_headers: dict[str, str],
+    bridge: FakeBridge,
+) -> None:
+    normal = make_user("tz-round2-normal")
+    regular_change = client.put(
+        "/api/me",
+        headers=normal["headers"],
+        json={"timezone": "Europe/London"},
+    )
+    assert regular_change.status_code == 200
+    assert regular_change.json()["user"]["timezone"] == "Europe/London"
+    assert bridge.sync_calls == []
+
+    admin_change = client.put(
+        "/api/me",
+        headers=admin_headers,
+        json={"timezone": "Asia/Shanghai"},
+    )
+    assert admin_change.status_code == 200
+    assert admin_change.json()["user"]["timezone"] == "Asia/Shanghai"
+    assert bridge.sync_calls == ["Asia/Shanghai"]
+
+    # A later ordinary-user change still never overrides global runtime.
+    regular_again = client.put(
+        "/api/me",
+        headers=normal["headers"],
+        json={"timezone": "Asia/Tokyo"},
+    )
+    assert regular_again.status_code == 200
+    assert regular_again.json()["user"]["timezone"] == "Asia/Tokyo"
+    assert bridge.sync_calls == ["Asia/Shanghai"]
 
 
 # ---------------------------------------------------------------------------

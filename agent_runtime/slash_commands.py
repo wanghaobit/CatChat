@@ -525,6 +525,43 @@ class SlashCommandEngine:
             ]
         return items
 
+    async def _find_reminder_for_cancel(
+        self,
+        actor: Any,
+        scheduler: Any,
+        reminder_id: str,
+    ) -> dict[str, Any] | None:
+        if scheduler is not None:
+            getter = getattr(scheduler, "get_reminder", None)
+            if callable(getter):
+                try:
+                    result = getter(reminder_id)
+                    result = await _maybe_await(result)
+                except Exception:  # noqa: BLE001 - best effort
+                    result = None
+                if isinstance(result, Mapping):
+                    return dict(result)
+        store = getattr(actor, "store", None) if actor is not None else None
+        if store is not None:
+            store_getter = getattr(store, "get_reminder", None)
+            if callable(store_getter):
+                try:
+                    result = store_getter(reminder_id)
+                    result = await _maybe_await(result)
+                except Exception:  # noqa: BLE001 - best effort
+                    result = None
+                if isinstance(result, Mapping):
+                    return dict(result)
+        for item in await self._actor_reminders(actor, include_inactive=True):
+            item_id = (
+                item.get("id")
+                or item.get("reminder_id")
+                or item.get("reminderId")
+            )
+            if str(item_id) == str(reminder_id):
+                return item
+        return None
+
     async def _cmd_status(
         self, command: str, bot_id: str | None, actor: Any
     ) -> dict[str, Any]:
@@ -1352,7 +1389,6 @@ class SlashCommandEngine:
         actor: Any,
         context: dict[str, Any],
     ) -> dict[str, Any]:
-        del context
         scheduler = (
             getattr(actor, "reminder_scheduler", None) if actor else None
         )
@@ -1377,6 +1413,38 @@ class SlashCommandEngine:
                     actor=actor,
                 )
             reminder_id = args[1].strip()
+            reminder = await self._find_reminder_for_cancel(
+                actor, scheduler, reminder_id
+            )
+            user_role = str(
+                context.get("user_role") or "user"
+            ).strip().lower()
+            conv_id = str(context.get("conv_id") or "").strip()
+            conv_type = str(
+                context.get("conversation_type") or ""
+            ).strip().lower()
+            if user_role != "admin":
+                reminder_channel_id = ""
+                if isinstance(reminder, Mapping):
+                    reminder_channel_id = str(
+                        reminder.get("channel_id")
+                        or reminder.get("channelId")
+                        or ""
+                    ).strip()
+                allowed = (
+                    conv_type == "direct"
+                    and bool(conv_id)
+                    and reminder_channel_id == conv_id
+                )
+                if not allowed:
+                    return self._receipt(
+                        ok=False,
+                        command=command,
+                        title="无权限",
+                        message="仅管理员或私聊本人可取消该提醒",
+                        bot_id=bot_id,
+                        actor=actor,
+                    )
             canceller = getattr(scheduler, "cancel_reminder", None)
             if not callable(canceller):
                 canceller = getattr(scheduler, "cancel", None)
