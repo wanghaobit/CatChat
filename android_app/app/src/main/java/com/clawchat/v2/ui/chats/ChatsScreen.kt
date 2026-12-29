@@ -1,0 +1,702 @@
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class
+)
+
+package com.clawchat.v2.ui.chats
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.clawchat.v2.AppContainer
+import com.clawchat.v2.data.local.BotEntity
+import com.clawchat.v2.data.local.ConversationEntity
+import com.clawchat.v2.data.local.MessageEntity
+import com.clawchat.v2.data.local.UserEntity
+import com.clawchat.v2.ui.common.FriendItem
+import com.clawchat.v2.ui.common.GroupAvatar
+import com.clawchat.v2.ui.common.MultiFriendSelectionList
+import com.clawchat.v2.ui.common.SingleFriendPickerDialog
+import com.clawchat.v2.ui.common.UserAvatar
+import com.clawchat.v2.ui.common.buildFriendItems
+import com.clawchat.v2.ui.common.conversationTitle
+import com.clawchat.v2.ui.common.formatChatTime
+import com.clawchat.v2.ui.common.formatRelativeTime
+import com.clawchat.v2.ui.common.formatUnreadCount
+import com.clawchat.v2.ui.common.friendKey
+import com.clawchat.v2.ui.common.otherDirectMember
+import com.clawchat.v2.ui.common.parseMembers
+import com.clawchat.v2.ui.common.showToast
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun ChatsScreen(
+    container: AppContainer,
+    onOpenChat: (String, String?) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val conversations by container.chatRepository.conversations.collectAsState(initial = emptyList())
+    val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
+    val users by container.chatRepository.users.collectAsState(initial = emptyList())
+    val currentUser = remember { container.prefs.currentUser() }
+    val currentUserId = currentUser?.id
+    val botMap = remember(bots) { bots.associateBy { it.id } }
+    val userMap = remember(users) { users.associateBy { it.id } }
+    val friends = remember(bots, users, currentUserId) {
+        buildFriendItems(bots, users, currentUserId)
+    }
+    val conversationsById = remember(conversations) { conversations.associateBy { it.id } }
+
+    var plusMenuExpanded by remember { mutableStateOf(false) }
+    var showDirectPicker by remember { mutableStateOf(false) }
+    var showGroupDialog by remember { mutableStateOf(false) }
+    var creatingConversation by remember { mutableStateOf(false) }
+    var menuConversation by remember { mutableStateOf<ConversationEntity?>(null) }
+
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<MessageEntity>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(searchQuery) {
+        val query = searchQuery.trim()
+        if (query.isEmpty()) {
+            searchResults = emptyList()
+            searching = false
+            return@LaunchedEffect
+        }
+        searching = true
+        delay(220)
+        searchResults = runCatching {
+            container.chatRepository.searchMessagesGlobal(query)
+        }.getOrDefault(emptyList())
+        searching = false
+    }
+
+    fun refreshConversations() {
+        if (refreshing) return
+        refreshing = true
+        scope.launch {
+            val result = runCatching {
+                container.chatRepository.refreshConversations()
+                container.chatRepository.refreshBotsAndUsers()
+            }
+            if (result.isFailure) {
+                showToast(context, "刷新失败，请检查网络连接")
+            }
+            refreshing = false
+        }
+    }
+
+    fun startDirectChat(friend: FriendItem) {
+        if (creatingConversation) return
+        creatingConversation = true
+        scope.launch {
+            try {
+                val conversation = container.chatRepository.openDirectConversation(
+                    userId = friend.id.takeIf { friend.type == "user" },
+                    botId = friend.id.takeIf { friend.type == "bot" }
+                )
+                showDirectPicker = false
+                onOpenChat(conversation.id, null)
+            } catch (error: Exception) {
+                showToast(context, "发起私聊失败：${error.message ?: "请检查网络"}")
+            } finally {
+                creatingConversation = false
+            }
+        }
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = "消息",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                actions = {
+                    Box {
+                        IconButton(onClick = { plusMenuExpanded = true }) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = "新建会话"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = plusMenuExpanded,
+                            onDismissRequest = { plusMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("发起私聊") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Person, contentDescription = null)
+                                },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    showDirectPicker = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("创建群聊") },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Group, contentDescription = null)
+                                },
+                                onClick = {
+                                    plusMenuExpanded = false
+                                    showGroupDialog = true
+                                }
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                placeholder = { Text("搜索聊天记录") },
+                leadingIcon = {
+                    Icon(Icons.Filled.Search, contentDescription = null)
+                },
+                trailingIcon = {
+                    if (searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Filled.Close, contentDescription = "清除搜索")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp)
+            )
+
+            if (searchQuery.isNotBlank()) {
+                if (searching && searchResults.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                    }
+                } else if (searchResults.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "没有找到相关聊天记录",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 12.dp,
+                            vertical = 4.dp
+                        )
+                    ) {
+                        items(
+                            items = searchResults,
+                            key = { it.clientNonce ?: it.id }
+                        ) { message ->
+                            val conversation = conversationsById[message.conversationId]
+                            val conversationName = conversation?.let {
+                                conversationTitle(it, currentUserId)
+                            } ?: "会话"
+                            SearchResultRow(
+                                message = message,
+                                conversationName = conversationName,
+                                onClick = {
+                                    onOpenChat(
+                                        message.conversationId,
+                                        message.serverId ?: message.id
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            } else {
+                PullToRefreshBox(
+                    isRefreshing = refreshing,
+                    onRefresh = { refreshConversations() },
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    if (conversations.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = Icons.Filled.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                    modifier = Modifier.size(52.dp)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = "还没有会话",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "点击右上角 + 找朋友聊聊吧",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(modifier = Modifier.fillMaxSize()) {
+                            items(
+                                items = conversations,
+                                key = { it.id }
+                            ) { conversation ->
+                                ConversationListItem(
+                                    conversation = conversation,
+                                    currentUserId = currentUserId,
+                                    botsById = botMap,
+                                    usersById = userMap,
+                                    onClick = { onOpenChat(conversation.id, null) },
+                                    onLongClick = { menuConversation = conversation }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showDirectPicker) {
+        SingleFriendPickerDialog(
+            title = "发起私聊",
+            friends = friends,
+            emptyHint = "还没有好友，请稍后刷新",
+            onDismiss = { if (!creatingConversation) showDirectPicker = false },
+            onSelect = { friend -> startDirectChat(friend) }
+        )
+    }
+
+    if (showGroupDialog) {
+        var groupTitle by remember { mutableStateOf("") }
+        var selectedKeys by remember { mutableStateOf(setOf<String>()) }
+        AlertDialog(
+            onDismissRequest = {
+                if (!creatingConversation) showGroupDialog = false
+            },
+            title = { Text("创建群聊") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = groupTitle,
+                        onValueChange = { groupTitle = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("群名称") },
+                        singleLine = true
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = "选择成员（好友与伙伴）",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    MultiFriendSelectionList(
+                        friends = friends,
+                        selectedKeys = selectedKeys,
+                        onToggle = { friend ->
+                            val key = friendKey(friend)
+                            selectedKeys = if (key in selectedKeys) {
+                                selectedKeys - key
+                            } else {
+                                selectedKeys + key
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !creatingConversation,
+                    onClick = {
+                        val title = groupTitle.trim()
+                        if (title.isEmpty()) {
+                            showToast(context, "请输入群名称")
+                        } else if (selectedKeys.isEmpty()) {
+                            showToast(context, "请至少选择一位成员")
+                        } else {
+                            val selected = friends.filter { friendKey(it) in selectedKeys }
+                            val userIds = selected.filter { it.type == "user" }.map { it.id }
+                            val botIds = selected.filter { it.type == "bot" }.map { it.id }
+                            creatingConversation = true
+                            scope.launch {
+                                try {
+                                    val conversation = container.chatRepository
+                                        .createGroupConversation(title, userIds, botIds)
+                                    showGroupDialog = false
+                                    onOpenChat(conversation.id, null)
+                                } catch (error: Exception) {
+                                    showToast(
+                                        context,
+                                        "创建群聊失败：${error.message ?: "请检查网络"}"
+                                    )
+                                } finally {
+                                    creatingConversation = false
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    if (creatingConversation) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text("创建")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !creatingConversation,
+                    onClick = { showGroupDialog = false }
+                ) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    menuConversation?.let { conversation ->
+        val displayTitle = remember(conversation.id, conversation.membersJson, currentUserId) {
+            conversationTitle(conversation, currentUserId)
+        }
+        AlertDialog(
+            onDismissRequest = { menuConversation = null },
+            title = { Text(displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column {
+                    TextButton(
+                        onClick = {
+                            val target = conversation
+                            menuConversation = null
+                            scope.launch {
+                                container.chatRepository.setConversationPinned(
+                                    target.id,
+                                    !target.isPinned
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (conversation.isPinned) "取消置顶" else "置顶会话",
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            val target = conversation
+                            menuConversation = null
+                            scope.launch {
+                                container.chatRepository.markConversationRead(target.id)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "标为已读",
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { menuConversation = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ConversationListItem(
+    conversation: ConversationEntity,
+    currentUserId: String?,
+    botsById: Map<String, BotEntity>,
+    usersById: Map<String, UserEntity>,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val isGroup = conversation.type == "group"
+    val members = remember(conversation.membersJson) {
+        parseMembers(conversation.membersJson)
+    }
+    val other = remember(conversation.membersJson, currentUserId, isGroup) {
+        if (isGroup) null else otherDirectMember(conversation, currentUserId)
+    }
+    val otherId = other?.profile?.id
+    val liveBot = otherId?.let { botsById[it] }
+    val liveUser = otherId?.let { usersById[it] }
+    val displayName = if (isGroup) {
+        conversation.title?.takeIf { it.isNotBlank() } ?: "群聊"
+    } else {
+        liveBot?.displayName?.takeIf { it.isNotBlank() }
+            ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
+            ?: other?.profile?.displayName?.takeIf { it.isNotBlank() }
+            ?: conversation.title?.takeIf { it.isNotBlank() }
+            ?: "私聊"
+    }
+    val avatarUrl = if (isGroup) {
+        conversation.avatarUrl
+    } else {
+        liveBot?.avatarUrl ?: liveUser?.avatarUrl ?: other?.profile?.avatarUrl
+    }
+    val online = if (isGroup) {
+        false
+    } else {
+        liveBot?.online ?: liveUser?.online ?: other?.profile?.online ?: false
+    }
+    val preview = conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: "暂无消息"
+    val timeText = formatRelativeTime(conversation.lastMessageAt ?: conversation.updatedAt)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                if (conversation.isPinned) {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                }
+            )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isGroup && avatarUrl.isNullOrBlank()) {
+                GroupAvatar(
+                    members = members,
+                    title = displayName,
+                    size = 50.dp
+                )
+            } else {
+                UserAvatar(
+                    url = avatarUrl,
+                    displayName = displayName,
+                    size = 50.dp,
+                    online = online
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (conversation.isPinned) {
+                        Icon(
+                            imageVector = Icons.Filled.PushPin,
+                            contentDescription = "置顶",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (timeText.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = timeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Spacer(Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (conversation.unreadCount > 0) {
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 20.dp, minHeight = 20.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.error)
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = formatUnreadCount(conversation.unreadCount),
+                                color = MaterialTheme.colorScheme.onError,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalDivider(
+            modifier = Modifier.padding(start = 76.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+        )
+    }
+}
+
+@Composable
+private fun SearchResultRow(
+    message: MessageEntity,
+    conversationName: String,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .combinedClickable(onClick = onClick, onLongClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            UserAvatar(
+                url = message.senderAvatarUrl,
+                displayName = message.senderName.ifBlank { "好友" },
+                size = 36.dp
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = message.senderName.ifBlank { "好友" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "· $conversationName",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = formatChatTime(message.createdAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = messagePreviewForSearch(message),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+private fun messagePreviewForSearch(message: MessageEntity): String {
+    val text = message.text?.trim().orEmpty()
+    return when {
+        text.isNotEmpty() -> text
+        message.messageType == "image" -> "[图片]"
+        message.messageType == "audio" -> "[语音]"
+        message.messageType == "file" -> "[文件]"
+        else -> "[消息]"
+    }
+}

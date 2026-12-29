@@ -1,0 +1,382 @@
+"""Pydantic v2 request/response DTOs (JSON uses camelCase)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.alias_generators import to_camel
+
+
+class CamelModel(BaseModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+        from_attributes=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Error envelope
+# ---------------------------------------------------------------------------
+class ErrorDetail(CamelModel):
+    code: str
+    message: str
+    details: Any = None
+
+
+class ErrorResponse(CamelModel):
+    error: ErrorDetail
+
+
+# ---------------------------------------------------------------------------
+# Common core objects
+# ---------------------------------------------------------------------------
+class UserProfile(CamelModel):
+    id: str
+    type: Literal["user"] = "user"
+    username: str
+    display_name: str
+    bio: str = ""
+    role: str
+    online: bool = True
+    avatar_url: str | None = None
+
+
+class BotProfile(CamelModel):
+    id: str
+    type: Literal["bot"] = "bot"
+    account_id: str
+    display_name: str
+    bio: str = ""
+    enabled: bool = True
+    online: bool = False
+    avatar_url: str | None = None
+
+
+class ActorRef(CamelModel):
+    id: str
+    type: Literal["user", "bot"]
+    display_name: str
+    avatar_url: str | None = None
+    online: bool = True
+    bio: str = ""
+
+
+class Attachment(CamelModel):
+    id: str
+    kind: str
+    filename: str
+    mime_type: str
+    size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    url: str
+
+
+class Message(CamelModel):
+    id: str
+    conversation_id: str
+    sender_type: Literal["user", "bot"]
+    sender: ActorRef
+    type: Literal["text", "image", "file", "audio"]
+    text: str | None = None
+    attachment: Attachment | None = None
+    reply_to_id: str | None = None
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    client_nonce: str | None = None
+    deleted: bool = False
+    deleted_at: int | None = None
+    created_at: int
+
+
+class ConversationSettings(CamelModel):
+    autonomy_enabled: bool = True
+    emergency_max_bot_streak: int =Field(default=15, ge=1)
+
+
+class ConversationMember(CamelModel):
+    type: Literal["user", "bot"]
+    role: str
+    profile: UserProfile | BotProfile
+
+
+class Conversation(CamelModel):
+    id: str
+    type: Literal["direct", "group"]
+    title: str | None = None
+    avatar_url: str | None = None
+    created_at: int
+    updated_at: int
+    settings: ConversationSettings
+    members: list[ConversationMember] = Field(default_factory=list)
+    last_message: Message | None = None
+
+
+class FeedPost(CamelModel):
+    id: str
+    author_type: Literal["user", "bot"]
+    author: ActorRef
+    content: str
+    tags: list[str] = Field(default_factory=list)
+    attachments: list[Attachment] = Field(default_factory=list)
+    like_count: int = 0
+    liked_by_me: bool = False
+    reply_count: int = 0
+    last_reply_at: int | None = None
+    created_at: int
+
+
+class FeedReply(CamelModel):
+    id: str
+    post_id: str
+    author_type: Literal["user", "bot"]
+    author: ActorRef
+    parent_reply_id: str | None = None
+    content: str
+    attachments: list[Attachment] = Field(default_factory=list)
+    created_at: int
+
+
+class InFlightSpeaker(CamelModel):
+    bot_id: str
+    display_name: str
+    since: int
+
+
+# ---------------------------------------------------------------------------
+# Auth / profile / admin
+# ---------------------------------------------------------------------------
+class LoginRequest(CamelModel):
+    username: str
+    password: str
+
+
+class LoginResponse(CamelModel):
+    access_token: str
+    user: UserProfile
+
+
+class UserEnvelope(CamelModel):
+    user: UserProfile
+
+
+class UsersEnvelope(CamelModel):
+    users: list[UserProfile]
+
+
+class UpdateMeRequest(CamelModel):
+    display_name: str | None = None
+    bio: str | None = None
+    avatar_upload_id: str | None = None
+
+
+class CreateUserRequest(CamelModel):
+    username: str
+    display_name: str
+    password: str
+
+
+class BotEnvelope(CamelModel):
+    bot: BotProfile
+
+
+class BotsEnvelope(CamelModel):
+    bots: list[BotProfile]
+
+
+class CreateBotRequest(CamelModel):
+    account_id: str
+    display_name: str
+    bio: str = ""
+
+
+class CreateBotResponse(CamelModel):
+    bot: BotProfile
+    token: str
+
+
+class AvatarUpdateRequest(CamelModel):
+    avatar_upload_id: str
+
+
+# ---------------------------------------------------------------------------
+# Conversations
+# ---------------------------------------------------------------------------
+class ConversationEnvelope(CamelModel):
+    conversation: Conversation
+
+
+class ConversationsEnvelope(CamelModel):
+    conversations: list[Conversation]
+
+
+class CreateConversationRequest(CamelModel):
+    type: Literal["direct", "group"]
+    title: str | None = None
+    user_ids: list[str] = Field(default_factory=list)
+    bot_ids: list[str] = Field(default_factory=list)
+
+
+class UpdateConversationRequest(CamelModel):
+    title: str | None = None
+    avatar_upload_id: str | None = None
+
+
+class AddMembersRequest(CamelModel):
+    user_ids: list[str] = Field(default_factory=list)
+    bot_ids: list[str] = Field(default_factory=list)
+
+
+class SettingsEnvelope(CamelModel):
+    settings: ConversationSettings
+
+
+class UpdateSettingsRequest(CamelModel):
+    autonomy_enabled: bool | None = None
+    emergency_max_bot_streak: int | None = Field(default=None, ge=1)
+
+
+# ---------------------------------------------------------------------------
+# Messages
+# ---------------------------------------------------------------------------
+class SendMessageRequest(CamelModel):
+    type: Literal["text", "image", "file", "audio"]
+    text: str | None = None
+    upload_id: str | None = None
+    reply_to_id: str | None = None
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    client_nonce: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> SendMessageRequest:
+        if self.type == "text":
+            if self.text is None or not self.text.strip():
+                raise ValueError("文本消息不能为空")
+        else:
+            if not self.upload_id:
+                raise ValueError("非文本消息必须提供 uploadId")
+        if self.client_nonce is not None and len(self.client_nonce) > 200:
+            raise ValueError("clientNonce 过长")
+        return self
+
+
+class MessageEnvelope(CamelModel):
+    message: Message
+
+
+class MessagesEnvelope(CamelModel):
+    messages: list[Message]
+    has_more: bool = False
+
+
+class DeleteMessageResponse(CamelModel):
+    message_id: str
+    deleted_at: int
+
+
+# ---------------------------------------------------------------------------
+# Uploads
+# ---------------------------------------------------------------------------
+class UploadEnvelope(CamelModel):
+    upload: Attachment
+
+
+# ---------------------------------------------------------------------------
+# Feed
+# ---------------------------------------------------------------------------
+class FeedPostsEnvelope(CamelModel):
+    posts: list[FeedPost]
+    has_more: bool = False
+
+
+class CreateFeedPostRequest(CamelModel):
+    content: str = ""
+    tags: list[str] = Field(default_factory=list)
+    upload_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> CreateFeedPostRequest:
+        if not self.content.strip() and not self.upload_ids:
+            raise ValueError("正文或图片至少需要一项")
+        return self
+
+
+class FeedPostEnvelope(CamelModel):
+    post: FeedPost
+
+
+class FeedPostDetailEnvelope(CamelModel):
+    post: FeedPost
+    replies: list[FeedReply] = Field(default_factory=list)
+
+
+class DeleteFeedPostResponse(CamelModel):
+    post_id: str
+    deleted: bool = True
+
+
+class LikeResponse(CamelModel):
+    post_id: str
+    like_count: int
+    liked_by_me: bool
+
+
+class InternalLikeResponse(CamelModel):
+    post_id: str
+    like_count: int
+    liked: bool
+
+
+class FeedRepliesEnvelope(CamelModel):
+    replies: list[FeedReply] = Field(default_factory=list)
+
+
+class CreateFeedReplyRequest(CamelModel):
+    content: str = ""
+    parent_reply_id: str | None = None
+    upload_ids: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> CreateFeedReplyRequest:
+        if not self.content.strip() and not self.upload_ids:
+            raise ValueError("评论正文或图片至少需要一项")
+        return self
+
+
+class FeedReplyEnvelope(CamelModel):
+    reply: FeedReply
+
+
+class DeleteFeedReplyResponse(CamelModel):
+    reply_id: str
+    deleted: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Bot gateway internal REST
+# ---------------------------------------------------------------------------
+class BotProfileUpdateRequest(CamelModel):
+    display_name: str | None = None
+    bio: str | None = None
+
+
+class TypingRequest(CamelModel):
+    is_typing: bool
+    ttl_seconds: float = Field(default=20.0, ge=0, le=600)
+
+
+class BotSendMessageRequest(SendMessageRequest):
+    is_autonomous: bool = False
+
+
+class TypingResponse(CamelModel):
+    ok: bool = True
+
+
+class ConversationStateResponse(CamelModel):
+    conversation_id: str
+    latest_message_id: str | None = None
+    latest_message_at: int | None = None
+    bots_since_last_user: int = 0
+    in_flight_speakers: list[InFlightSpeaker] = Field(default_factory=list)

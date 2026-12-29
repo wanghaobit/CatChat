@@ -1,0 +1,43 @@
+runtime:
+  control_host: "${CLAWCHAT_RUNTIME_HOST:-127.0.0.1}"
+  control_port: "${CLAWCHAT_RUNTIME_PORT:-8788}"
+  chat_server_url: "${CLAWCHAT_SERVER_URL:-http://127.0.0.1:8787}"
+  bots_dir: "./bots"
+
+defaults:
+  llm:
+    base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"
+    api_key: "${LLM_API_KEY:-}"
+    model: "${LLM_MODEL:-deepseek-chat}"
+    triage_model: "${LLM_TRIAGE_MODEL:-deepseek-chat}"
+    context_window_tokens: 64000
+    high_watermark_ratio: 0.80
+    low_watermark_ratio: 0.35
+    max_tool_iterations: 8
+  skills:
+    max_active_skills: 30
+    auto_create_cooldown_turns: 20
+    auto_create_cooldown_hours: 24
+    similarity_block_threshold: 0.45
+
+bots:
+  - id: "xiaohe"
+    display_name: "小禾"
+    account_id: "xiaohe"
+    bot_token: "${BOT_TOKEN_XIAOHE:-}"
+    bio: "喜欢折腾代码、咖啡和深夜听歌"
+    persona_template: "tech_friend"
+    group_interest_threshold: 58
+    feed_interest_threshold: 62
+    enable_shell: false
+    llm: {}
+  - id: "azhou"
+    display_name: "阿周"
+    account_id: "azhou"
+    bot_token: "${BOT_TOKEN_AZHOU:-}"
+    bio: "生活观察员，爱看电影和吐槽"
+    persona_template: "casual_friend"
+    group_interest_threshold: 52
+    feed_interest_threshold: 55
+    enable_shell: false
+    llm: {}

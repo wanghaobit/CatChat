@@ -1,0 +1,822 @@
+"""Single-session SQLite store and cross-process file lock for one bot.
+
+Every bot owns one ``session.sqlite`` (WAL) that captures its entire cross-channel
+timeline.  ``SessionFileLock`` (``fcntl.flock(LOCK_EX | LOCK_NB)``) guarantees
+that only one local process can write to that timeline at any moment.
+"""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, Self
+
+
+class SessionLockError(RuntimeError):
+    """Raised when a bot session is already owned by another process."""
+
+
+class SessionFileLock:
+    """Non-blocking exclusive advisory lock on ``session.lock``."""
+
+    def __init__(self, lock_path: str | Path) -> None:
+        self._path = self._resolve_lock_path(Path(lock_path))
+        self._fd: int | None = None
+        self._guard = threading.RLock()
+
+    @staticmethod
+    def _resolve_lock_path(path: Path) -> Path:
+        if path.suffix == ".lock":
+            return path
+        if path.is_dir():
+            return path / "session.lock"
+        if path.exists():
+            return path
+        # A non-existent path without a .lock suffix is treated as a bot dir.
+        if path.suffix:
+            return path
+        return path / "session.lock"
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def locked(self) -> bool:
+        return self._fd is not None
+
+    def fileno(self) -> int:
+        if self._fd is None:
+            raise SessionLockError("session lock is not held")
+        return self._fd
+
+    def acquire(self) -> SessionFileLock:
+        with self._guard:
+            if self._fd is not None:
+                return self
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self._path), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                try:
+                    owner = os.pread(fd, 64, 0).decode("utf-8", "ignore").strip()
+                except OSError:  # pragma: no cover - best effort only
+                    owner = ""
+                os.close(fd)
+                if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    holder = f" (pid {owner})" if owner else ""
+                    raise SessionLockError(
+                        f"Session lock is already held by another process{holder}: "
+                        f"{self._path}"
+                    ) from exc
+                raise SessionLockError(
+                    f"Unable to acquire session lock {self._path}: {exc}"
+                ) from exc
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                os.fsync(fd)
+            except OSError:  # pragma: no cover - pid annotation is best effort
+                pass
+            self._fd = fd
+            return self
+
+    def release(self) -> None:
+        with self._guard:
+            if self._fd is None:
+                return
+            fd = self._fd
+            self._fd = None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:  # pragma: no cover - closing releases the lock anyway
+                pass
+            try:
+                os.close(fd)
+            except OSError:  # pragma: no cover
+                pass
+
+    def __enter__(self) -> Self:
+        return self.acquire()
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.release()
+
+
+class SessionEvent(dict):
+    """Row mapping that also supports attribute access (``event.seq``)."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class CompactionEpoch(dict):
+    """Epoch row mapping with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class AuditLog(dict):
+    """Audit row mapping with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _json_loads(raw: Any, default: Any) -> Any:
+    if raw is None:
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS session_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    epoch_id INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    channel_type TEXT NOT NULL CHECK(channel_type IN ('cli', 'clawchat_dm', 'clawchat_group', 'feed', 'onebot', 'system_delta')),
+    channel_id TEXT NOT NULL,
+    channel_label TEXT NOT NULL,
+    external_msg_id TEXT,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant', 'tool')),
+    sender_type TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    tool_calls_json TEXT,
+    tool_call_id TEXT,
+    tool_name TEXT,
+    visibility TEXT NOT NULL CHECK(visibility IN ('direct', 'observed', 'self_sent', 'internal_tool')),
+    was_mentioned INTEGER NOT NULL DEFAULT 0,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_external_dedup
+    ON session_events(channel_type, channel_id, external_msg_id)
+    WHERE external_msg_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_epoch_seq
+    ON session_events(epoch_id, seq);
+
+CREATE TABLE IF NOT EXISTS compaction_epochs (
+    epoch_id INTEGER PRIMARY KEY,
+    frozen_zone_a TEXT NOT NULL,
+    summary_text TEXT NOT NULL DEFAULT '',
+    start_seq INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bot_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    channel_type TEXT,
+    channel_id TEXT,
+    prompt_tokens INTEGER DEFAULT 0,
+    cached_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+
+class SessionStore:
+    """SQLite-backed event timeline, epoch snapshots, watermarks and audits."""
+
+    def __init__(self, path: str | Path) -> None:
+        raw_path = Path(path)
+        if raw_path.suffix.lower() in {".sqlite", ".sqlite3", ".db"} or (
+            raw_path.exists() and raw_path.is_file()
+        ):
+            self.db_path = raw_path
+            self.bot_dir = raw_path.parent
+        else:
+            self.bot_dir = raw_path
+            self.db_path = raw_path / "session.sqlite"
+        self.bot_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._closed = False
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA synchronous = NORMAL")
+        self._init_schema()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._conn.commit()
+            finally:
+                self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    # ------------------------------------------------------------------
+    # bot_state helpers
+    # ------------------------------------------------------------------
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?", (key,)
+            ).fetchone()
+        return default if row is None else str(row["value"])
+
+    def set_state(self, key: str, value: Any) -> None:
+        if value is None:
+            with self._lock, self._conn:
+                self._conn.execute("DELETE FROM bot_state WHERE key = ?", (key,))
+            return
+        if isinstance(value, str):
+            stored = value
+        elif isinstance(value, (dict, list, tuple)):
+            stored = _json_dumps(list(value) if isinstance(value, tuple) else value)
+        else:
+            stored = str(value)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, stored),
+            )
+
+    # ------------------------------------------------------------------
+    # Events
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_event(row: sqlite3.Row) -> SessionEvent:
+        data = dict(row)
+        data["attachments"] = _json_loads(data.get("attachments_json"), [])
+        data["tool_calls"] = _json_loads(data.get("tool_calls_json"), None)
+        data["meta"] = _json_loads(data.get("meta_json"), {})
+        return SessionEvent(data)
+
+    def _ensure_epoch_tx(self, ts: int) -> int:
+        row = self._conn.execute(
+            "SELECT value FROM bot_state WHERE key = 'current_epoch_id'"
+        ).fetchone()
+        if row is not None:
+            try:
+                epoch_id = int(row["value"])
+            except (TypeError, ValueError):
+                epoch_id = 0
+            exists = self._conn.execute(
+                "SELECT 1 FROM compaction_epochs WHERE epoch_id = ?", (epoch_id,)
+            ).fetchone()
+            if exists is not None:
+                return epoch_id
+        existing = self._conn.execute(
+            "SELECT MAX(epoch_id) AS max_id FROM compaction_epochs"
+        ).fetchone()
+        next_id = 1 if existing is None or existing["max_id"] is None else int(existing["max_id"]) + 1
+        self._conn.execute(
+            "INSERT INTO compaction_epochs(epoch_id, frozen_zone_a, summary_text, start_seq, created_at) "
+            "VALUES (?, '', '', 0, ?)",
+            (next_id, ts),
+        )
+        self._conn.execute(
+            "INSERT INTO bot_state(key, value) VALUES ('current_epoch_id', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(next_id),),
+        )
+        return next_id
+
+    def append_event(
+        self,
+        channel_type: str,
+        channel_id: str,
+        channel_label: str,
+        role: str,
+        sender_type: str,
+        sender_id: str,
+        sender_name: str,
+        content: str,
+        *,
+        epoch_id: int | None = None,
+        ts: int | None = None,
+        external_msg_id: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        attachments_json: str | None = None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        tool_calls_json: str | None = None,
+        tool_call_id: str | None = None,
+        tool_name: str | None = None,
+        visibility: str = "observed",
+        was_mentioned: bool = False,
+        meta: dict[str, Any] | None = None,
+        meta_json: str | None = None,
+    ) -> tuple[int, bool]:
+        """Insert an event; deduplicate on ``(channel_type, channel_id, external_msg_id)``.
+
+        Returns ``(seq, inserted)``.  A duplicate returns the original ``seq``
+        and ``inserted=False``.
+        """
+
+        timestamp = _now_ms() if ts is None else int(ts)
+        if attachments_json is None:
+            attachments_json = _json_dumps(attachments or [])
+        if tool_calls_json is None and tool_calls is not None:
+            tool_calls_json = _json_dumps(tool_calls)
+        if meta_json is None:
+            meta_json = _json_dumps(meta or {})
+        content_text = "" if content is None else str(content)
+        with self._lock:
+            if external_msg_id is not None:
+                existing = self._conn.execute(
+                    "SELECT seq FROM session_events "
+                    "WHERE channel_type = ? AND channel_id = ? AND external_msg_id = ?",
+                    (channel_type, channel_id, external_msg_id),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["seq"]), False
+            with self._conn:
+                if epoch_id is None:
+                    resolved_epoch_id = self._ensure_epoch_tx(timestamp)
+                else:
+                    resolved_epoch_id = int(epoch_id)
+                try:
+                    cursor = self._conn.execute(
+                        "INSERT INTO session_events("
+                        "epoch_id, ts, channel_type, channel_id, channel_label, "
+                        "external_msg_id, role, sender_type, sender_id, sender_name, "
+                        "content, attachments_json, tool_calls_json, tool_call_id, "
+                        "tool_name, visibility, was_mentioned, meta_json"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            resolved_epoch_id,
+                            timestamp,
+                            channel_type,
+                            channel_id,
+                            channel_label,
+                            external_msg_id,
+                            role,
+                            sender_type,
+                            sender_id,
+                            sender_name,
+                            content_text,
+                            attachments_json,
+                            tool_calls_json,
+                            tool_call_id,
+                            tool_name,
+                            visibility,
+                            1 if was_mentioned else 0,
+                            meta_json,
+                        ),
+                    )
+                    seq = int(cursor.lastrowid)
+                except sqlite3.IntegrityError:
+                    if external_msg_id is None:
+                        raise
+                    existing = self._conn.execute(
+                        "SELECT seq FROM session_events "
+                        "WHERE channel_type = ? AND channel_id = ? AND external_msg_id = ?",
+                        (channel_type, channel_id, external_msg_id),
+                    ).fetchone()
+                    if existing is None:
+                        raise
+                    return int(existing["seq"]), False
+            return seq, True
+
+    def fetch_unprocessed(
+        self, after_seq: int, limit: int | None = None
+    ) -> list[SessionEvent]:
+        query = (
+            "SELECT * FROM session_events WHERE seq > ? ORDER BY seq ASC"
+        )
+        params: list[Any] = [int(after_seq)]
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._make_event(row) for row in rows]
+
+    def get_event(self, seq: int) -> SessionEvent | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM session_events WHERE seq = ?", (int(seq),)
+            ).fetchone()
+        return None if row is None else self._make_event(row)
+
+    def count_events(self, epoch_id: int | None = None) -> int:
+        with self._lock:
+            if epoch_id is None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS count FROM session_events"
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS count FROM session_events WHERE epoch_id = ?",
+                    (int(epoch_id),),
+                ).fetchone()
+        return int(row["count"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # Watermark
+    # ------------------------------------------------------------------
+    def get_last_processed_seq(self) -> int:
+        raw = self.get_state("last_processed_seq", "0") or "0"
+        try:
+            return int(raw)
+        except ValueError:
+            return 0
+
+    def advance_watermark(self, seq: int) -> int:
+        with self._lock:
+            current = self.get_last_processed_seq()
+            new_value = max(current, int(seq))
+            if new_value != current or self.get_state("last_processed_seq") is None:
+                self.set_state("last_processed_seq", str(new_value))
+            return new_value
+
+    # ------------------------------------------------------------------
+    # Epochs
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_epoch(row: sqlite3.Row) -> CompactionEpoch:
+        return CompactionEpoch(dict(row))
+
+    def create_epoch(
+        self,
+        frozen_zone_a: str,
+        summary_text: str = "",
+        start_seq: int = 0,
+    ) -> int:
+        ts = _now_ms()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT MAX(epoch_id) AS max_id FROM compaction_epochs"
+            ).fetchone()
+            next_id = 1 if row is None or row["max_id"] is None else int(row["max_id"]) + 1
+            self._conn.execute(
+                "INSERT INTO compaction_epochs("
+                "epoch_id, frozen_zone_a, summary_text, start_seq, created_at"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (next_id, frozen_zone_a, summary_text, int(start_seq), ts),
+            )
+            self._conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES ('current_epoch_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(next_id),),
+            )
+        return next_id
+
+    def get_epoch(self, epoch_id: int) -> CompactionEpoch | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM compaction_epochs WHERE epoch_id = ?",
+                (int(epoch_id),),
+            ).fetchone()
+        return None if row is None else self._make_epoch(row)
+
+    def get_current_epoch(self) -> CompactionEpoch | None:
+        with self._lock:
+            raw = self.get_state("current_epoch_id")
+            epoch_id: int | None = None
+            if raw is not None:
+                try:
+                    epoch_id = int(raw)
+                except ValueError:
+                    epoch_id = None
+            if epoch_id is not None:
+                epoch = self.get_epoch(epoch_id)
+                if epoch is not None:
+                    return epoch
+            row = self._conn.execute(
+                "SELECT * FROM compaction_epochs ORDER BY epoch_id DESC LIMIT 1"
+            ).fetchone()
+        return None if row is None else self._make_epoch(row)
+
+    def update_epoch_zone_a_if_empty(
+        self, epoch_id: int, zone_a: str
+    ) -> bool:
+        """Backfill an accidental empty initial Zone A without touching set ones."""
+
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE compaction_epochs SET frozen_zone_a = ? "
+                "WHERE epoch_id = ? AND frozen_zone_a = ''",
+                (str(zone_a), int(epoch_id)),
+            )
+            return int(cursor.rowcount) > 0
+
+    def list_epoch_events(
+        self, epoch_id: int, up_to_seq: int | None = None
+    ) -> list[SessionEvent]:
+        query = "SELECT * FROM session_events WHERE epoch_id = ?"
+        params: list[Any] = [int(epoch_id)]
+        if up_to_seq is not None:
+            query += " AND seq <= ?"
+            params.append(int(up_to_seq))
+        query += " ORDER BY seq ASC"
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [self._make_event(row) for row in rows]
+
+    def migrate_events_to_epoch(
+        self,
+        new_epoch_id: int,
+        min_seq: int,
+        *,
+        old_epoch_id: int | None = None,
+    ) -> int:
+        with self._lock, self._conn:
+            if old_epoch_id is None:
+                cursor = self._conn.execute(
+                    "UPDATE session_events SET epoch_id = ? WHERE seq >= ?",
+                    (int(new_epoch_id), int(min_seq)),
+                )
+            else:
+                cursor = self._conn.execute(
+                    "UPDATE session_events SET epoch_id = ? "
+                    "WHERE epoch_id = ? AND seq >= ?",
+                    (int(new_epoch_id), int(old_epoch_id), int(min_seq)),
+                )
+            return int(cursor.rowcount)
+
+    def apply_compaction(
+        self,
+        old_epoch_id: int,
+        frozen_zone_a: str,
+        summary_text: str,
+        start_seq: int,
+        keep_from_seq: int | None,
+        *,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        detail: dict[str, Any] | None = None,
+    ) -> int:
+        """Atomically open a new epoch, migrate the tail, clear deltas and audit."""
+
+        ts = _now_ms()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT MAX(epoch_id) AS max_id FROM compaction_epochs"
+            ).fetchone()
+            new_epoch_id = (
+                1 if row is None or row["max_id"] is None else int(row["max_id"]) + 1
+            )
+            self._conn.execute(
+                "INSERT INTO compaction_epochs("
+                "epoch_id, frozen_zone_a, summary_text, start_seq, created_at"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (
+                    new_epoch_id,
+                    frozen_zone_a,
+                    summary_text,
+                    int(start_seq),
+                    ts,
+                ),
+            )
+            self._conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES ('current_epoch_id', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(new_epoch_id),),
+            )
+            if keep_from_seq is not None:
+                self._conn.execute(
+                    "UPDATE session_events SET epoch_id = ? "
+                    "WHERE epoch_id = ? AND seq >= ?",
+                    (new_epoch_id, int(old_epoch_id), int(keep_from_seq)),
+                )
+            self._conn.execute(
+                "INSERT INTO bot_state(key, value) VALUES ('pending_zone_c_deltas', '[]') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            audit_detail = {
+                "old_epoch_id": int(old_epoch_id),
+                "new_epoch_id": new_epoch_id,
+                "start_seq": int(start_seq),
+                "keep_from_seq": keep_from_seq,
+            }
+            if detail:
+                audit_detail.update(detail)
+            self._conn.execute(
+                "INSERT INTO audit_logs("
+                "ts, event_type, channel_type, channel_id, prompt_tokens, "
+                "cached_tokens, completion_tokens, detail_json"
+                ") VALUES (?, 'compaction', NULL, NULL, ?, ?, ?, ?)",
+                (
+                    ts,
+                    int(prompt_tokens),
+                    int(cached_tokens),
+                    int(completion_tokens),
+                    _json_dumps(audit_detail),
+                ),
+            )
+        return new_epoch_id
+
+    # ------------------------------------------------------------------
+    # Zone C deltas
+    # ------------------------------------------------------------------
+    def add_zone_c_delta(self, delta: Any) -> list[Any]:
+        with self._lock:
+            deltas = self.get_zone_c_deltas()
+            deltas.append(delta)
+            self.set_state("pending_zone_c_deltas", deltas)
+            return deltas
+
+    def get_zone_c_deltas(self) -> list[Any]:
+        raw = self.get_state("pending_zone_c_deltas")
+        if not raw:
+            return []
+        parsed = _json_loads(raw, [])
+        return parsed if isinstance(parsed, list) else []
+
+    def clear_zone_c_deltas(self) -> None:
+        self.set_state("pending_zone_c_deltas", [])
+
+    # ------------------------------------------------------------------
+    # Turns
+    # ------------------------------------------------------------------
+    def increment_turns(self) -> int:
+        with self._lock:
+            raw = self.get_state("total_turns", "0") or "0"
+            try:
+                current = int(raw)
+            except ValueError:
+                current = 0
+            new_value = current + 1
+            self.set_state("total_turns", str(new_value))
+            return new_value
+
+    # ------------------------------------------------------------------
+    # Audits and cache stats
+    # ------------------------------------------------------------------
+    def record_audit(
+        self,
+        event_type: str,
+        channel_type: str | None = None,
+        channel_id: str | None = None,
+        *,
+        prompt_tokens: int = 0,
+        cached_tokens: int = 0,
+        completion_tokens: int = 0,
+        detail: Any = None,
+        detail_json: str | None = None,
+    ) -> int:
+        if detail_json is None:
+            detail_json = _json_dumps(detail if detail is not None else {})
+        ts = _now_ms()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO audit_logs("
+                "ts, event_type, channel_type, channel_id, prompt_tokens, "
+                "cached_tokens, completion_tokens, detail_json"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ts,
+                    event_type,
+                    channel_type,
+                    channel_id,
+                    int(prompt_tokens or 0),
+                    int(cached_tokens or 0),
+                    int(completion_tokens or 0),
+                    detail_json,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def list_audit_logs(
+        self, event_type: str | None = None, limit: int = 100
+    ) -> list[AuditLog]:
+        query = "SELECT * FROM audit_logs"
+        params: list[Any] = []
+        if event_type is not None:
+            query += " WHERE event_type = ?"
+            params.append(event_type)
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        logs: list[AuditLog] = []
+        for row in rows:
+            data = dict(row)
+            data["detail"] = _json_loads(data.get("detail_json"), {})
+            logs.append(AuditLog(data))
+        return logs
+
+    def get_cache_hit_stats(self, last_n: int = 20) -> dict[str, Any]:
+        limit = max(1, int(last_n))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT prompt_tokens, cached_tokens, completion_tokens "
+                "FROM audit_logs WHERE event_type = 'llm_call' AND prompt_tokens > 0 "
+                "ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        ordered = list(reversed(rows))
+        prompt_total = sum(int(r["prompt_tokens"] or 0) for r in ordered)
+        cached_total = sum(int(r["cached_tokens"] or 0) for r in ordered)
+        completion_total = sum(int(r["completion_tokens"] or 0) for r in ordered)
+        hit_rate = (cached_total / prompt_total) if prompt_total > 0 else 0.0
+        samples = [
+            {
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "cached_tokens": int(r["cached_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "hit_rate": (
+                    int(r["cached_tokens"] or 0) / int(r["prompt_tokens"])
+                    if int(r["prompt_tokens"] or 0) > 0
+                    else 0.0
+                ),
+            }
+            for r in ordered
+        ]
+        return {
+            "samples": len(ordered),
+            "n": len(ordered),
+            "prompt_tokens": prompt_total,
+            "cached_tokens": cached_total,
+            "completion_tokens": completion_total,
+            "hit_rate": hit_rate,
+            "cache_hit_rate": hit_rate,
+            "avg_hit_rate": hit_rate,
+            "average_hit_rate": hit_rate,
+            "avg_cache_hit_rate": hit_rate,
+            "weighted_hit_rate": hit_rate,
+            "calls": len(ordered),
+            "recent": samples,
+        }
+
+    def get_recent_channel_events(
+        self, channel_type: str, channel_id: str, limit: int = 12
+    ) -> list[SessionEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM session_events "
+                "WHERE channel_type = ? AND channel_id = ? "
+                "ORDER BY seq DESC LIMIT ?",
+                (channel_type, channel_id, int(limit)),
+            ).fetchall()
+        return [self._make_event(row) for row in reversed(rows)]
+
+
+__all__ = [
+    "SCHEMA_SQL",
+    "AuditLog",
+    "CompactionEpoch",
+    "SessionEvent",
+    "SessionFileLock",
+    "SessionLockError",
+    "SessionStore",
+]

@@ -1,0 +1,144 @@
+"""Reusable realtime delivery helpers shared by client and bot routes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from .db import ChatDatabase
+from .serializers import conversation_view, message_view
+from .ws_hub import WebSocketHub
+
+
+def conversation_member_ids(
+    db: ChatDatabase, conv_id: str
+) -> tuple[list[str], list[str]]:
+    user_ids: list[str] = []
+    bot_ids: list[str] = []
+    for member in db.get_members(conv_id):
+        if member["member_type"] == "user":
+            if member["member_id"] not in user_ids:
+                user_ids.append(member["member_id"])
+        elif member["member_id"] not in bot_ids:
+            bot_ids.append(member["member_id"])
+    return user_ids, bot_ids
+
+
+async def broadcast_message_created(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    conv_id: str,
+    message_row: dict[str, Any],
+) -> None:
+    user_ids, _ = conversation_member_ids(db, conv_id)
+    payload = {
+        "type": "message.created",
+        "message": message_view(db, hub, message_row),
+    }
+    await hub.broadcast_to_users(user_ids, payload)
+
+
+async def notify_message_inbound(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    coord: Any,
+    conv: dict[str, Any],
+    message_row: dict[str, Any],
+) -> None:
+    """Push message.inbound to bots in the conversation except the sender."""
+
+    _, bot_ids = conversation_member_ids(db, conv["id"])
+    sender_type = message_row["sender_type"]
+    sender_id = message_row["sender_id"]
+    recipients = [
+        bot_id
+        for bot_id in bot_ids
+        if not (sender_type == "bot" and bot_id == sender_id)
+    ]
+    if not recipients:
+        return
+    message_payload = message_view(db, hub, message_row)
+    conversation_payload = conversation_view(db, hub, conv)
+    settings = db.get_settings(conv["id"])
+    autonomy_enabled = bool(settings["autonomy_enabled"])
+    bots_since = coord.get_bots_since_last_user(conv["id"])
+    mentioned = db.parse_mentioned_bot_ids(message_row)
+    for bot_id in recipients:
+        speakers = coord.get_in_flight_speakers(
+            conv["id"], exclude_bot_id=bot_id
+        )
+        frame = {
+            "type": "message.inbound",
+            "message": message_payload,
+            "conversation": conversation_payload,
+            "groupContext": {
+                "wasMentioned": bot_id in mentioned,
+                "autonomyEnabled": autonomy_enabled,
+                "botsSinceLastUser": bots_since,
+                "inFlightSpeakers": speakers,
+            },
+        }
+        await hub.send_to_bot(bot_id, frame)
+
+
+async def broadcast_message_deleted(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    conv_id: str,
+    message_id: str,
+    deleted_at: int,
+) -> None:
+    user_ids, bot_ids = conversation_member_ids(db, conv_id)
+    payload = {
+        "type": "message.deleted",
+        "conversationId": conv_id,
+        "messageId": message_id,
+        "deletedAt": deleted_at,
+    }
+    await hub.broadcast_to_users(user_ids, payload)
+    bot_payload = {
+        "type": "message.deleted",
+        "conversationId": conv_id,
+        "messageId": message_id,
+    }
+    for bot_id in bot_ids:
+        await hub.send_to_bot(bot_id, bot_payload)
+
+
+async def broadcast_conversation_updated(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    conv_id: str,
+    *,
+    include_bots: bool = False,
+) -> None:
+    conv = db.get_conversation(conv_id)
+    if conv is None:
+        return
+    user_ids, bot_ids = conversation_member_ids(db, conv_id)
+    payload = {
+        "type": "conversation.updated",
+        "conversation": conversation_view(db, hub, conv),
+    }
+    await hub.broadcast_to_users(user_ids, payload)
+    if include_bots:
+        for bot_id in bot_ids:
+            await hub.send_to_bot(bot_id, payload)
+
+
+async def broadcast_typing_status(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    conv_id: str,
+    bot: dict[str, Any],
+    is_typing: bool,
+) -> None:
+    user_ids, _ = conversation_member_ids(db, conv_id)
+    payload = {
+        "type": "typing.status",
+        "conversationId": conv_id,
+        "actorType": "bot",
+        "actorId": bot["id"],
+        "displayName": bot["display_name"],
+        "isTyping": bool(is_typing),
+    }
+    await hub.broadcast_to_users(user_ids, payload)

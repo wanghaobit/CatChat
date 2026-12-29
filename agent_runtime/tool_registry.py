@@ -1,0 +1,906 @@
+"""Tool registry, TurnContext and OpenAI function-calling schemas."""
+
+from __future__ import annotations
+
+import inspect
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from .tools.chat_tools import ChatTools
+from .tools.feed_tools import FeedTools
+from .tools.filesystem import FilesystemTools
+from .tools.memory_tools import MemoryTools
+from .tools.shell import ShellTools
+from .tools.skill_tools import SkillTools
+
+
+@dataclass
+class TurnContext:
+    """Per-turn mutable context shared by tools and the send guard."""
+
+    channel_type: str
+    channel_id: str
+    channel_label: str
+    batch_index_to_msg_id: dict[int, str] = field(default_factory=dict)
+    mandatory_reply: bool = False
+    sent_count: int = 0
+    declined: bool = False
+    last_sent_text: str | None = None
+    latest_trigger_msg_id: str | None = None
+    freshness_checker: Callable[..., Any] | None = None
+    batch_events: list[Any] = field(default_factory=list)
+    social_context: dict[str, Any] = field(default_factory=dict)
+
+
+def _schema_object(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": properties}
+    if required:
+        schema["required"] = required
+    return schema
+
+
+def _str_prop(description: str) -> dict[str, Any]:
+    return {"type": "string", "description": description}
+
+
+def _int_prop(description: str, default: int | None = None) -> dict[str, Any]:
+    prop: dict[str, Any] = {"type": "integer", "description": description}
+    if default is not None:
+        prop["default"] = default
+    return prop
+
+
+def _bool_prop(description: str, default: bool | None = None) -> dict[str, Any]:
+    prop: dict[str, Any] = {"type": "boolean", "description": description}
+    if default is not None:
+        prop["default"] = default
+    return prop
+
+
+def _array_str_prop(description: str) -> dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": description,
+    }
+
+
+# name -> (description, parameters schema)
+TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
+    "send_reply": (
+        "向当前活跃渠道发送回复（零 UUID，自动绑定当前渠道），会经过防泄漏清洗与发送守卫。",
+        _schema_object(
+            {
+                "text": _str_prop("要发送的自然回复正文"),
+                "reply_to_index": _int_prop("可选：引用当前批次中的消息编号（如 1,2）"),
+                "image_path": _str_prop("可选：workspace 内要发送的图片路径"),
+            },
+            ["text"],
+        ),
+    ),
+    "stay_silent": (
+        "群聊/广场中决定本轮不发言，静默退出且绝不向用户输出 reason。",
+        _schema_object({"reason": _str_prop("内部不发言理由，仅写审计日志")}, ["reason"]),
+    ),
+    "send_to_channel": (
+        "按群名或好友名等可读别名向其他渠道主动发消息。",
+        _schema_object(
+            {
+                "channel_alias": _str_prop("群名或好友名等可读别名"),
+                "text": _str_prop("要发送的正文"),
+            },
+            ["channel_alias", "text"],
+        ),
+    ),
+    "list_feed_posts": (
+        "浏览动态广场近期动态。",
+        _schema_object(
+            {
+                "limit": _int_prop("返回条数，默认 20", 20),
+                "tag": _str_prop("可选：按 #话题 过滤"),
+            }
+        ),
+    ),
+    "read_feed_post": (
+        "查看某条动态全文与全部评论。",
+        _schema_object({"post_id": _str_prop("动态 ID")}, ["post_id"]),
+    ),
+    "create_feed_post": (
+        "在动态广场发布一条新图文动态。",
+        _schema_object(
+            {
+                "content": _str_prop("动态正文"),
+                "tags": _array_str_prop("可选话题标签，不含 #"),
+                "image_path": _str_prop("可选：workspace 内图片路径"),
+            },
+            ["content"],
+        ),
+    ),
+    "reply_feed_post": (
+        "评论或楼中楼回复某条动态。",
+        _schema_object(
+            {
+                "post_id": _str_prop("动态 ID"),
+                "content": _str_prop("评论正文"),
+                "parent_reply_id": _str_prop("可选：上级评论 ID"),
+            },
+            ["post_id", "content"],
+        ),
+    ),
+    "like_feed_post": (
+        "给某条动态点赞。",
+        _schema_object({"post_id": _str_prop("动态 ID")}, ["post_id"]),
+    ),
+    "read_memory": (
+        "读取当前最新 MEMORY.md 与 USER.md。",
+        _schema_object({}),
+    ),
+    "append_memory": (
+        "向 MEMORY.md 追加一条精炼长期记忆（自动备份并登记 Zone C 增量）。",
+        _schema_object({"entry": _str_prop("一条精炼记忆")}, ["entry"]),
+    ),
+    "update_memory_section": (
+        "更新 MEMORY.md 指定章节。",
+        _schema_object(
+            {
+                "section": _str_prop("章节名，如 长期记忆"),
+                "content": _str_prop("该章节的新正文"),
+            },
+            ["section", "content"],
+        ),
+    ),
+    "update_user_profile": (
+        "更新 USER.md 对用户的认知。",
+        _schema_object({"content": _str_prop("USER.md 新正文")}, ["content"]),
+    ),
+    "list_skills": (
+        "从 skills/registry.json 列举所有活跃技能与使用次数。",
+        _schema_object({}),
+    ),
+    "read_skill": (
+        "按 slug 加载技能全文并递增 useCount。",
+        _schema_object({"slug": _str_prop("技能 slug")}, ["slug"]),
+    ),
+    "upsert_skill": (
+        "唯一技能写入入口：校验 Schema、写前查重冲突拦截、版本更新或归档替代旧技能。",
+        _schema_object(
+            {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "update"],
+                    "description": "create 新建或 update 更新已有技能",
+                },
+                "slug": _str_prop("kebab-case 技能 slug"),
+                "title": _str_prop("技能标题"),
+                "summary": _str_prop("10-80 字技能摘要"),
+                "tags": _array_str_prop("1-5 个标签"),
+                "triggers": _array_str_prop("至少 1 条触发场景"),
+                "non_triggers": _array_str_prop("不适用场景"),
+                "body": _str_prop("技能正文，<=4000 字"),
+                "user_requested": _bool_prop("是否用户显式要求", False),
+                "supersede_slug": _str_prop("可选：要替代并归档的旧技能 slug"),
+            },
+            [
+                "action",
+                "slug",
+                "title",
+                "summary",
+                "tags",
+                "triggers",
+                "body",
+            ],
+        ),
+    ),
+    "archive_skill": (
+        "将过时或冗余技能移入 _archive/ 归档。",
+        _schema_object(
+            {
+                "slug": _str_prop("技能 slug"),
+                "reason": _str_prop("归档原因"),
+            },
+            ["slug"],
+        ),
+    ),
+    "audit_skills": (
+        "巡检技能索引一致性、零使用僵尸技能与高相似潜在冲突对。",
+        _schema_object({}),
+    ),
+    "read_file": (
+        "读取 bots/<id>/workspace/ 内文件。",
+        _schema_object({"relative_path": _str_prop("workspace 内相对路径")}, ["relative_path"]),
+    ),
+    "write_file": (
+        "写入 bots/<id>/workspace/ 内文件（硬拒绝越界或访问 skills/）。",
+        _schema_object(
+            {
+                "relative_path": _str_prop("workspace 内相对路径"),
+                "content": _str_prop("文件内容"),
+            },
+            ["relative_path", "content"],
+        ),
+    ),
+    "list_dir": (
+        "列举 bots/<id>/workspace/ 内目录。",
+        _schema_object(
+            {
+                "relative_path": {
+                    "type": "string",
+                    "description": "workspace 内相对目录，默认 .",
+                    "default": ".",
+                }
+            }
+        ),
+    ),
+    "run_shell": (
+        "在 workspace/ 内执行受控命令（带超时与 8KB 输出截断）。",
+        _schema_object(
+            {
+                "command": _str_prop("要执行的 shell 命令"),
+                "timeout_sec": _int_prop("超时秒数，默认 15", 15),
+            },
+            ["command"],
+        ),
+    ),
+}
+
+TOOL_ORDER = list(TOOL_SCHEMAS.keys())
+
+
+class ToolRegistry:
+    """Registers OpenAI tools and safely parses/executes model tool calls."""
+
+    def __init__(
+        self,
+        actor: Any | None = None,
+        *,
+        bot_config: Any | None = None,
+        enable_shell: bool | None = None,
+        turn_context: TurnContext | None = None,
+        workspace: Any | None = None,
+        store: Any | None = None,
+        skill_manager: Any | None = None,
+        adapters: dict[str, Any] | None = None,
+        get_adapter: Callable[[str, str | None], Any] | None = None,
+        auto_register: bool = True,
+    ) -> None:
+        self.actor = actor
+        self.bot_config = bot_config or getattr(actor, "bot_config", None)
+        self.turn_context = turn_context
+        self._workspace_override = workspace
+        self._store_override = store
+        self._skill_manager_override = skill_manager
+        self._adapters_override = adapters
+        self._get_adapter_cb = get_adapter
+        if enable_shell is None:
+            enable_shell = bool(getattr(self.bot_config, "enable_shell", False))
+        self.enable_shell = bool(enable_shell)
+        self._tools: dict[str, dict[str, Any]] = {}
+        if auto_register:
+            self._register_builtin_tools()
+
+    # ------------------------------------------------------------------
+    # Registration
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _make_tool(
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        handler: Callable[..., Any],
+    ) -> dict[str, Any]:
+        return {
+            "name": name,
+            "description": description,
+            "parameters": parameters,
+            "handler": handler,
+        }
+
+    def register_tool(
+        self,
+        name: str,
+        handler: Callable[..., Any],
+        *,
+        description: str = "",
+        parameters: dict[str, Any] | None = None,
+    ) -> None:
+        self._tools[name] = self._make_tool(
+            name,
+            description,
+            parameters or _schema_object({}),
+            handler,
+        )
+
+    register = register_tool
+
+    def _register_builtin_tools(self) -> None:
+        handlers: dict[str, Callable[..., Any]] = {
+            "send_reply": self._tool_send_reply,
+            "stay_silent": self._tool_stay_silent,
+            "send_to_channel": self._tool_send_to_channel,
+            "list_feed_posts": self._tool_list_feed_posts,
+            "read_feed_post": self._tool_read_feed_post,
+            "create_feed_post": self._tool_create_feed_post,
+            "reply_feed_post": self._tool_reply_feed_post,
+            "like_feed_post": self._tool_like_feed_post,
+            "read_memory": self._tool_read_memory,
+            "append_memory": self._tool_append_memory,
+            "update_memory_section": self._tool_update_memory_section,
+            "update_user_profile": self._tool_update_user_profile,
+            "list_skills": self._tool_list_skills,
+            "read_skill": self._tool_read_skill,
+            "upsert_skill": self._tool_upsert_skill,
+            "archive_skill": self._tool_archive_skill,
+            "audit_skills": self._tool_audit_skills,
+            "read_file": self._tool_read_file,
+            "write_file": self._tool_write_file,
+            "list_dir": self._tool_list_dir,
+            "run_shell": self._tool_run_shell,
+        }
+        for name in TOOL_ORDER:
+            if name == "run_shell" and not self.enable_shell:
+                continue
+            description, parameters = TOOL_SCHEMAS[name]
+            self._tools[name] = self._make_tool(
+                name, description, parameters, handlers[name]
+            )
+
+    def bind_actor(self, actor: Any) -> None:
+        self.actor = actor
+        if self.bot_config is None:
+            self.bot_config = getattr(actor, "bot_config", None)
+        self.enable_shell = bool(
+            getattr(self.bot_config, "enable_shell", self.enable_shell)
+        )
+        if self.enable_shell and "run_shell" not in self._tools:
+            description, parameters = TOOL_SCHEMAS["run_shell"]
+            self._tools["run_shell"] = self._make_tool(
+                "run_shell", description, parameters, self._tool_run_shell
+            )
+        elif not self.enable_shell:
+            self._tools.pop("run_shell", None)
+
+    set_actor = bind_actor
+
+    def set_turn_context(self, ctx: TurnContext | None) -> None:
+        self.turn_context = ctx
+
+    def has_tool(self, name: str) -> bool:
+        return name in self._tools
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._tools
+
+    @property
+    def names(self) -> list[str]:
+        return list(self._tools.keys())
+
+    def list_names(self) -> list[str]:
+        return self.names
+
+    def export_tools(self) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = []
+        for name, tool in self._tools.items():
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": tool["description"],
+                        "parameters": tool["parameters"],
+                    },
+                }
+            )
+        return tools
+
+    tools_schema = export_tools
+    openai_tools = export_tools
+    get_tools = export_tools
+
+    # ------------------------------------------------------------------
+    # Dependency resolution
+    # ------------------------------------------------------------------
+    @property
+    def workspace(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "workspace"):
+            return self.actor.workspace
+        return self._workspace_override
+
+    @property
+    def store(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "store"):
+            return self.actor.store
+        return self._store_override
+
+    @property
+    def skill_manager(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "skill_manager"):
+            return self.actor.skill_manager
+        return self._skill_manager_override
+
+    @property
+    def adapters(self) -> dict[str, Any]:
+        if self.actor is not None and hasattr(self.actor, "adapters"):
+            return dict(self.actor.adapters or {})
+        return dict(self._adapters_override or {})
+
+    def get_adapter(
+        self, channel_type: str, channel_id: str | None = None
+    ) -> Any:
+        if self._get_adapter_cb is not None:
+            adapter = self._get_adapter_cb(channel_type, channel_id)
+            if adapter is not None:
+                return adapter
+        if self.actor is not None and hasattr(self.actor, "get_adapter"):
+            adapter = self.actor.get_adapter(channel_type, channel_id)
+            if adapter is not None:
+                return adapter
+        adapters = self.adapters
+        if channel_id and channel_id in adapters:
+            return adapters[channel_id]
+        if channel_type in adapters:
+            return adapters[channel_type]
+        if channel_type.startswith("clawchat") and "clawchat" in adapters:
+            return adapters["clawchat"]
+        if channel_type == "feed" and "clawchat" in adapters:
+            return adapters["clawchat"]
+        if len(adapters) == 1:
+            return next(iter(adapters.values()))
+        return None
+
+    def _chat_tools(self) -> ChatTools:
+        return ChatTools(
+            self.actor,
+            workspace=self._workspace_override,
+            store=self._store_override,
+            bot_config=self.bot_config,
+            adapters=self._adapters_override,
+            get_adapter=self._get_adapter_cb or self.get_adapter,
+        )
+
+    def _feed_tools(self) -> FeedTools:
+        return FeedTools(
+            self.actor,
+            get_adapter=self._get_adapter_cb or self.get_adapter,
+            store=self.store,
+            bot_config=self.bot_config,
+            workspace=self.workspace,
+        )
+
+    def _memory_tools(self) -> MemoryTools:
+        return MemoryTools(self.workspace, self.store)
+
+    def _skill_tools(self) -> SkillTools:
+        return SkillTools(self.skill_manager, self.store)
+
+    def _filesystem_tools(self) -> FilesystemTools:
+        if self.workspace is None:
+            raise RuntimeError("workspace dependency is not configured")
+        return FilesystemTools(self.workspace)
+
+    def _shell_tools(self) -> ShellTools:
+        if self.workspace is None:
+            raise RuntimeError("workspace dependency is not configured")
+        return ShellTools(self.workspace, enabled=self.enable_shell)
+
+    # ------------------------------------------------------------------
+    # Built-in handlers
+    # ------------------------------------------------------------------
+    async def _tool_send_reply(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        return await self._chat_tools().send_reply(
+            args.get("text", ""),
+            ctx,
+            reply_to_index=args.get("reply_to_index"),
+            image_path=args.get("image_path"),
+        )
+
+    async def _tool_stay_silent(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        return await self._chat_tools().stay_silent(args.get("reason", ""), ctx)
+
+    async def _tool_send_to_channel(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._chat_tools().send_to_channel(
+            args.get("channel_alias", ""), args.get("text", ""), ctx
+        )
+
+    async def _tool_list_feed_posts(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._feed_tools().list_feed_posts(
+            limit=int(args.get("limit", 20) or 20),
+            tag=args.get("tag"),
+            ctx=ctx,
+        )
+
+    async def _tool_read_feed_post(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._feed_tools().read_feed_post(args.get("post_id", ""), ctx)
+
+    async def _tool_create_feed_post(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._feed_tools().create_feed_post(
+            args.get("content", ""),
+            tags=args.get("tags"),
+            image_path=args.get("image_path"),
+            ctx=ctx,
+        )
+
+    async def _tool_reply_feed_post(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._feed_tools().reply_feed_post(
+            args.get("post_id", ""),
+            args.get("content", ""),
+            parent_reply_id=args.get("parent_reply_id"),
+            ctx=ctx,
+        )
+
+    async def _tool_like_feed_post(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._feed_tools().like_feed_post(args.get("post_id", ""), ctx)
+
+    async def _tool_read_memory(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del args, ctx
+        return await self._memory_tools().read_memory()
+
+    async def _tool_append_memory(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().append_memory(args.get("entry", ""))
+
+    async def _tool_update_memory_section(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().update_memory_section(
+            args.get("section", ""), args.get("content", "")
+        )
+
+    async def _tool_update_user_profile(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().update_user_profile(args.get("content", ""))
+
+    async def _tool_list_skills(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del args, ctx
+        return await self._skill_tools().list_skills()
+
+    async def _tool_read_skill(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del ctx
+        return await self._skill_tools().read_skill(args.get("slug", ""))
+
+    async def _tool_upsert_skill(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del ctx
+        return await self._skill_tools().upsert_skill(
+            action=args.get("action", "create"),
+            slug=args.get("slug", ""),
+            title=args.get("title", ""),
+            summary=args.get("summary", ""),
+            tags=args.get("tags"),
+            triggers=args.get("triggers"),
+            non_triggers=args.get("non_triggers"),
+            body=args.get("body", ""),
+            user_requested=bool(args.get("user_requested", False)),
+            supersede_slug=args.get("supersede_slug"),
+        )
+
+    async def _tool_archive_skill(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._skill_tools().archive_skill(
+            args.get("slug", ""), reason=str(args.get("reason") or "")
+        )
+
+    async def _tool_audit_skills(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del args, ctx
+        return await self._skill_tools().audit_skills()
+
+    async def _tool_read_file(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del ctx
+        return await self._filesystem_tools().read_file(
+            args.get("relative_path", "")
+        )
+
+    async def _tool_write_file(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del ctx
+        return await self._filesystem_tools().write_file(
+            args.get("relative_path", ""), args.get("content", "")
+        )
+
+    async def _tool_list_dir(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        del ctx
+        return await self._filesystem_tools().list_dir(
+            args.get("relative_path", ".")
+        )
+
+    async def _tool_run_shell(self, args: dict[str, Any], ctx: TurnContext) -> Any:
+        if not self.enable_shell:
+            raise PermissionError("run_shell is disabled for this bot")
+        return await self._shell_tools().run_shell(
+            args.get("command", ""),
+            timeout_sec=args.get("timeout_sec", 15),
+            ctx=ctx,
+        )
+
+    # ------------------------------------------------------------------
+    # Argument parsing / execution
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _error_json(error: str, message: str, **extra: Any) -> str:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": error,
+            "message": message,
+        }
+        payload.update(extra)
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+    @staticmethod
+    def _parse_arguments(arguments: Any) -> dict[str, Any]:
+        value = arguments
+        if value is None:
+            return {}
+        if isinstance(value, Mapping):
+            return dict(value)
+        if not isinstance(value, str):
+            raise TypeError("arguments must be a JSON object string or mapping")
+        text = value.strip()
+        if not text:
+            return {}
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip().startswith("```"):
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start != -1 and end != -1 and end > start:
+                try:
+                    parsed = json.loads(text[start : end + 1])
+                except ValueError as exc:
+                    raise ValueError(f"invalid JSON arguments: {exc}") from exc
+            else:
+                raise ValueError("invalid JSON arguments") from None
+        if isinstance(parsed, str):
+            try:
+                parsed = json.loads(parsed)
+            except ValueError as exc:
+                raise ValueError(f"invalid JSON arguments: {exc}") from exc
+        if parsed is None:
+            return {}
+        if not isinstance(parsed, dict):
+            raise TypeError("arguments must decode to a JSON object")
+        return parsed
+
+    @staticmethod
+    def _coerce_arguments(
+        args: dict[str, Any], schema: dict[str, Any]
+    ) -> dict[str, Any]:
+        properties = schema.get("properties") or {}
+        required = list(schema.get("required") or [])
+        coerced = dict(args)
+        for key in required:
+            if key not in coerced:
+                raise ValueError(f"missing required parameter: {key}")
+        for key, prop in properties.items():
+            if not isinstance(prop, Mapping):
+                continue
+            if key not in coerced:
+                if "default" in prop:
+                    coerced[key] = prop["default"]
+                continue
+            value = coerced[key]
+            expected = prop.get("type")
+            if expected == "string":
+                if value is None:
+                    if key in required:
+                        raise ValueError(f"parameter {key} must be a string")
+                elif not isinstance(value, str):
+                    coerced[key] = str(value)
+            elif expected == "integer":
+                if isinstance(value, bool):
+                    raise ValueError(f"parameter {key} must be an integer")
+                if isinstance(value, str):
+                    try:
+                        coerced[key] = int(value.strip())
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"parameter {key} must be an integer"
+                        ) from exc
+                elif isinstance(value, float) and value.is_integer():
+                    coerced[key] = int(value)
+                elif not isinstance(value, int):
+                    raise ValueError(f"parameter {key} must be an integer")
+            elif expected == "number":
+                if isinstance(value, bool):
+                    raise ValueError(f"parameter {key} must be a number")
+                if isinstance(value, str):
+                    try:
+                        coerced[key] = float(value.strip())
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"parameter {key} must be a number"
+                        ) from exc
+                elif not isinstance(value, (int, float)):
+                    raise ValueError(f"parameter {key} must be a number")
+            elif expected == "boolean":
+                if isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if lowered in {"true", "1", "yes", "y", "on"}:
+                        coerced[key] = True
+                    elif lowered in {"false", "0", "no", "n", "off", ""}:
+                        coerced[key] = False
+                    else:
+                        raise ValueError(f"parameter {key} must be a boolean")
+                elif isinstance(value, (bool, int)):
+                    coerced[key] = bool(value)
+                elif value is not None:
+                    raise ValueError(f"parameter {key} must be a boolean")
+            elif expected == "array":
+                if isinstance(value, str):
+                    stripped = value.strip()
+                    if stripped.startswith("["):
+                        try:
+                            value = json.loads(stripped)
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"parameter {key} must be an array"
+                            ) from exc
+                    elif not stripped:
+                        value = []
+                    else:
+                        value = [item.strip() for item in stripped.split(",") if item.strip()]
+                if isinstance(value, tuple):
+                    value = list(value)
+                if not isinstance(value, list):
+                    raise ValueError(f"parameter {key} must be an array")
+                if prop.get("items", {}).get("type") == "string":
+                    value = [
+                        item if isinstance(item, str) else str(item)
+                        for item in value
+                    ]
+                coerced[key] = value
+            elif expected == "object":
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"parameter {key} must be an object"
+                        ) from exc
+                if not isinstance(value, Mapping):
+                    raise ValueError(f"parameter {key} must be an object")
+                coerced[key] = dict(value)
+        return coerced
+
+    async def _invoke_handler(
+        self, handler: Callable[..., Any], args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        try:
+            signature = inspect.signature(handler)
+            positional = [
+                param
+                for param in signature.parameters.values()
+                if param.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            has_varargs = any(
+                param.kind == inspect.Parameter.VAR_POSITIONAL
+                for param in signature.parameters.values()
+            )
+            has_varkw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in signature.parameters.values()
+            )
+            if has_varargs or len(positional) >= 2:
+                result = handler(args, ctx)
+            elif len(positional) == 1:
+                name = positional[0].name.lower()
+                if name in {"args", "arguments", "payload", "params"}:
+                    result = handler(args)
+                else:
+                    result = handler(args)
+            elif has_varkw:
+                result = handler(**args)
+            else:
+                result = handler()
+        except TypeError:
+            # Fallback for unusual callables/test doubles.
+            try:
+                result = handler(args, ctx)
+            except TypeError:
+                result = handler(args)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def execute(
+        self,
+        name: str,
+        arguments: Any = None,
+        ctx: TurnContext | None = None,
+        *,
+        arguments_json: Any = None,
+    ) -> str:
+        if arguments is None and arguments_json is not None:
+            arguments = arguments_json
+        tool = self._tools.get(name)
+        if tool is None:
+            return self._error_json(
+                "unknown_tool",
+                f"unknown tool: {name}",
+                tool=name,
+            )
+        try:
+            args = self._parse_arguments(arguments)
+            args = self._coerce_arguments(args, tool["parameters"])
+        except Exception as exc:  # noqa: BLE001 - bad args return JSON error
+            return self._error_json(
+                "invalid_arguments",
+                str(exc),
+                tool=name,
+            )
+        active_ctx = (
+            ctx
+            or self.turn_context
+            or getattr(self.actor, "current_turn_context", None)
+            if self.actor is not None
+            else ctx or self.turn_context
+        )
+        if active_ctx is None:
+            active_ctx = TurnContext(
+                channel_type="cli",
+                channel_id="terminal",
+                channel_label="终端 CLI",
+                mandatory_reply=True,
+            )
+        try:
+            result = await self._invoke_handler(tool["handler"], args, active_ctx)
+        except Exception as exc:  # noqa: BLE001 - one tool error must not crash loop
+            return self._error_json(
+                "tool_error",
+                str(exc),
+                tool=name,
+                error_type=type(exc).__name__,
+            )
+        if isinstance(result, str):
+            stripped = result.strip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    json.loads(stripped)
+                    return result
+                except ValueError:
+                    pass
+            return json.dumps(
+                {"ok": True, "result": result}, ensure_ascii=False, default=str
+            )
+        if result is None:
+            return json.dumps({"ok": True}, ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False, default=str)
+
+    call_tool = execute
+    run_tool = execute
+
+
+__all__ = [
+    "TOOL_ORDER",
+    "TOOL_SCHEMAS",
+    "ToolRegistry",
+    "TurnContext",
+]

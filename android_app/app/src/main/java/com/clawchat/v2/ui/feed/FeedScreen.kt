@@ -1,0 +1,619 @@
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class
+)
+
+package com.clawchat.v2.ui.feed
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Comment
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import com.clawchat.v2.AppContainer
+import com.clawchat.v2.data.local.FeedPostEntity
+import com.clawchat.v2.data.remote.Attachment
+import com.clawchat.v2.ui.common.AuthImage
+import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
+import com.clawchat.v2.ui.common.TagChip
+import com.clawchat.v2.ui.common.UserAvatar
+import com.clawchat.v2.ui.common.extractHashtags
+import com.clawchat.v2.ui.common.formatRelativeTime
+import com.clawchat.v2.ui.common.parseAttachments
+import com.clawchat.v2.ui.common.parseFeedFilter
+import com.clawchat.v2.ui.common.parseTags
+import com.clawchat.v2.ui.common.splitContentWithHashtags
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun FeedScreen(
+    container: AppContainer,
+    onOpenPost: (String) -> Unit,
+    onComposePost: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
+    val users by container.chatRepository.users.collectAsState(initial = emptyList())
+    val botMap = remember(bots) { bots.associateBy { it.id } }
+    val userMap = remember(users) { users.associateBy { it.id } }
+
+    var searchText by remember { mutableStateOf("") }
+    val filter = remember(searchText) { parseFeedFilter(searchText) }
+    val postsFlow = remember(filter.query, filter.tag) {
+        container.feedRepository.observeFeed(filter.query, filter.tag)
+    }
+    val posts by postsFlow.collectAsState(initial = emptyList())
+
+    val listState = rememberLazyListState()
+    var refreshing by remember { mutableStateOf(false) }
+    var loadingInitial by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var hasMore by remember { mutableStateOf(true) }
+    var viewerImage by remember { mutableStateOf<Attachment?>(null) }
+
+    LaunchedEffect(filter.query, filter.tag) {
+        loadingInitial = true
+        hasMore = true
+        loadingMore = false
+        if (listState.firstVisibleItemIndex > 0) {
+            listState.scrollToItem(0)
+        }
+        delay(180)
+        val more = container.feedRepository.refreshFeed(
+            before = null,
+            limit = 20,
+            tag = filter.tag.takeIf { it.isNotBlank() },
+            query = filter.query.takeIf { it.isNotBlank() }
+        )
+        hasMore = more
+        loadingInitial = false
+    }
+
+    fun refresh() {
+        if (refreshing) return
+        refreshing = true
+        scope.launch {
+            val more = container.feedRepository.refreshFeed(
+                before = null,
+                limit = 20,
+                tag = filter.tag.takeIf { it.isNotBlank() },
+                query = filter.query.takeIf { it.isNotBlank() }
+            )
+            hasMore = more
+            refreshing = false
+        }
+    }
+
+    fun loadMore() {
+        if (loadingMore || !hasMore) return
+        val last = posts.lastOrNull() ?: return
+        loadingMore = true
+        scope.launch {
+            val more = container.feedRepository.refreshFeed(
+                before = last.createdAt,
+                beforeId = last.id,
+                limit = 20,
+                tag = filter.tag.takeIf { it.isNotBlank() },
+                query = filter.query.takeIf { it.isNotBlank() }
+            )
+            hasMore = more
+            loadingMore = false
+        }
+    }
+
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 2
+        }
+    }
+
+    LaunchedEffect(shouldLoadMore, loadingInitial) {
+        if (shouldLoadMore && !loadingInitial) {
+            loadMore()
+        }
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("广场", fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "朋友们的公开动态",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onComposePost) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "发布动态"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            OutlinedTextField(
+                value = searchText,
+                onValueChange = { searchText = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                placeholder = { Text("搜索动态或 #话题") },
+                leadingIcon = {
+                    Icon(Icons.Filled.Search, contentDescription = null)
+                },
+                trailingIcon = {
+                    if (searchText.isNotEmpty()) {
+                        IconButton(onClick = { searchText = "" }) {
+                            Icon(Icons.Filled.Close, contentDescription = "清除筛选")
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp)
+            )
+            if (filter.tag.isNotBlank() || filter.query.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (filter.tag.isNotBlank()) {
+                        TagChip(text = "#${filter.tag}", selected = true)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    if (filter.query.isNotBlank()) {
+                        Text(
+                            text = "关键词：${filter.query}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    TextButton(onClick = { searchText = "" }) {
+                        Text("清除筛选")
+                    }
+                }
+            }
+
+            PullToRefreshBox(
+                isRefreshing = refreshing,
+                onRefresh = { refresh() },
+                modifier = Modifier.fillMaxSize()
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (loadingInitial && posts.isEmpty()) {
+                        item(key = "loading") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 80.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                    } else if (posts.isEmpty()) {
+                        item(key = "empty") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 80.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Explore,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(56.dp)
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    text = if (filter.tag.isNotBlank() || filter.query.isNotBlank()) {
+                                        "没有找到相关动态"
+                                    } else {
+                                        "广场还很安静"
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (filter.tag.isBlank() && filter.query.isBlank()) {
+                                    Text(
+                                        text = "点击右上角 + 发布第一条动态吧",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(
+                            items = posts,
+                            key = { it.id }
+                        ) { post ->
+                            val liveBot = if (post.authorType == "bot") {
+                                botMap[post.authorId]
+                            } else {
+                                null
+                            }
+                            val liveUser = if (post.authorType != "bot") {
+                                userMap[post.authorId]
+                            } else {
+                                null
+                            }
+                            FeedPostCard(
+                                post = post,
+                                displayName = liveBot?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: post.authorName.ifBlank { "朋友" },
+                                avatarUrl = liveBot?.avatarUrl
+                                    ?: liveUser?.avatarUrl
+                                    ?: post.authorAvatarUrl,
+                                authorOnline = liveBot?.online ?: liveUser?.online ?: false,
+                                onOpenDetail = { onOpenPost(post.id) },
+                                onTagClick = { tag -> searchText = "#$tag" },
+                                onToggleLike = {
+                                    scope.launch {
+                                        container.feedRepository.toggleLike(post.id)
+                                    }
+                                },
+                                onOpenImage = { attachment -> viewerImage = attachment }
+                            )
+                        }
+                        item(key = "footer") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    loadingMore -> CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    hasMore -> TextButton(onClick = { loadMore() }) {
+                                        Text("加载更多")
+                                    }
+                                    else -> Text(
+                                        text = "没有更多了",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    viewerImage?.let { attachment ->
+        if (attachment.url.isNotBlank()) {
+            FullscreenImageViewerDialog(
+                imageUrlOrLocalPath = attachment.url,
+                filename = attachment.filename,
+                mediaRepository = container.mediaRepository,
+                onDismiss = { viewerImage = null }
+            )
+        }
+    }
+}
+
+@Composable
+private fun FeedPostCard(
+    post: FeedPostEntity,
+    displayName: String,
+    avatarUrl: String?,
+    authorOnline: Boolean,
+    onOpenDetail: () -> Unit,
+    onTagClick: (String) -> Unit,
+    onToggleLike: () -> Unit,
+    onOpenImage: (Attachment) -> Unit
+) {
+    val attachments = remember(post.attachmentsJson) {
+        parseAttachments(post.attachmentsJson).filter { it.url.isNotBlank() }
+    }
+    val tags = remember(post.tagsJson) { parseTags(post.tagsJson) }
+    val segments = remember(post.content) { splitContentWithHashtags(post.content) }
+    val tagsInContent = remember(post.content) { extractHashtags(post.content) }
+    val extraTags = tags.filterNot { it in tagsInContent }
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val contentAnnotated = remember(post.content, primaryColor) {
+        buildAnnotatedString {
+            for (segment in segments) {
+                if (segment.isTag) {
+                    val tag = segment.tag
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "TAG",
+                            linkInteractionListener = { onTagClick(tag) }
+                        )
+                    ) {
+                        withStyle(
+                            SpanStyle(
+                                color = primaryColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        ) {
+                            append(segment.text)
+                        }
+                    }
+                } else {
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = "OPEN",
+                            linkInteractionListener = { onOpenDetail() }
+                        )
+                    ) {
+                        append(segment.text)
+                    }
+                }
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenDetail() }
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                UserAvatar(
+                    url = avatarUrl,
+                    displayName = displayName,
+                    size = 42.dp,
+                    online = authorOnline
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(1.dp))
+                    Text(
+                        text = formatRelativeTime(post.createdAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (post.content.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = contentAnnotated,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                )
+            }
+            if (extraTags.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    extraTags.forEach { tag ->
+                        TagChip(
+                            text = "#$tag",
+                            onClick = { onTagClick(tag) }
+                        )
+                    }
+                }
+            }
+            if (attachments.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                FeedImageGrid(
+                    attachments = attachments,
+                    onImageClick = onOpenImage
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clickable { onToggleLike() }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (post.likedByMe) {
+                            Icons.Filled.Favorite
+                        } else {
+                            Icons.Filled.FavoriteBorder
+                        },
+                        contentDescription = if (post.likedByMe) "取消点赞" else "点赞",
+                        tint = if (post.likedByMe) {
+                            Color(0xFFFF4D6D)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = post.likeCount.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (post.likedByMe) {
+                            Color(0xFFFF4D6D)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Row(
+                    modifier = Modifier
+                        .clickable { onOpenDetail() }
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Comment,
+                        contentDescription = "评论",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = post.replyCount.toString(),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FeedImageGrid(
+    attachments: List<Attachment>,
+    onImageClick: (Attachment) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val images = attachments.filter { it.url.isNotBlank() }.take(9)
+    if (images.isEmpty()) return
+    if (images.size == 1) {
+        val attachment = images.first()
+        AuthImage(
+            model = attachment.url,
+            contentDescription = attachment.filename.ifBlank { "动态图片" },
+            modifier = Modifier
+                .fillMaxWidth(0.78f)
+                .aspectRatio(4f / 3f),
+            shape = RoundedCornerShape(12.dp),
+            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            onClick = { onImageClick(attachment) }
+        )
+    } else {
+        val columns = if (images.size <= 4) 2 else 3
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            images.chunked(columns).forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    rowItems.forEach { attachment ->
+                        AuthImage(
+                            model = attachment.url,
+                            contentDescription = attachment.filename.ifBlank { "动态图片" },
+                            modifier = Modifier
+                                .weight(1f)
+                                .aspectRatio(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                            onClick = { onImageClick(attachment) }
+                        )
+                    }
+                    repeat(columns - rowItems.size) {
+                        Spacer(
+                            modifier = Modifier
+                                .weight(1f)
+                                .aspectRatio(1f)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

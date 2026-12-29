@@ -1,0 +1,42 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Runtime & Data
+.env
+.env.*
+!.env.example
+bots.yaml
+/data/
+/bots/
+/docs/
+bots/*/session.sqlite*
+bots/*/session.lock
+bots/*/workspace/
+bots/*/.cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+
+# Android / Gradle
+android_app/.gradle/
+android_app/build/
+android_app/app/build/
+**/outputs/
+*.apk
+*.aab
+android_app/local.properties
+android_app/.idea/
+*.keystore
+*.jks
+
+# Legacy backups & OS
+legacy/
+.DS_Store
+**/.DS_Store
+._*

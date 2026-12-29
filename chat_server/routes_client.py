@@ -1,0 +1,745 @@
+# ruff: noqa: B008
+"""Client REST API: health, auth, users, bots, conversations, messages, media."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+
+from .auth import (
+    create_access_token,
+    verify_password,
+)
+from .config import ServerConfig
+from .db import ChatDatabase
+from .delivery import (
+    broadcast_conversation_updated,
+    broadcast_message_created,
+    broadcast_message_deleted,
+    notify_message_inbound,
+)
+from .deps import (
+    get_config,
+    get_coord,
+    get_current_user,
+    get_db,
+    get_hub,
+    require_admin,
+)
+from .errors import (
+    conflict,
+    forbidden,
+    not_a_member,
+    not_found,
+    validation_error,
+)
+from .schemas import (
+    AddMembersRequest,
+    AvatarUpdateRequest,
+    CreateBotRequest,
+    CreateConversationRequest,
+    CreateUserRequest,
+    LoginRequest,
+    SendMessageRequest,
+    UpdateConversationRequest,
+    UpdateMeRequest,
+    UpdateSettingsRequest,
+)
+from .serializers import (
+    attachment_view,
+    bot_profile,
+    conversation_view,
+    message_view,
+    user_profile,
+)
+from .upload_utils import ingest_upload, media_file_response
+from .ws_hub import WebSocketHub
+
+router = APIRouter()
+
+
+def _unique(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
+def _get_conversation_or_404(db: ChatDatabase, conv_id: str) -> dict[str, Any]:
+    conv = db.get_conversation(conv_id)
+    if conv is None:
+        raise not_found("会话不存在")
+    return conv
+
+
+def _require_member(
+    db: ChatDatabase, conv_id: str, user_id: str
+) -> dict[str, Any]:
+    membership = db.get_member(conv_id, "user", user_id)
+    if membership is None:
+        raise not_a_member()
+    return membership
+
+
+def _require_manager(
+    db: ChatDatabase, conv_id: str, user: dict[str, Any]
+) -> dict[str, Any]:
+    _get_conversation_or_404(db, conv_id)
+    if user.get("role") == "admin":
+        membership = db.get_member(conv_id, "user", user["id"])
+        return membership or {
+            "conversation_id": conv_id,
+            "member_type": "user",
+            "member_id": user["id"],
+            "member_role": "admin",
+        }
+    membership = db.get_member(conv_id, "user", user["id"])
+    if membership is None:
+        raise not_a_member()
+    if membership["member_role"] not in {"owner", "admin"}:
+        raise forbidden("只有群主或管理员可以执行此操作")
+    return membership
+
+
+def _validate_owned_upload(
+    db: ChatDatabase,
+    upload_id: str,
+    owner_type: str,
+    owner_id: str,
+) -> dict[str, Any]:
+    upload = db.get_upload(upload_id)
+    if upload is None:
+        raise not_found("附件不存在")
+    if upload["owner_type"] != owner_type or upload["owner_id"] != owner_id:
+        raise forbidden("无权使用该附件")
+    return upload
+
+
+def _require_upload_kind(
+    upload: dict[str, Any], expected: str, message: str
+) -> None:
+    if upload["kind"] != expected:
+        raise validation_error(message)
+
+
+def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "autonomyEnabled": bool(settings["autonomy_enabled"]),
+        "emergencyMaxBotStreak": int(settings["emergency_max_bot_streak"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3.1 Health / auth / profiles / admin
+# ---------------------------------------------------------------------------
+@router.get("/health")
+async def health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "service": "clawchat",
+        "version": "2.0.0",
+        "time": int(time.time() * 1000),
+    }
+
+
+@router.post("/api/auth/login")
+async def login(
+    payload: LoginRequest,
+    db: ChatDatabase = Depends(get_db),
+    config: ServerConfig = Depends(get_config),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    user = db.get_user_by_username(payload.username)
+    if user is None or not verify_password(payload.password, user["password_hash"]):
+        from .errors import unauthorized
+
+        raise unauthorized("用户名或密码错误")
+    token = create_access_token(
+        user["id"], config.jwt_secret, config.jwt_expire_seconds
+    )
+    online = hub.is_user_online(user["id"])
+    return {"accessToken": token, "user": user_profile(user, online)}
+
+
+@router.get("/api/me")
+async def get_me(
+    user: dict[str, Any] = Depends(get_current_user),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    return {"user": user_profile(user, hub.is_user_online(user["id"]))}
+
+
+@router.put("/api/me")
+async def update_me(
+    payload: UpdateMeRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    fields = payload.model_dump(exclude_unset=True)
+    updates: dict[str, Any] = {}
+    if "display_name" in fields:
+        value = fields["display_name"]
+        if value is None or not str(value).strip():
+            raise validation_error("昵称不能为空")
+        updates["display_name"] = str(value).strip()
+    if "bio" in fields:
+        value = fields["bio"]
+        updates["bio"] = "" if value is None else str(value)
+    if "avatar_upload_id" in fields:
+        upload_id = fields["avatar_upload_id"]
+        if upload_id is None:
+            updates["avatar_upload_id"] = None
+        else:
+            upload = db.get_upload(upload_id)
+            if upload is None:
+                raise not_found("头像附件不存在")
+            _require_upload_kind(upload, "image", "头像附件必须为图片")
+            if (
+                upload["owner_type"] != "user"
+                or upload["owner_id"] != user["id"]
+            ):
+                raise forbidden("无权使用该头像附件")
+            updates["avatar_upload_id"] = upload_id
+    if updates:
+        updated = await db.write_transaction(
+            db.update_user, user["id"], **updates
+        )
+        if updated is None:
+            raise not_found("用户不存在")
+        user = updated
+    return {"user": user_profile(user, hub.is_user_online(user["id"]))}
+
+
+@router.get("/api/users")
+async def list_users(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    return {
+        "users": [
+            user_profile(item, hub.is_user_online(item["id"]))
+            for item in db.list_users()
+        ]
+    }
+
+
+@router.post("/api/admin/users", status_code=201)
+async def admin_create_user(
+    payload: CreateUserRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    username = payload.username.strip()
+    display_name = payload.display_name.strip()
+    if not username or not display_name or not payload.password:
+        raise validation_error("用户名、昵称和密码不能为空")
+    if db.get_user_by_username(username) is not None:
+        raise conflict("用户名已存在")
+    try:
+        created = await db.write_transaction(
+            db.create_user,
+            username,
+            display_name,
+            password=payload.password,
+            role="user",
+        )
+    except sqlite3.IntegrityError as exc:
+        raise conflict("用户名已存在") from exc
+    return {
+        "user": user_profile(created, hub.is_user_online(created["id"]))
+    }
+
+
+@router.get("/api/bots")
+async def list_bots(
+    _user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    return {
+        "bots": [
+            bot_profile(bot, hub.is_bot_online(bot["id"]))
+            for bot in db.list_bots()
+        ]
+    }
+
+
+@router.post("/api/admin/bots", status_code=201)
+async def admin_create_bot(
+    payload: CreateBotRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    account_id = payload.account_id.strip()
+    display_name = payload.display_name.strip()
+    if not account_id or not display_name:
+        raise validation_error("accountId 和 displayName 不能为空")
+    if db.get_bot_by_account(account_id) is not None:
+        raise conflict("Bot 账号已存在")
+    try:
+        bot, token = await db.write_transaction(
+            db.create_bot,
+            account_id,
+            display_name,
+            payload.bio or "",
+        )
+    except sqlite3.IntegrityError as exc:
+        raise conflict("Bot 账号已存在") from exc
+    return {
+        "bot": bot_profile(bot, hub.is_bot_online(bot["id"])),
+        "token": token,
+    }
+
+
+@router.put("/api/bots/{bot_id}/avatar")
+async def update_bot_avatar(
+    bot_id: str,
+    payload: AvatarUpdateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    bot = db.get_bot(bot_id)
+    if bot is None:
+        raise not_found("Bot 不存在")
+    is_admin = user.get("role") == "admin"
+    if not is_admin and not db.user_shares_conversation_with_bot(
+        user["id"], bot_id
+    ):
+        raise forbidden("只有管理员或同会话成员可以修改 Bot 头像")
+    upload = db.get_upload(payload.avatar_upload_id)
+    if upload is None:
+        raise not_found("头像附件不存在")
+    _require_upload_kind(upload, "image", "头像附件必须为图片")
+    if not is_admin:
+        owned_by_user = (
+            upload["owner_type"] == "user"
+            and upload["owner_id"] == user["id"]
+        )
+        owned_by_bot = (
+            upload["owner_type"] == "bot"
+            and upload["owner_id"] == bot_id
+        )
+        if not (owned_by_user or owned_by_bot):
+            raise forbidden("无权使用该头像附件")
+    updated = await db.write_transaction(
+        db.update_bot, bot_id, avatar_upload_id=payload.avatar_upload_id
+    )
+    if updated is None:
+        raise not_found("Bot 不存在")
+    return {
+        "bot": bot_profile(updated, hub.is_bot_online(updated["id"]))
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3.2 Conversations / group management
+# ---------------------------------------------------------------------------
+@router.get("/api/conversations")
+async def list_conversations(
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    convs = db.list_conversations_for_user(user["id"])
+    return {
+        "conversations": [
+            conversation_view(db, hub, conv) for conv in convs
+        ]
+    }
+
+
+@router.post("/api/conversations")
+async def create_conversation(
+    payload: CreateConversationRequest,
+    response: Response,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    user_ids = _unique([uid for uid in payload.user_ids if uid != user["id"]])
+    bot_ids = _unique(payload.bot_ids)
+
+    if payload.type == "direct":
+        target_count = len(user_ids) + len(bot_ids)
+        if target_count != 1:
+            raise validation_error("私聊必须且只能指定一个用户或 Bot")
+        if user_ids:
+            target_type = "user"
+            target_id = user_ids[0]
+            if db.get_user(target_id) is None:
+                raise not_found("目标用户不存在")
+        else:
+            target_type = "bot"
+            target_id = bot_ids[0]
+            if db.get_bot(target_id) is None:
+                raise not_found("目标 Bot 不存在")
+        conv, created = await db.write_transaction(
+            db.get_or_create_direct,
+            user["id"],
+            target_type,
+            target_id,
+        )
+        if created:
+            await broadcast_conversation_updated(db, hub, conv["id"])
+        response.status_code = 201 if created else 200
+        return {"conversation": conversation_view(db, hub, conv)}
+
+    for uid in user_ids:
+        if db.get_user(uid) is None:
+            raise not_found("成员用户不存在")
+    for bid in bot_ids:
+        if db.get_bot(bid) is None:
+            raise not_found("成员 Bot 不存在")
+    title = payload.title
+    if title is not None:
+        title = title.strip() or None
+    conv = await db.write_transaction(
+        db.create_group,
+        user["id"],
+        title,
+        user_ids,
+        bot_ids,
+    )
+    await broadcast_conversation_updated(db, hub, conv["id"])
+    response.status_code = 201
+    return {"conversation": conversation_view(db, hub, conv)}
+
+
+@router.patch("/api/conversations/{conv_id}")
+async def update_conversation(
+    conv_id: str,
+    payload: UpdateConversationRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    _require_manager(db, conv_id, user)
+    fields = payload.model_dump(exclude_unset=True)
+    updates: dict[str, Any] = {}
+    if "title" in fields:
+        value = fields["title"]
+        if value is None:
+            updates["title"] = None
+        else:
+            stripped = str(value).strip()
+            if not stripped:
+                raise validation_error("群名称不能为空")
+            updates["title"] = stripped
+    if "avatar_upload_id" in fields:
+        upload_id = fields["avatar_upload_id"]
+        if upload_id is None:
+            updates["avatar_upload_id"] = None
+        else:
+            upload = db.get_upload(upload_id)
+            if upload is None:
+                raise not_found("头像附件不存在")
+            _require_upload_kind(upload, "image", "头像附件必须为图片")
+            if user.get("role") != "admin" and not (
+                upload["owner_type"] == "user"
+                and upload["owner_id"] == user["id"]
+            ):
+                raise forbidden("无权使用该头像附件")
+            updates["avatar_upload_id"] = upload_id
+    if updates:
+        conv = await db.write_transaction(
+            db.update_conversation, conv_id, **updates
+        )
+        if conv is None:
+            raise not_found("会话不存在")
+        await broadcast_conversation_updated(db, hub, conv_id)
+    else:
+        conv = _get_conversation_or_404(db, conv_id)
+    return {"conversation": conversation_view(db, hub, conv)}
+
+
+@router.post("/api/conversations/{conv_id}/members")
+async def add_conversation_members(
+    conv_id: str,
+    payload: AddMembersRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    conv = _get_conversation_or_404(db, conv_id)
+    _require_manager(db, conv_id, user)
+    if conv["type"] != "group":
+        raise validation_error("私聊不支持添加成员")
+    user_ids = _unique(payload.user_ids)
+    bot_ids = _unique(payload.bot_ids)
+    for uid in user_ids:
+        if db.get_user(uid) is None:
+            raise not_found("成员用户不存在")
+    for bid in bot_ids:
+        if db.get_bot(bid) is None:
+            raise not_found("成员 Bot 不存在")
+    added = await db.write_transaction(
+        db.add_members, conv_id, user_ids, bot_ids
+    )
+    if added:
+        await broadcast_conversation_updated(db, hub, conv_id)
+    conv = _get_conversation_or_404(db, conv_id)
+    return {"conversation": conversation_view(db, hub, conv)}
+
+
+@router.delete("/api/conversations/{conv_id}/members/{member_type}/{member_id}")
+async def remove_conversation_member(
+    conv_id: str,
+    member_type: str,
+    member_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    if member_type not in {"user", "bot"}:
+        raise validation_error("memberType 必须为 user 或 bot")
+    conv_row = _get_conversation_or_404(db, conv_id)
+    if conv_row["type"] != "group":
+        raise validation_error("私聊不支持移除或退出成员")
+    is_admin = user.get("role") == "admin"
+    is_self_leave = member_type == "user" and member_id == user["id"]
+    if not is_admin and not is_self_leave:
+        _require_manager(db, conv_id, user)
+    target = db.get_member(conv_id, member_type, member_id)
+    if target is None:
+        raise not_found("成员不在该会话中")
+    if target["member_role"] == "owner" and not is_admin and not is_self_leave:
+        raise forbidden("不能移除群主")
+    await db.write_transaction(db.remove_member, conv_id, member_type, member_id)
+    await broadcast_conversation_updated(db, hub, conv_id)
+    conv = _get_conversation_or_404(db, conv_id)
+    return {"conversation": conversation_view(db, hub, conv)}
+
+
+@router.get("/api/conversations/{conv_id}/settings")
+async def get_conversation_settings(
+    conv_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> dict[str, Any]:
+    _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    return {"settings": _settings_view(db.get_settings(conv_id))}
+
+
+@router.put("/api/conversations/{conv_id}/settings")
+async def update_conversation_settings(
+    conv_id: str,
+    payload: UpdateSettingsRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    _require_manager(db, conv_id, user)
+    fields = payload.model_dump(exclude_unset=True)
+    updates: dict[str, Any] = {}
+    if "autonomy_enabled" in fields:
+        value = fields["autonomy_enabled"]
+        if value is None:
+            raise validation_error("autonomyEnabled 不能为空")
+        updates["autonomy_enabled"] = bool(value)
+    if "emergency_max_bot_streak" in fields:
+        value = fields["emergency_max_bot_streak"]
+        if value is None:
+            raise validation_error("emergencyMaxBotStreak 不能为空")
+        updates["emergency_max_bot_streak"] = int(value)
+    if updates:
+        settings = await db.write_transaction(
+            db.update_settings, conv_id, **updates
+        )
+        await broadcast_conversation_updated(db, hub, conv_id)
+    else:
+        settings = db.get_settings(conv_id)
+    return {"settings": _settings_view(settings)}
+
+
+# ---------------------------------------------------------------------------
+# 3.3 Messages
+# ---------------------------------------------------------------------------
+@router.get("/api/conversations/{conv_id}/messages")
+async def list_messages(
+    conv_id: str,
+    after: int = Query(default=0, ge=0),
+    after_id: str = Query(default="", alias="afterId"),
+    before: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=50, ge=1),
+    q: str | None = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    rows, has_more = db.list_messages(
+        conv_id,
+        after=after,
+        after_id=after_id,
+        before=before,
+        limit=limit,
+        q=q,
+    )
+    return {
+        "messages": [message_view(db, hub, row) for row in rows],
+        "hasMore": has_more,
+    }
+
+
+@router.post("/api/conversations/{conv_id}/messages")
+async def post_message(
+    conv_id: str,
+    payload: SendMessageRequest,
+    response: Response,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+    coord: Any = Depends(get_coord),
+) -> dict[str, Any]:
+    conv = _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    if payload.client_nonce:
+        existing = db.get_message_by_nonce(
+            "user", user["id"], payload.client_nonce
+        )
+        if existing is not None:
+            if existing["conversation_id"] != conv_id:
+                raise conflict("clientNonce 已在其他会话中使用")
+            response.status_code = 200
+            return {"message": message_view(db, hub, existing)}
+    if payload.upload_id:
+        upload = _validate_owned_upload(
+            db, payload.upload_id, "user", user["id"]
+        )
+        if payload.type != "text" and upload["kind"] != payload.type:
+            raise validation_error("附件类型与消息类型不匹配")
+    if payload.reply_to_id:
+        reply_target = db.get_message(payload.reply_to_id)
+        if reply_target is None:
+            raise not_found("引用的消息不存在")
+        if reply_target["conversation_id"] != conv_id:
+            raise validation_error("引用的消息不属于该会话")
+    mentioned = _unique(payload.mentioned_bot_ids)
+    row, created = await db.write_transaction(
+        db.create_message,
+        conv_id,
+        "user",
+        user["id"],
+        payload.type,
+        text=payload.text,
+        upload_id=payload.upload_id,
+        reply_to_id=payload.reply_to_id,
+        mentioned_bot_ids=mentioned,
+        client_nonce=payload.client_nonce,
+    )
+    if created:
+        coord.record_user_message(conv_id)
+        conv = db.get_conversation(conv_id) or conv
+        await broadcast_message_created(db, hub, conv_id, row)
+        await notify_message_inbound(db, hub, coord, conv, row)
+    elif row["conversation_id"] != conv_id:
+        raise conflict("clientNonce 已在其他会话中使用")
+    response.status_code = 201 if created else 200
+    return {"message": message_view(db, hub, row)}
+
+
+@router.delete("/api/conversations/{conv_id}/messages/{msg_id}")
+async def delete_message(
+    conv_id: str,
+    msg_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    _get_conversation_or_404(db, conv_id)
+    message = db.get_message(msg_id)
+    if message is None or message["conversation_id"] != conv_id:
+        raise not_found("消息不存在")
+    can_delete = user.get("role") == "admin" or (
+        message["sender_type"] == "user"
+        and message["sender_id"] == user["id"]
+    )
+    if not can_delete:
+        raise forbidden("只能撤回自己发送的消息")
+    updated = await db.write_transaction(
+        db.delete_message, msg_id, "user", user["id"]
+    )
+    if updated is None:
+        raise not_found("消息不存在")
+    deleted_at = int(updated["deleted_at"])
+    await broadcast_message_deleted(db, hub, conv_id, msg_id, deleted_at)
+    return {"messageId": msg_id, "deletedAt": deleted_at}
+
+
+# ---------------------------------------------------------------------------
+# 3.4 Uploads and media
+# ---------------------------------------------------------------------------
+@router.post("/api/uploads", status_code=201)
+async def upload_media(
+    request: Request,
+    kind: str = Query(...),
+    filename: str | None = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    config: ServerConfig = Depends(get_config),
+) -> dict[str, Any]:
+    upload = await ingest_upload(
+        request,
+        db,
+        config,
+        owner_type="user",
+        owner_id=user["id"],
+        kind=kind,
+        filename=filename,
+    )
+    return {"upload": attachment_view(upload)}
+
+
+@router.get("/api/media/{upload_id}")
+async def get_media(
+    upload_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> Any:
+    upload = db.get_upload(upload_id)
+    if upload is None:
+        raise not_found("媒体不存在")
+    allowed = (
+        (
+            upload["owner_type"] == "user"
+            and upload["owner_id"] == user["id"]
+        )
+        or db.is_upload_in_user_conversation(upload_id, user["id"])
+        or db.is_upload_public(upload_id)
+    )
+    if not allowed:
+        raise forbidden("无权访问该媒体")
+    return media_file_response(db, upload)
+
+
+@router.get("/api/avatars/{upload_id}")
+async def get_avatar(
+    upload_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> Any:
+    upload = db.get_upload(upload_id)
+    if upload is None:
+        raise not_found("头像不存在")
+    is_owner = (
+        upload["owner_type"] == "user" and upload["owner_id"] == user["id"]
+    )
+    if upload["kind"] != "image" or not (
+        db.is_upload_avatar(upload_id) or is_owner
+    ):
+        raise forbidden("无权访问该头像")
+    return media_file_response(db, upload)

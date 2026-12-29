@@ -1,0 +1,1023 @@
+"""WebSocket + REST adapter for the standard ClawChat Bot Gateway."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import inspect
+import json
+import mimetypes
+import uuid
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..config import BotConfig, RuntimeConfig
+from ..tools.filesystem import FilesystemTools, resolve_workspace_file
+from .base import ChannelAdapter, InboundEnvelope
+
+
+def _is_loopback_url(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+
+
+class AdapterError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "adapter_error",
+        status_code: int | None = None,
+        payload: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+        self.payload = payload
+
+
+class ClawChatAdapter(ChannelAdapter):
+    """Connects one bot to ``chat_server`` via ``/ws/bot`` and ``/internal/*``."""
+
+    def __init__(
+        self,
+        bot_config: BotConfig | Any | None = None,
+        *,
+        runtime_config: RuntimeConfig | Any | None = None,
+        config: RuntimeConfig | Any | None = None,
+        chat_server_url: str | None = None,
+        server_url: str | None = None,
+        account_id: str | None = None,
+        bot_token: str | None = None,
+        actor: Any | None = None,
+        on_event: Any | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        retry_attempts: int = 3,
+        retry_base_delay: float = 0.25,
+        heartbeat_interval: float = 25.0,
+        connect_timeout: float = 3.0,
+    ) -> None:
+        if bot_config is None:
+            raise ValueError("ClawChatAdapter requires bot_config")
+        runtime = runtime_config or config
+        self.bot_config = bot_config
+        self.runtime_config = runtime
+        self.base_url = str(
+            chat_server_url
+            or server_url
+            or getattr(runtime, "chat_server_url", None)
+            or "http://127.0.0.1:8787"
+        ).rstrip("/")
+        self.account_id = str(
+            account_id
+            or getattr(bot_config, "account_id", None)
+            or getattr(bot_config, "id", "")
+        )
+        self.bot_token = str(
+            bot_token or getattr(bot_config, "bot_token", "") or ""
+        )
+        self.display_name = str(
+            getattr(bot_config, "display_name", None)
+            or getattr(bot_config, "id", None)
+            or self.account_id
+        )
+        self.bio = str(getattr(bot_config, "bio", "") or "")
+        self.actor = actor
+        self._on_event = on_event
+        self.server_bot_id: str | None = None
+        self.retry_attempts = max(0, int(retry_attempts))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self.heartbeat_interval = max(1.0, float(heartbeat_interval))
+        self.connect_timeout = max(0.0, float(connect_timeout))
+        self.is_loopback = _is_loopback_url(self.base_url)
+        self._owns_client = http_client is None
+        if http_client is not None:
+            self._client = http_client
+        elif self.is_loopback:
+            # Never let macOS HTTP_PROXY / ALL_PROXY intercept local traffic.
+            self._client = httpx.AsyncClient(timeout=30.0, trust_env=False)
+        else:
+            self._client = httpx.AsyncClient(timeout=30.0)
+        self._connected = asyncio.Event()
+        self._ws_task: asyncio.Task[Any] | None = None
+        self._ws: Any | None = None
+        self._stop_flag = False
+        self._started = False
+        self._conversation_types: dict[str, str] = {}
+        self._conversation_labels: dict[str, str] = {}
+
+    # ------------------------------------------------------------------
+    # Binding / helpers
+    # ------------------------------------------------------------------
+    def bind_actor(self, actor: Any) -> ClawChatAdapter:
+        self.actor = actor
+        return self
+
+    def _audit(
+        self,
+        event_type: str,
+        detail: dict[str, Any],
+        *,
+        channel_type: str | None = None,
+        channel_id: str | None = None,
+    ) -> None:
+        store = getattr(self.actor, "store", None) if self.actor is not None else None
+        if store is None:
+            return
+        try:
+            store.record_audit(
+                event_type,
+                channel_type=channel_type,
+                channel_id=channel_id,
+                detail=detail,
+            )
+        except Exception:  # noqa: BLE001, S110 - audit failure must not break transport
+            pass
+
+    def _auth_headers(self) -> dict[str, str]:
+        headers = {"X-Bot-Account": self.account_id}
+        if self.bot_token:
+            headers["Authorization"] = f"Bearer {self.bot_token}"
+        return headers
+
+    def _ws_url(self) -> str:
+        base = self.base_url
+        if base.startswith("https://"):
+            base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
+            base = "ws://" + base[len("http://") :]
+        return base + "/ws/bot"
+
+    async def _sleep_backoff(self, attempt: int) -> None:
+        if self.retry_base_delay <= 0:
+            return
+        await asyncio.sleep(self.retry_base_delay * (2 ** attempt))
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def start(self) -> None:
+        if self._started and self._ws_task is not None and not self._ws_task.done():
+            return
+        self._stop_flag = False
+        self._started = True
+        self._connected.clear()
+        await self._sync_profile()
+        self._ws_task = asyncio.create_task(
+            self._ws_loop(), name=f"clawchat-ws-{self.account_id}"
+        )
+        if self.connect_timeout > 0:
+            try:
+                await asyncio.wait_for(
+                    self._connected.wait(), timeout=self.connect_timeout
+                )
+            except TimeoutError:
+                pass
+
+    async def stop(self) -> None:
+        self._stop_flag = True
+        self._started = False
+        self._connected.clear()
+        task = self._ws_task
+        self._ws_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                pass
+        ws = self._ws
+        self._ws = None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if self._owns_client:
+            try:
+                await self._client.aclose()
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    async def _sync_profile(self) -> None:
+        try:
+            data = await self._request(
+                "PUT",
+                "/internal/bots/profile",
+                json_body={"displayName": self.display_name, "bio": self.bio},
+                retries=0,
+            )
+            if isinstance(data, Mapping):
+                bot = data.get("bot")
+                if isinstance(bot, Mapping) and bot.get("id"):
+                    self.server_bot_id = str(bot["id"])
+        except Exception as exc:  # noqa: BLE001 - profile sync is best effort
+            self._audit(
+                "error",
+                {"kind": "profile_sync", "error": str(exc)},
+            )
+
+    # ------------------------------------------------------------------
+    # WebSocket loop
+    # ------------------------------------------------------------------
+    def _ws_connect_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "additional_headers": self._auth_headers(),
+            "open_timeout": 10,
+            "ping_interval": None,
+            "max_size": 8 * 1024 * 1024,
+        }
+        if self.is_loopback:
+            try:
+                import websockets
+
+                parameters = inspect.signature(websockets.connect).parameters
+            except (ImportError, TypeError, ValueError):
+                parameters = {}
+            if "proxy" in parameters:
+                kwargs["proxy"] = None
+        return kwargs
+
+    async def _ws_loop(self) -> None:
+        delay = 0.5
+        while not self._stop_flag:
+            ping_task: asyncio.Task[Any] | None = None
+            try:
+                import websockets
+
+                async with websockets.connect(
+                    self._ws_url(),
+                    **self._ws_connect_kwargs(),
+                ) as ws:
+                    self._ws = ws
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "auth",
+                                "accountId": self.account_id,
+                                "token": self.bot_token,
+                            }
+                        )
+                    )
+                    raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                    auth_frame = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+                    if (
+                        not isinstance(auth_frame, Mapping)
+                        or auth_frame.get("type") != "auth.ok"
+                    ):
+                        raise AdapterError(
+                            "bot websocket authentication failed",
+                            code="ws_auth_failed",
+                        )
+                    bot = auth_frame.get("bot")
+                    if isinstance(bot, Mapping) and bot.get("id"):
+                        self.server_bot_id = str(bot["id"])
+                    delay = 0.5
+                    self._connected.set()
+                    ping_task = asyncio.create_task(self._ping_loop(ws))
+                    while not self._stop_flag:
+                        raw = await ws.recv()
+                        await self._handle_raw(raw)
+                    break
+            except asyncio.CancelledError:
+                if self._stop_flag:
+                    break
+                raise
+            except Exception as exc:  # noqa: BLE001 - reconnect loop
+                self._connected.clear()
+                self._ws = None
+                if self._stop_flag:
+                    break
+                self._audit(
+                    "error",
+                    {"kind": "ws_reconnect", "error": str(exc)},
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30.0)
+            finally:
+                self._connected.clear()
+                self._ws = None
+                if ping_task is not None and not ping_task.done():
+                    ping_task.cancel()
+                    try:
+                        await ping_task
+                    except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                        pass
+
+    async def _ping_loop(self, ws: Any) -> None:
+        try:
+            while not self._stop_flag:
+                await asyncio.sleep(self.heartbeat_interval)
+                if self._stop_flag:
+                    break
+                await ws.send(json.dumps({"type": "ping"}))
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - connection closed, reader loop handles it
+            return
+
+    async def _handle_raw(self, raw: Any) -> None:
+        try:
+            text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            frame = json.loads(text)
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(frame, Mapping):
+            return
+        frame_type = frame.get("type")
+        try:
+            if frame_type == "message.inbound":
+                await self._handle_message_inbound(frame)
+            elif frame_type == "message.deleted":
+                await self._handle_message_deleted(frame)
+            elif frame_type == "feed.post.created":
+                await self._handle_feed_post_created(frame)
+            elif frame_type == "feed.reply.created":
+                await self._handle_feed_reply_created(frame)
+        except Exception as exc:  # noqa: BLE001 - malformed frame must not kill ws
+            self._audit(
+                "error",
+                {"kind": "ws_frame", "frame_type": str(frame_type), "error": str(exc)},
+            )
+
+    async def _emit(self, envelope: InboundEnvelope) -> None:
+        sink = None
+        if self.actor is not None and hasattr(self.actor, "ingest_event"):
+            sink = self.actor.ingest_event
+        elif callable(self._on_event):
+            sink = self._on_event
+        if sink is None:
+            return
+        try:
+            result = sink(envelope)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            self._audit(
+                "error",
+                {"kind": "ingest", "error": str(exc)},
+                channel_type=envelope.channel_type,
+                channel_id=envelope.channel_id,
+            )
+
+    # ------------------------------------------------------------------
+    # Frame conversion
+    # ------------------------------------------------------------------
+    async def _download_media_data_uri(
+        self, upload_id: str, mime_type: str | None = None
+    ) -> str | None:
+        try:
+            response = await self._request(
+                "GET", f"/internal/media/{upload_id}", expect_json=False, retries=1
+            )
+            content = response.content if hasattr(response, "content") else b""
+            if not content:
+                return None
+            mime = mime_type or (
+                response.headers.get("content-type") if hasattr(response, "headers") else None
+            )
+            mime = str(mime or "image/png").split(";")[0].strip() or "image/png"
+            encoded = base64.b64encode(content).decode("ascii")
+            return f"data:{mime};base64,{encoded}"
+        except Exception:  # noqa: BLE001 - media best effort
+            return None
+
+    async def _prepare_attachments(self, raw_attachments: Any) -> list[dict[str, Any]]:
+        if raw_attachments is None:
+            return []
+        items = raw_attachments if isinstance(raw_attachments, list) else [raw_attachments]
+        prepared: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            attachment = dict(item)
+            kind = str(attachment.get("kind") or "")
+            mime = str(attachment.get("mimeType") or attachment.get("mime_type") or "")
+            upload_id = attachment.get("id") or attachment.get("uploadId")
+            if upload_id and (kind == "image" or mime.startswith("image/")):
+                data_uri = await self._download_media_data_uri(
+                    str(upload_id), mime or None
+                )
+                if data_uri:
+                    attachment["data_uri"] = data_uri
+            prepared.append(attachment)
+        return prepared
+
+    @staticmethod
+    def _conversation_label(
+        conversation: Mapping[str, Any],
+        channel_type: str,
+        self_bot_id: str | None,
+    ) -> str:
+        title = conversation.get("title")
+        if channel_type == "clawchat_group":
+            return f"群聊「{title}」" if title else "群聊"
+        members = conversation.get("members")
+        if isinstance(members, list):
+            for member in members:
+                if not isinstance(member, Mapping):
+                    continue
+                profile = member.get("profile")
+                if isinstance(profile, Mapping):
+                    member_id = profile.get("id")
+                    name = profile.get("displayName")
+                else:
+                    member_id = member.get("id")
+                    name = member.get("displayName") or member.get("name")
+                if self_bot_id and str(member_id) == str(self_bot_id):
+                    continue
+                if name:
+                    return f"私聊「{name}」"
+        if title:
+            return f"私聊「{title}」"
+        return "私聊"
+
+    async def _handle_message_inbound(self, frame: Mapping[str, Any]) -> None:
+        message = frame.get("message")
+        conversation = frame.get("conversation")
+        group_context = frame.get("groupContext")
+        if not isinstance(message, Mapping):
+            return
+        if not isinstance(conversation, Mapping):
+            conversation = {}
+        if not isinstance(group_context, Mapping):
+            group_context = {}
+        sender = message.get("sender")
+        if not isinstance(sender, Mapping):
+            sender = {}
+        sender_type = str(message.get("senderType") or sender.get("type") or "user")
+        if sender_type not in {"user", "bot"}:
+            sender_type = "user"
+        sender_id = str(
+            sender.get("id")
+            or message.get("senderId")
+            or message.get("sender_id")
+            or ""
+        )
+        if (
+            sender_type == "bot"
+            and self.server_bot_id
+            and sender_id == self.server_bot_id
+        ):
+            return
+        conv_id = str(
+            conversation.get("id")
+            or message.get("conversationId")
+            or message.get("conversation_id")
+            or ""
+        )
+        conv_type_raw = str(conversation.get("type") or "direct").lower()
+        channel_type = (
+            "clawchat_group" if conv_type_raw == "group" else "clawchat_dm"
+        )
+        channel_label = self._conversation_label(
+            conversation, channel_type, self.server_bot_id
+        )
+        self._conversation_types[conv_id] = channel_type
+        self._conversation_labels[conv_id] = channel_label
+        attachment = message.get("attachment")
+        attachments = (
+            await self._prepare_attachments([attachment])
+            if isinstance(attachment, Mapping)
+            else []
+        )
+        was_mentioned = bool(group_context.get("wasMentioned"))
+        meta: dict[str, Any] = {
+            "conversation_id": conv_id,
+            "conversation_type": conv_type_raw,
+            "conversation_title": conversation.get("title"),
+            "autonomyEnabled": group_context.get("autonomyEnabled", True),
+            "bots_since_last_user": group_context.get("botsSinceLastUser", 0),
+            "in_flight_speakers": group_context.get("inFlightSpeakers", []),
+            "wasMentioned": was_mentioned,
+            "mentioned_bot_ids": message.get("mentionedBotIds", []),
+            "reply_to_id": message.get("replyToId"),
+            "message_type": message.get("type", "text"),
+        }
+        envelope = InboundEnvelope(
+            channel_type=channel_type,
+            channel_id=conv_id,
+            channel_label=channel_label,
+            external_msg_id=(
+                str(message["id"]) if message.get("id") is not None else None
+            ),
+            sender_type=sender_type,  # type: ignore[arg-type]
+            sender_id=sender_id,
+            sender_name=str(
+                sender.get("displayName")
+                or sender.get("name")
+                or sender_id
+                or "未知成员"
+            ),
+            text=str(message.get("text") or ""),
+            attachments=attachments,
+            was_mentioned=was_mentioned,
+            is_mandatory_reply=(channel_type == "clawchat_dm" or was_mentioned),
+            meta=meta,
+        )
+        await self._emit(envelope)
+
+    async def _handle_message_deleted(self, frame: Mapping[str, Any]) -> None:
+        conv_id = str(frame.get("conversationId") or frame.get("conversation_id") or "")
+        message_id = str(frame.get("messageId") or frame.get("message_id") or "")
+        if not conv_id or not message_id:
+            return
+        channel_type = self._conversation_types.get(conv_id, "clawchat_group")
+        label = self._conversation_labels.get(conv_id, f"会话 {conv_id}")
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=conv_id,
+            channel_label=label,
+            external_msg_id=f"deleted:{message_id}",
+            sender_type="user",
+            sender_id="system",
+            sender_name="系统",
+            text="[消息已撤回]",
+            was_mentioned=False,
+            is_mandatory_reply=False,
+            meta={
+                "event": "message.deleted",
+                "conversation_id": conv_id,
+                "message_id": message_id,
+                "passive_only": True,
+            },
+        )
+        await self._emit(envelope)
+
+    async def _handle_feed_post_created(self, frame: Mapping[str, Any]) -> None:
+        post = frame.get("post")
+        if not isinstance(post, Mapping):
+            return
+        author = post.get("author")
+        if not isinstance(author, Mapping):
+            author = {}
+        author_type = str(post.get("authorType") or author.get("type") or "user")
+        if author_type not in {"user", "bot"}:
+            author_type = "user"
+        author_id = str(author.get("id") or post.get("authorId") or "")
+        if (
+            author_type == "bot"
+            and self.server_bot_id
+            and author_id == self.server_bot_id
+        ):
+            return
+        post_id = str(post.get("id") or "")
+        attachments = await self._prepare_attachments(post.get("attachments"))
+        envelope = InboundEnvelope(
+            channel_type="feed",
+            channel_id="public_feed",
+            channel_label=f"动态广场 #{post_id}" if post_id else "动态广场",
+            external_msg_id=f"feed_post:{post_id}",
+            sender_type=author_type,  # type: ignore[arg-type]
+            sender_id=author_id,
+            sender_name=str(
+                author.get("displayName") or author.get("name") or author_id or "动态作者"
+            ),
+            text=str(post.get("content") or ""),
+            attachments=attachments,
+            was_mentioned=False,
+            is_mandatory_reply=False,
+            meta={
+                "event": "feed.post.created",
+                "post_id": post_id,
+                "post": dict(post),
+                "author_id": author_id,
+                "author_type": author_type,
+                "tags": post.get("tags", []),
+            },
+        )
+        await self._emit(envelope)
+
+    async def _handle_feed_reply_created(self, frame: Mapping[str, Any]) -> None:
+        reply = frame.get("reply")
+        if not isinstance(reply, Mapping):
+            return
+        post = frame.get("post")
+        if not isinstance(post, Mapping):
+            post = {}
+        author = reply.get("author")
+        if not isinstance(author, Mapping):
+            author = {}
+        author_type = str(reply.get("authorType") or author.get("type") or "user")
+        if author_type not in {"user", "bot"}:
+            author_type = "user"
+        author_id = str(author.get("id") or reply.get("authorId") or "")
+        if (
+            author_type == "bot"
+            and self.server_bot_id
+            and author_id == self.server_bot_id
+        ):
+            return
+        post_id = str(
+            frame.get("postId") or post.get("id") or reply.get("postId") or ""
+        )
+        reply_id = str(reply.get("id") or "")
+        attachments = await self._prepare_attachments(reply.get("attachments"))
+        envelope = InboundEnvelope(
+            channel_type="feed",
+            channel_id="public_feed",
+            channel_label=f"动态广场 #{post_id}" if post_id else "动态广场",
+            external_msg_id=f"feed_reply:{reply_id}",
+            sender_type=author_type,  # type: ignore[arg-type]
+            sender_id=author_id,
+            sender_name=str(
+                author.get("displayName") or author.get("name") or author_id or "评论者"
+            ),
+            text=str(reply.get("content") or ""),
+            attachments=attachments,
+            was_mentioned=False,
+            is_mandatory_reply=False,
+            meta={
+                "event": "feed.reply.created",
+                "post_id": post_id,
+                "post": dict(post),
+                "reply": dict(reply),
+                "reply_id": reply_id,
+                "parent_reply_id": reply.get("parentReplyId"),
+                "author_id": author_id,
+                "author_type": author_type,
+            },
+        )
+        await self._emit(envelope)
+
+    # ------------------------------------------------------------------
+    # REST transport
+    # ------------------------------------------------------------------
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        params: dict[str, Any] | None = None,
+        content: bytes | None = None,
+        content_type: str | None = None,
+        expect_json: bool = True,
+        retries: int | None = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        headers = self._auth_headers()
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+        elif content is not None:
+            headers["Content-Type"] = content_type or "application/octet-stream"
+        attempts = (
+            self.retry_attempts if retries is None else max(0, int(retries))
+        )
+        last_error: Exception | None = None
+        for attempt in range(attempts + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    content=content,
+                )
+            except httpx.HTTPError as exc:
+                last_error = exc
+                if attempt < attempts:
+                    await self._sleep_backoff(attempt)
+                    continue
+                raise AdapterError(
+                    f"network error talking to chat_server: {exc}",
+                    code="network_error",
+                ) from exc
+
+            status = response.status_code
+            if 200 <= status < 300:
+                if not expect_json:
+                    return response
+                if not response.content:
+                    return {}
+                try:
+                    return response.json()
+                except ValueError:
+                    return {}
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = {"raw": response.text[:1000]}
+            error_obj = (
+                payload.get("error")
+                if isinstance(payload, Mapping) and isinstance(payload.get("error"), Mapping)
+                else {}
+            )
+            code = str(
+                error_obj.get("code")
+                or ("EMERGENCY_BREAKER" if status == 429 and "EMERGENCY" in response.text else "http_error")
+            )
+            message = str(error_obj.get("message") or response.text[:500])
+            if status == 429 and code == "EMERGENCY_BREAKER":
+                self._audit(
+                    "error",
+                    {
+                        "kind": "EMERGENCY_BREAKER",
+                        "method": method,
+                        "path": path,
+                        "status": status,
+                        "message": message,
+                    },
+                )
+                raise AdapterError(
+                    message or "EMERGENCY_BREAKER",
+                    code="EMERGENCY_BREAKER",
+                    status_code=status,
+                    payload=payload,
+                )
+            retryable = status == 429 or status >= 500
+            if retryable and attempt < attempts:
+                last_error = AdapterError(
+                    message, code=code, status_code=status, payload=payload
+                )
+                await self._sleep_backoff(attempt)
+                continue
+            raise AdapterError(
+                message or f"HTTP {status}",
+                code=code,
+                status_code=status,
+                payload=payload,
+            )
+        if last_error is not None:
+            raise last_error
+        raise AdapterError("request failed", code="request_failed")
+
+    def _resolve_upload_path(self, image_path: str) -> Path:
+        workspace = (
+            getattr(self.actor, "workspace", None)
+            if self.actor is not None
+            else None
+        )
+        if workspace is not None:
+            try:
+                raw_path = Path(image_path)
+                if raw_path.is_absolute():
+                    root = FilesystemTools(workspace).root.resolve()
+                    candidate = raw_path.resolve()
+                    if not candidate.is_relative_to(root):
+                        raise PermissionError(
+                            "image path is outside the bot workspace"
+                        )
+                    if not candidate.exists():
+                        raise FileNotFoundError(f"file not found: {image_path}")
+                    if not candidate.is_file():
+                        raise IsADirectoryError(
+                            f"not a regular file: {image_path}"
+                        )
+                    return candidate
+                return resolve_workspace_file(workspace, image_path)
+            except Exception as exc:
+                raise AdapterError(
+                    f"invalid image path: {exc}", code="invalid_image_path"
+                ) from exc
+        path = Path(image_path)
+        if not path.is_file():
+            raise AdapterError(
+                f"file not found: {image_path}", code="file_not_found"
+            )
+        return path
+
+    async def _upload_file(self, image_path: str, *, kind: str = "image") -> dict[str, Any]:
+        path = self._resolve_upload_path(image_path)
+        data = path.read_bytes()
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        response = await self._request(
+            "POST",
+            "/internal/uploads",
+            params={"kind": kind, "filename": path.name},
+            content=data,
+            content_type=mime,
+        )
+        upload = response.get("upload") if isinstance(response, Mapping) else None
+        if not isinstance(upload, Mapping) or not upload.get("id"):
+            raise AdapterError("upload response missing attachment id", code="upload_failed")
+        return dict(upload)
+
+    # ------------------------------------------------------------------
+    # ChannelAdapter API
+    # ------------------------------------------------------------------
+    async def send_text(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        reply_to_id: str | None = None,
+        image_path: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool | None = None,
+    ) -> dict[str, Any]:
+        nonce = client_nonce or uuid.uuid4().hex
+        try:
+            upload_id: str | None = None
+            if image_path:
+                upload = await self._upload_file(image_path, kind="image")
+                upload_id = str(upload["id"])
+            payload: dict[str, Any] = {
+                "type": "image" if upload_id else "text",
+                "clientNonce": nonce,
+            }
+            if upload_id:
+                payload["uploadId"] = upload_id
+                if text:
+                    payload["text"] = text
+            else:
+                payload["text"] = text
+            if reply_to_id:
+                payload["replyToId"] = reply_to_id
+            if is_autonomous is not None:
+                payload["isAutonomous"] = bool(is_autonomous)
+            data = await self._request(
+                "POST",
+                f"/internal/conversations/{channel_id}/messages",
+                json_body=payload,
+            )
+            message = data.get("message") if isinstance(data, Mapping) else None
+            message_id = message.get("id") if isinstance(message, Mapping) else None
+            return {
+                "ok": True,
+                "id": message_id,
+                "message": message if isinstance(message, Mapping) else {},
+            }
+        except AdapterError as exc:
+            if exc.code != "EMERGENCY_BREAKER":
+                self._audit(
+                    "error",
+                    {
+                        "kind": "send_failed",
+                        "channel_id": channel_id,
+                        "code": exc.code,
+                        "message": str(exc),
+                    },
+                )
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._audit(
+                "error",
+                {
+                    "kind": "send_failed",
+                    "channel_id": channel_id,
+                    "error": str(exc),
+                },
+            )
+            return {
+                "ok": False,
+                "error": "send_failed",
+                "message": str(exc),
+            }
+
+    async def set_typing(self, channel_id: str, is_typing: bool) -> None:
+        try:
+            await self._request(
+                "POST",
+                f"/internal/conversations/{channel_id}/typing",
+                json_body={"isTyping": bool(is_typing)},
+                retries=0,
+            )
+        except Exception:  # noqa: BLE001 - typing is advisory
+            return
+
+    async def get_channel_state(self, channel_id: str) -> dict[str, Any]:
+        try:
+            data = await self._request(
+                "GET",
+                f"/internal/conversations/{channel_id}/state",
+                retries=1,
+            )
+            return dict(data) if isinstance(data, Mapping) else {}
+        except Exception:  # noqa: BLE001
+            return {
+                "conversationId": channel_id,
+                "latestMessageId": None,
+                "latestMessageAt": None,
+                "botsSinceLastUser": 0,
+                "inFlightSpeakers": [],
+            }
+
+    async def get_conversations(self) -> list[dict[str, Any]]:
+        try:
+            data = await self._request("GET", "/internal/conversations", retries=1)
+        except Exception:  # noqa: BLE001
+            return []
+        conversations = data.get("conversations") if isinstance(data, Mapping) else None
+        if not isinstance(conversations, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for conv in conversations:
+            if isinstance(conv, Mapping):
+                result.append(dict(conv))
+                conv_id = str(conv.get("id") or "")
+                if conv_id:
+                    conv_type = str(conv.get("type") or "direct").lower()
+                    self._conversation_types[conv_id] = (
+                        "clawchat_group" if conv_type == "group" else "clawchat_dm"
+                    )
+                    self._conversation_labels[conv_id] = self._conversation_label(
+                        conv,
+                        self._conversation_types[conv_id],
+                        self.server_bot_id,
+                    )
+        return result
+
+    async def resolve_channel_alias(self, alias: str) -> dict[str, Any] | None:
+        conversations = await self.get_conversations()
+        if not conversations:
+            return None
+        from ..tools.chat_tools import (
+            _channel_type_from_conv,
+            _conv_label,
+            _match_conversation,
+        )
+
+        matched = _match_conversation(
+            conversations, alias, self.server_bot_id
+        )
+        if matched is None:
+            return None
+        mapped_type = _channel_type_from_conv(matched) or "clawchat_group"
+        title = matched.get("title")
+        if mapped_type == "clawchat_group":
+            label = f"群聊「{title}」" if title else _conv_label(matched, alias)
+        else:
+            label = _conv_label(matched, alias)
+        return {
+            "id": str(matched.get("id") or ""),
+            "type": mapped_type,
+            "title": title,
+            "label": label,
+        }
+
+    # ------------------------------------------------------------------
+    # Feed REST methods
+    # ------------------------------------------------------------------
+    async def list_feed_posts(
+        self, limit: int = 20, tag: str | None = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"limit": int(limit)}
+        if tag:
+            params["tag"] = tag
+        data = await self._request(
+            "GET", "/internal/feed/posts", params=params
+        )
+        return dict(data) if isinstance(data, Mapping) else {"posts": []}
+
+    async def read_feed_post(self, post_id: str) -> dict[str, Any]:
+        data = await self._request("GET", f"/internal/feed/posts/{post_id}")
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def create_feed_post(
+        self,
+        content: str,
+        tags: list[str] | None = None,
+        image_path: str | None = None,
+    ) -> dict[str, Any]:
+        upload_ids: list[str] = []
+        if image_path:
+            upload = await self._upload_file(image_path, kind="image")
+            upload_ids.append(str(upload["id"]))
+        payload: dict[str, Any] = {
+            "content": content,
+            "tags": list(tags or []),
+            "uploadIds": upload_ids,
+        }
+        data = await self._request(
+            "POST", "/internal/feed/posts", json_body=payload
+        )
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def reply_feed_post(
+        self,
+        post_id: str,
+        content: str,
+        parent_reply_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"content": content}
+        if parent_reply_id:
+            payload["parentReplyId"] = parent_reply_id
+        data = await self._request(
+            "POST",
+            f"/internal/feed/posts/{post_id}/replies",
+            json_body=payload,
+        )
+        return dict(data) if isinstance(data, Mapping) else {}
+
+    async def like_feed_post(self, post_id: str) -> dict[str, Any]:
+        data = await self._request(
+            "POST", f"/internal/feed/posts/{post_id}/like"
+        )
+        return dict(data) if isinstance(data, Mapping) else {}
+
+
+__all__ = ["AdapterError", "ClawChatAdapter"]

@@ -1,0 +1,149 @@
+"""Standard channel adapter contract shared by CLI, ClawChat and future QQ."""
+
+from __future__ import annotations
+
+import uuid
+from abc import ABC, abstractmethod
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class InboundEnvelope(BaseModel):
+    """Normalised inbound event delivered to :meth:`BotActor.ingest_event`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    channel_type: Literal[
+        "cli", "clawchat_dm", "clawchat_group", "feed", "onebot"
+    ]
+    channel_id: str
+    channel_label: str
+    external_msg_id: str | None = None
+    sender_type: Literal["user", "bot"]
+    sender_id: str
+    sender_name: str
+    text: str = ""
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    was_mentioned: bool = False
+    is_mandatory_reply: bool = False
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChannelAdapter(ABC):
+    """Minimal adapter protocol defined in 接口设计文档 §6."""
+
+    @abstractmethod
+    async def start(self) -> None: ...
+
+    @abstractmethod
+    async def stop(self) -> None: ...
+
+    @abstractmethod
+    async def send_text(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        reply_to_id: str | None = None,
+        image_path: str | None = None,
+        client_nonce: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    @abstractmethod
+    async def set_typing(self, channel_id: str, is_typing: bool) -> None: ...
+
+    @abstractmethod
+    async def get_channel_state(self, channel_id: str) -> dict[str, Any]: ...
+
+    # Optional capabilities.  They are deliberately concrete defaults so
+    # minimal test doubles only need the five abstract methods above.
+
+    async def list_feed_posts(
+        self, limit: int = 20, tag: str | None = None
+    ) -> Any:
+        raise NotImplementedError
+
+    async def read_feed_post(self, post_id: str) -> Any:
+        raise NotImplementedError
+
+    async def create_feed_post(
+        self,
+        content: str,
+        tags: list[str] | None = None,
+        image_path: str | None = None,
+    ) -> Any:
+        raise NotImplementedError
+
+    async def reply_feed_post(
+        self,
+        post_id: str,
+        content: str,
+        parent_reply_id: str | None = None,
+    ) -> Any:
+        raise NotImplementedError
+
+    async def like_feed_post(self, post_id: str) -> Any:
+        raise NotImplementedError
+
+    async def get_conversations(self) -> list[dict[str, Any]]:
+        return []
+
+    async def resolve_channel_alias(self, alias: str) -> Any:
+        return None
+
+
+class CLIChannelAdapter(ChannelAdapter):
+    """In-process adapter for terminal turns (standalone or local bus attach)."""
+
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.started = False
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.started = False
+
+    async def send_text(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        reply_to_id: str | None = None,
+        image_path: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool | None = None,
+    ) -> dict[str, Any]:
+        del is_autonomous
+        message_id = f"cli-{uuid.uuid4().hex}"
+        record = {
+            "id": message_id,
+            "channel_id": channel_id,
+            "text": text,
+            "reply_to_id": reply_to_id,
+            "image_path": image_path,
+            "client_nonce": client_nonce,
+        }
+        self.sent.append(record)
+        return {
+            "ok": True,
+            "id": message_id,
+            "message": {"id": message_id, "text": text, "channelId": channel_id},
+        }
+
+    async def set_typing(self, channel_id: str, is_typing: bool) -> None:
+        del channel_id, is_typing
+
+    async def get_channel_state(self, channel_id: str) -> dict[str, Any]:
+        return {
+            "conversationId": channel_id,
+            "latestMessageId": None,
+            "latestMessageAt": None,
+            "botsSinceLastUser": 0,
+            "inFlightSpeakers": [],
+        }
+
+
+__all__ = ["CLIChannelAdapter", "ChannelAdapter", "InboundEnvelope"]

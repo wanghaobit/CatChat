@@ -1,0 +1,1437 @@
+"""Single-bot serial actor: watermark catch-up, triage, ReAct and send guard."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import random
+import time
+import uuid
+from collections.abc import Mapping
+from typing import Any
+
+from .channels.base import InboundEnvelope
+from .context_compressor import ContextCompressor
+from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
+from .llm_client import LLMResponse, LLMUsage
+from .prompt_builder import PromptBuilder
+from .tool_registry import ToolRegistry, TurnContext
+from .tools.chat_tools import ChatTools
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _parse_delay(value: Any, default: tuple[float, float]) -> tuple[float, float]:
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        number = max(0.0, float(value))
+        return (number, number) if number > 0 else (0.0, 0.0)
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        low = max(0.0, float(value[0]))
+        high = max(low, float(value[1]))
+        return (low, high)
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        number = max(0.0, float(value[0]))
+        return (number, number) if number > 0 else (0.0, 0.0)
+    return default
+
+
+def _event_meta(event: Any) -> dict[str, Any]:
+    meta = event.get("meta") if isinstance(event, Mapping) else getattr(event, "meta", None)
+    if isinstance(meta, Mapping):
+        return dict(meta)
+    if isinstance(meta, str):
+        try:
+            parsed = json.loads(meta)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    raw = event.get("meta_json") if isinstance(event, Mapping) else getattr(event, "meta_json", None)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def _event_attr(event: Any, name: str, default: Any = None) -> Any:
+    if isinstance(event, Mapping):
+        return event.get(name, default)
+    return getattr(event, name, default)
+
+
+class BotActor:
+    """Strictly serial per-bot executor shared by CLI, DM, groups and feed."""
+
+    def __init__(
+        self,
+        bot_config: Any,
+        workspace: Any,
+        store: Any,
+        skill_manager: Any,
+        llm_client: Any,
+        adapters: dict[str, Any] | None = None,
+        *,
+        triage_engine: Any | None = None,
+        compressor: Any | None = None,
+        tool_registry: ToolRegistry | None = None,
+        read_delay_range: Any = None,
+        in_flight_wait_sec: float | None = None,
+        feed_read_delay_range: Any = None,
+        max_tool_iterations: int | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.bot_config = bot_config
+        self.workspace = workspace
+        self.store = store
+        self.skill_manager = skill_manager
+        self.llm_client = llm_client
+        self.adapters: dict[str, Any] = dict(adapters or {})
+        self.bot_id = str(getattr(bot_config, "id", "bot"))
+        self.display_name = str(
+            getattr(bot_config, "display_name", None) or self.bot_id
+        )
+        self.llm_config = bot_config.resolved_llm()
+        if max_tool_iterations is None:
+            max_tool_iterations = kwargs.get("max_tool_iterations")
+        self.max_tool_iterations = max(
+            1, int(max_tool_iterations or self.llm_config.max_tool_iterations)
+        )
+
+        # Delay configuration accepts several friendly aliases so tests can
+        # inject zero jitter without relying on one exact keyword name.
+        if read_delay_range is None:
+            for alias in (
+                "reading_jitter_range",
+                "read_jitter_range",
+                "group_read_jitter_range",
+                "group_read_jitter",
+                "jitter_range",
+                "reading_jitter",
+                "read_delay",
+                "reading_delay_range",
+                "group_jitter_range",
+                "group_jitter_sec",
+                "read_jitter_sec",
+                "jitter_sec",
+            ):
+                if alias in kwargs:
+                    read_delay_range = kwargs.get(alias)
+                    break
+        self.read_delay_range = _parse_delay(read_delay_range, (0.2, 1.2))
+        if feed_read_delay_range is None:
+            feed_read_delay_range = kwargs.get("feed_jitter_range")
+        self.feed_read_delay_range = _parse_delay(
+            feed_read_delay_range, (0.0, 0.0)
+        )
+        if in_flight_wait_sec is None:
+            for alias in (
+                "in_flight_wait_seconds",
+                "inflight_wait_sec",
+                "in_flight_wait",
+            ):
+                if alias in kwargs:
+                    in_flight_wait_sec = kwargs.get(alias)
+                    break
+        self.in_flight_wait_sec = max(
+            0.0, float(4.0 if in_flight_wait_sec is None else in_flight_wait_sec)
+        )
+
+        self.triage_engine = triage_engine or GroupTriageEngine(
+            model_override=self.llm_config.triage_model
+        )
+        self.compressor = compressor or ContextCompressor()
+        if tool_registry is None:
+            tool_registry = ToolRegistry(actor=self, bot_config=bot_config)
+        else:
+            binder = getattr(tool_registry, "bind_actor", None)
+            if callable(binder) and getattr(tool_registry, "actor", None) is None:
+                binder(self)
+        self.tool_registry = tool_registry
+        self.chat_tools = ChatTools(self, get_adapter=self.get_adapter)
+        self.current_turn_context: TurnContext | None = None
+
+        self.wake_event = asyncio.Event()
+        self._loop_task: asyncio.Task[Any] | None = None
+        self._stopping = False
+        self._started = False
+        self._cli_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._ingest_counter = 0
+        self._ensure_initial_epoch()
+
+    @property
+    def reading_jitter(self) -> tuple[float, float]:
+        return self.read_delay_range
+
+    @reading_jitter.setter
+    def reading_jitter(self, value: Any) -> None:
+        self.read_delay_range = _parse_delay(value, self.read_delay_range)
+
+    @property
+    def in_flight_wait_seconds(self) -> float:
+        return self.in_flight_wait_sec
+
+    @in_flight_wait_seconds.setter
+    def in_flight_wait_seconds(self, value: Any) -> None:
+        self.in_flight_wait_sec = max(0.0, float(value))
+
+    # ------------------------------------------------------------------
+    # Adapter lookup
+    # ------------------------------------------------------------------
+    def get_adapter(
+        self, channel_type: str, channel_id: str | None = None
+    ) -> Any:
+        if channel_id and channel_id in self.adapters:
+            return self.adapters[channel_id]
+        if channel_type in self.adapters:
+            return self.adapters[channel_type]
+        if channel_type.startswith("clawchat") and "clawchat" in self.adapters:
+            return self.adapters["clawchat"]
+        if channel_type == "feed" and "clawchat" in self.adapters:
+            return self.adapters["clawchat"]
+        if channel_type == "cli" and "cli" in self.adapters:
+            return self.adapters["cli"]
+        if len(self.adapters) == 1:
+            return next(iter(self.adapters.values()))
+        return None
+
+    def _ensure_initial_epoch(self) -> None:
+        """Guarantee the very first epoch carries the real frozen Zone A."""
+
+        try:
+            epoch = self.store.get_current_epoch()
+            if epoch is None:
+                zone_a = PromptBuilder.build_zone_a(
+                    self.workspace, self.skill_manager
+                )
+                self.store.create_epoch(zone_a, "", 0)
+                return
+            frozen = str(epoch.get("frozen_zone_a") or "")
+            summary = str(epoch.get("summary_text") or "")
+            start_seq = int(epoch.get("start_seq", 0) or 0)
+            if not frozen and not summary and start_seq == 0:
+                zone_a = PromptBuilder.build_zone_a(
+                    self.workspace, self.skill_manager
+                )
+                updater = getattr(
+                    self.store, "update_epoch_zone_a_if_empty", None
+                )
+                if callable(updater):
+                    updater(int(epoch.get("epoch_id", 1)), zone_a)
+        except Exception:  # noqa: BLE001 - never block actor construction
+            return
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    async def start(self, *, start_adapters: bool = True) -> BotActor:
+        if self._started and self._loop_task is not None and not self._loop_task.done():
+            return self
+        self._stopping = False
+        self._started = True
+        self._ensure_initial_epoch()
+        if start_adapters:
+            seen: set[int] = set()
+            for adapter in self.adapters.values():
+                if adapter is None or id(adapter) in seen:
+                    continue
+                seen.add(id(adapter))
+                starter = getattr(adapter, "start", None)
+                if callable(starter):
+                    try:
+                        result = starter()
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception as exc:  # noqa: BLE001
+                        self._record_audit_error("adapter_start", exc)
+        self.wake_event.set()
+        self._loop_task = asyncio.create_task(
+            self._run_loop(), name=f"bot-actor-{self.bot_id}"
+        )
+        return self
+
+    async def stop(self) -> None:
+        self._stopping = True
+        self.wake_event.set()
+        task = self._loop_task
+        self._loop_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                pass
+        for future in list(self._cli_waiters.values()):
+            if not future.done():
+                future.cancel()
+        self._cli_waiters.clear()
+        seen: set[int] = set()
+        for adapter in self.adapters.values():
+            if adapter is None or id(adapter) in seen:
+                continue
+            seen.add(id(adapter))
+            stopper = getattr(adapter, "stop", None)
+            if callable(stopper):
+                try:
+                    result = stopper()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error("adapter_stop", exc)
+        self._started = False
+
+    async def _run_loop(self) -> None:
+        while not self._stopping:
+            try:
+                await asyncio.wait_for(self.wake_event.wait(), timeout=0.25)
+            except TimeoutError:
+                pass
+            if self._stopping:
+                break
+            self.wake_event.clear()
+            try:
+                await self._process_pending_batches()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - loop must stay alive
+                self._record_audit_error("actor_loop", exc)
+                await asyncio.sleep(0.05)
+
+    # ------------------------------------------------------------------
+    # Ingest
+    # ------------------------------------------------------------------
+    def ingest_event(self, envelope: InboundEnvelope | Mapping[str, Any]) -> tuple[int, bool]:
+        if not isinstance(envelope, InboundEnvelope):
+            envelope = InboundEnvelope.model_validate(envelope)
+        visibility = (
+            "direct"
+            if envelope.is_mandatory_reply
+            or envelope.was_mentioned
+            or envelope.channel_type in {"cli", "clawchat_dm"}
+            else "observed"
+        )
+        meta = dict(envelope.meta or {})
+        meta.setdefault("is_mandatory_reply", bool(envelope.is_mandatory_reply))
+        channel_label = envelope.channel_label or envelope.channel_id
+        seq, inserted = self.store.append_event(
+            channel_type=envelope.channel_type,
+            channel_id=envelope.channel_id,
+            channel_label=channel_label,
+            role="user",
+            sender_type=envelope.sender_type,
+            sender_id=envelope.sender_id,
+            sender_name=envelope.sender_name,
+            content=envelope.text,
+            external_msg_id=envelope.external_msg_id,
+            attachments=envelope.attachments or [],
+            visibility=visibility,
+            was_mentioned=bool(envelope.was_mentioned),
+            meta=meta,
+        )
+        if inserted:
+            self._ingest_counter += 1
+            self.wake_event.set()
+        return int(seq), bool(inserted)
+
+    # ------------------------------------------------------------------
+    # Batch grouping / priority / watermark
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _group_events(events: list[Any]) -> dict[tuple[str, str], list[Any]]:
+        groups: dict[tuple[str, str], list[Any]] = {}
+        for event in events:
+            key = (
+                str(_event_attr(event, "channel_type", "")),
+                str(_event_attr(event, "channel_id", "")),
+            )
+            groups.setdefault(key, []).append(event)
+        for batch in groups.values():
+            batch.sort(key=lambda item: int(_event_attr(item, "seq", 0)))
+        return groups
+
+    @staticmethod
+    def _group_priority(key: tuple[str, str], events: list[Any]) -> int:
+        channel_type = key[0]
+        if channel_type == "cli":
+            return 0
+        if channel_type == "clawchat_dm":
+            return 1
+        mentioned = any(
+            bool(_event_attr(event, "was_mentioned", False))
+            or bool(_event_meta(event).get("is_mandatory_reply"))
+            for event in events
+        )
+        if channel_type in {"clawchat_group", "onebot"}:
+            return 2 if mentioned else 3
+        if channel_type == "feed":
+            return 4
+        return 3
+
+    async def _advance_contiguous_watermark(self, processed_seqs: set[int]) -> int:
+        wm = int(self.store.get_last_processed_seq())
+        while True:
+            rows = self.store.fetch_unprocessed(wm)
+            if not rows:
+                break
+            advanced = False
+            for row in rows:
+                seq = int(row.seq)
+                if seq in processed_seqs:
+                    wm = seq
+                    advanced = True
+                else:
+                    break
+            if not advanced:
+                break
+        self.store.advance_watermark(wm)
+        return wm
+
+    # ------------------------------------------------------------------
+    # Main catch-up processor
+    # ------------------------------------------------------------------
+    async def _process_pending_batches(self) -> int:
+        processed_seqs: set[int] = set()
+        waited_channels: set[tuple[str, str]] = set()
+        jittered_channels: set[tuple[str, str]] = set()
+        total_processed = 0
+        while True:
+            wm = int(self.store.get_last_processed_seq())
+            raw_events = [
+                event
+                for event in self.store.fetch_unprocessed(wm)
+                if int(_event_attr(event, "seq", 0)) not in processed_seqs
+            ]
+            if not raw_events:
+                break
+            events = [
+                event
+                for event in raw_events
+                if str(_event_attr(event, "role", "user") or "user") == "user"
+            ]
+            for event in raw_events:
+                seq = int(_event_attr(event, "seq", 0))
+                if str(_event_attr(event, "role", "user") or "user") != "user":
+                    processed_seqs.add(seq)
+            if not events:
+                await self._advance_contiguous_watermark(processed_seqs)
+                continue
+            groups = self._group_events(events)
+            ordered_keys = sorted(
+                groups.keys(),
+                key=lambda key: self._group_priority(key, groups[key]),
+            )
+            restart = False
+            for key in ordered_keys:
+                batch = groups[key]
+                try:
+                    outcome = await self._handle_group(
+                        key, batch, waited_channels, jittered_channels
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - isolate one bad batch
+                    self._record_audit_error(
+                        "actor_turn",
+                        exc,
+                        channel_type=key[0],
+                        channel_id=key[1],
+                    )
+                    outcome = {
+                        "status": "error",
+                        "reply": "",
+                        "usage": LLMUsage(),
+                    }
+                if outcome.get("restart"):
+                    restart = True
+                    break
+                batch_seqs = [int(_event_attr(event, "seq", 0)) for event in batch]
+                processed_seqs.update(batch_seqs)
+                total_processed += len(batch)
+                await self._advance_contiguous_watermark(processed_seqs)
+                await self._resolve_cli_waiters(batch, outcome)
+                try:
+                    await self.compressor.maybe_compact(
+                        self.store,
+                        self.workspace,
+                        self.skill_manager,
+                        self.llm_client,
+                        self.llm_config,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error("compaction", exc)
+            if restart:
+                continue
+        return total_processed
+
+    process_pending_batches = _process_pending_batches
+
+    async def _resolve_cli_waiters(self, batch: list[Any], outcome: dict[str, Any]) -> None:
+        turn_ids: list[str] = []
+        for event in batch:
+            meta = _event_meta(event)
+            turn_id = meta.get("cli_turn_id")
+            if isinstance(turn_id, str) and turn_id not in turn_ids:
+                turn_ids.append(turn_id)
+        if not turn_ids:
+            return
+        epoch = self.store.get_current_epoch()
+        epoch_id = int(epoch.epoch_id) if epoch is not None else 0
+        usage = outcome.get("usage") or LLMUsage()
+        result = {
+            "reply": str(outcome.get("reply") or ""),
+            "epochId": epoch_id,
+            "cachedTokens": int(getattr(usage, "cached_tokens", 0) or 0),
+            "promptTokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+        }
+        for turn_id in turn_ids:
+            future = self._cli_waiters.get(turn_id)
+            if future is not None and not future.done():
+                future.set_result(result)
+
+    # ------------------------------------------------------------------
+    # Context helpers
+    # ------------------------------------------------------------------
+    def _recent_context_events(
+        self, channel_type: str, channel_id: str, batch: list[Any]
+    ) -> list[Any]:
+        batch_seqs = {int(_event_attr(event, "seq", 0)) for event in batch}
+        limit = 12 + len(batch) + 5
+        recent = self.store.get_recent_channel_events(
+            channel_type, channel_id, limit=limit
+        )
+        filtered = [
+            event
+            for event in recent
+            if int(_event_attr(event, "seq", 0)) not in batch_seqs
+            and str(_event_attr(event, "visibility", "") or "") != "internal_tool"
+        ]
+        return filtered[-12:]
+
+    def _other_in_flight_speakers(self, speakers: Any) -> list[Any]:
+        if not isinstance(speakers, list):
+            return []
+        self_ids = {
+            str(getattr(self.bot_config, "id", "")),
+            str(getattr(self.bot_config, "account_id", "")),
+        }
+        for adapter in self.adapters.values():
+            server_id = getattr(adapter, "server_bot_id", None)
+            if server_id:
+                self_ids.add(str(server_id))
+        others: list[Any] = []
+        for speaker in speakers:
+            if isinstance(speaker, Mapping):
+                speaker_id = str(
+                    speaker.get("botId")
+                    or speaker.get("id")
+                    or speaker.get("speakerId")
+                    or ""
+                )
+                if speaker_id and speaker_id in self_ids:
+                    continue
+                others.append(speaker)
+            elif isinstance(speaker, str):
+                if speaker in self_ids:
+                    continue
+                others.append(speaker)
+            else:
+                others.append(speaker)
+        return others
+
+    async def _safe_get_channel_state(
+        self, adapter: Any, channel_id: str
+    ) -> dict[str, Any]:
+        if adapter is None:
+            return {}
+        getter = getattr(adapter, "get_channel_state", None)
+        if not callable(getter):
+            return {}
+        try:
+            result = getter(channel_id)
+            if inspect.isawaitable(result):
+                result = await result
+            return dict(result) if isinstance(result, Mapping) else {}
+        except Exception:  # noqa: BLE001 - state is advisory only
+            return {}
+
+    async def _wait_for_new_ingest(self, timeout: float) -> bool:
+        if timeout <= 0:
+            return False
+        start_counter = self._ingest_counter
+        self.wake_event.clear()
+        if self._ingest_counter != start_counter:
+            return True
+        try:
+            await asyncio.wait_for(self.wake_event.wait(), timeout=timeout)
+        except TimeoutError:
+            return self._ingest_counter != start_counter
+        self.wake_event.clear()
+        return self._ingest_counter != start_counter
+
+    def _build_social_context(
+        self,
+        batch: list[Any],
+        *,
+        channel_type: str,
+        channel_id: str,
+        channel_label: str,
+        mandatory_reply: bool,
+        state: dict[str, Any],
+    ) -> dict[str, Any]:
+        latest_meta = _event_meta(batch[-1]) if batch else {}
+        bots_since: Any = None
+        for event in reversed(batch):
+            meta = _event_meta(event)
+            for key in ("bots_since_last_user", "botsSinceLastUser"):
+                if key in meta and meta.get(key) is not None:
+                    bots_since = meta.get(key)
+                    break
+            if bots_since is not None:
+                break
+        if bots_since is None:
+            bots_since = state.get("botsSinceLastUser", 0)
+        speakers = state.get("inFlightSpeakers")
+        if speakers is None:
+            speakers = latest_meta.get("in_flight_speakers") or []
+        context: dict[str, Any] = {
+            "channel_type": channel_type,
+            "channel_id": channel_id,
+            "channel_label": channel_label,
+            "bot_id": self.bot_id,
+            "was_mentioned": mandatory_reply,
+            "mandatory_reply": mandatory_reply,
+            "bots_since_last_user": bots_since,
+            "in_flight_speakers": speakers,
+            "batch_size": len(batch),
+        }
+        if channel_type == "feed":
+            for key in (
+                "post_id",
+                "post",
+                "reply",
+                "parent_reply_id",
+                "event",
+                "author_id",
+                "author_type",
+                "tags",
+            ):
+                if key in latest_meta:
+                    context[key] = latest_meta[key]
+        return context
+
+    def _freshness_checker(
+        self,
+        adapter: Any,
+        channel_type: str,
+        channel_id: str,
+        batch: list[Any],
+        trigger_msg_id: str | None,
+    ) -> Any:
+        batch_seqs = {int(_event_attr(event, "seq", 0)) for event in batch}
+
+        async def _check(ctx: TurnContext, _text: str) -> bool:
+            state = await self._safe_get_channel_state(adapter, channel_id)
+            latest_id = state.get("latestMessageId")
+            if (
+                latest_id is not None
+                and trigger_msg_id is not None
+                and str(latest_id) != str(trigger_msg_id)
+            ):
+                wm = int(self.store.get_last_processed_seq())
+                newcomers = [
+                    event
+                    for event in self.store.fetch_unprocessed(wm)
+                    if str(_event_attr(event, "channel_type", "")) == channel_type
+                    and str(_event_attr(event, "channel_id", "")) == channel_id
+                    and int(_event_attr(event, "seq", 0)) not in batch_seqs
+                ]
+                if newcomers:
+                    return False
+            return True
+
+        return _check
+
+    # ------------------------------------------------------------------
+    # Group / batch handler
+    # ------------------------------------------------------------------
+    async def _handle_group(
+        self,
+        key: tuple[str, str],
+        batch: list[Any],
+        waited_channels: set[tuple[str, str]],
+        jittered_channels: set[tuple[str, str]],
+    ) -> dict[str, Any]:
+        channel_type, channel_id = key
+        channel_label = str(
+            _event_attr(batch[-1], "channel_label", "")
+            or _event_attr(batch[-1], "channel_id", channel_id)
+        )
+        index_map: dict[int, str] = {}
+        latest_trigger_msg_id: str | None = None
+        for index, event in enumerate(batch, start=1):
+            external_id = _event_attr(event, "external_msg_id")
+            if external_id:
+                index_map[index] = str(external_id)
+                latest_trigger_msg_id = str(external_id)
+        mandatory_reply = (
+            channel_type in {"cli", "clawchat_dm"}
+            or any(bool(_event_attr(event, "was_mentioned", False)) for event in batch)
+            or any(
+                bool(
+                    _event_meta(event).get("is_mandatory_reply")
+                    or _event_meta(event).get("mandatory_reply")
+                )
+                for event in batch
+            )
+        )
+        autonomy_enabled = True
+        for event in batch:
+            meta = _event_meta(event)
+            if "autonomyEnabled" in meta and meta.get("autonomyEnabled") is False:
+                autonomy_enabled = False
+            if "autonomy_enabled" in meta and meta.get("autonomy_enabled") is False:
+                autonomy_enabled = False
+            if meta.get("autonomyEnabled") == "false" or meta.get("autonomy_enabled") == "false":
+                autonomy_enabled = False
+
+        if batch and all(
+            bool(_event_meta(event).get("passive_only")) for event in batch
+        ):
+            return {"status": "silent", "reply": "", "usage": LLMUsage()}
+
+        adapter = self.get_adapter(channel_type, channel_id)
+        if adapter is None:
+            self._record_audit_error(
+                "actor_turn",
+                RuntimeError(f"no adapter for channel {channel_type}"),
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return {"status": "error", "reply": "", "usage": LLMUsage()}
+
+        # Soft anti-collision: natural read jitter + watch teammates typing.
+        if not mandatory_reply and channel_type == "clawchat_group":
+            if key not in jittered_channels:
+                jittered_channels.add(key)
+                low, high = self.read_delay_range
+                if high > 0:
+                    delay = random.uniform(low, high)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+            state = await self._safe_get_channel_state(adapter, channel_id)
+            others = self._other_in_flight_speakers(
+                state.get("inFlightSpeakers")
+            )
+            if (
+                others
+                and key not in waited_channels
+                and self.in_flight_wait_sec > 0
+            ):
+                waited_channels.add(key)
+                if await self._wait_for_new_ingest(self.in_flight_wait_sec):
+                    return {"restart": True}
+        elif not mandatory_reply and channel_type == "feed":
+            if key not in jittered_channels:
+                jittered_channels.add(key)
+                low, high = self.feed_read_delay_range
+                if high > 0:
+                    delay = random.uniform(low, high)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+            state = {}
+        else:
+            state = {}
+
+        decision: Any = None
+        trigger = (
+            "mandatory"
+            if mandatory_reply
+            else ("feed_autonomous" if channel_type == "feed" else "autonomous")
+        )
+        social_context = self._build_social_context(
+            batch,
+            channel_type=channel_type,
+            channel_id=channel_id,
+            channel_label=channel_label,
+            mandatory_reply=mandatory_reply,
+            state=state,
+        )
+
+        if not mandatory_reply:
+            if not autonomy_enabled and channel_type in {
+                "clawchat_group",
+                "onebot",
+            }:
+                self.store.record_audit(
+                    "triage",
+                    channel_type=channel_type,
+                    channel_id=channel_id,
+                    detail={
+                        "decision": "silent",
+                        "reason": "autonomy_disabled",
+                    },
+                )
+                return {"status": "silent", "reply": "", "usage": LLMUsage()}
+            if channel_type in {"clawchat_group", "feed", "onebot"}:
+                recent_events = self._recent_context_events(
+                    channel_type, channel_id, batch
+                )
+                threshold = (
+                    int(self.bot_config.feed_interest_threshold)
+                    if channel_type == "feed"
+                    else int(self.bot_config.group_interest_threshold)
+                )
+                decision, should_speak = await self.triage_engine.evaluate(
+                    workspace=self.workspace,
+                    recent_events=recent_events,
+                    batch_events=batch,
+                    channel_type=channel_type,
+                    social_context=social_context,
+                    threshold=threshold,
+                    llm=self.llm_client,
+                )
+                self.store.record_audit(
+                    "triage",
+                    channel_type=channel_type,
+                    channel_id=channel_id,
+                    detail={
+                        "interest_score": decision.interest_score,
+                        "relevance_score": decision.relevance_score,
+                        "social_fit": decision.social_fit,
+                        "action": decision.action,
+                        "reason": decision.reason,
+                        "should_speak": bool(should_speak),
+                        "threshold": threshold,
+                        "trigger": trigger,
+                    },
+                )
+                if (
+                    channel_type == "feed"
+                    and decision.action == "like_only"
+                    and decision.social_fit not in SILENT_SOCIAL_FITS
+                ):
+                    liked_posts = await self._handle_feed_like_only(
+                        batch, adapter
+                    )
+                    self.store.record_audit(
+                        "triage",
+                        channel_type=channel_type,
+                        channel_id=channel_id,
+                        detail={
+                            "decision": "like_only",
+                            "post_ids": liked_posts,
+                        },
+                    )
+                    return {
+                        "status": "like_only",
+                        "reply": "",
+                        "usage": LLMUsage(),
+                        "decision": decision,
+                    }
+                if not should_speak:
+                    return {
+                        "status": "silent",
+                        "reply": "",
+                        "usage": LLMUsage(),
+                        "decision": decision,
+                    }
+
+        # Phase 2: ReAct tool loop.
+        ctx = TurnContext(
+            channel_type=channel_type,
+            channel_id=channel_id,
+            channel_label=channel_label,
+            batch_index_to_msg_id=index_map,
+            mandatory_reply=mandatory_reply,
+            latest_trigger_msg_id=latest_trigger_msg_id,
+            freshness_checker=(
+                self._freshness_checker(
+                    adapter,
+                    channel_type,
+                    channel_id,
+                    batch,
+                    latest_trigger_msg_id,
+                )
+                if channel_type == "clawchat_group" and not mandatory_reply
+                else None
+            ),
+            batch_events=list(batch),
+            social_context=social_context,
+        )
+        self.current_turn_context = ctx
+        self.tool_registry.set_turn_context(ctx)
+        return await self._run_phase2(ctx, batch, adapter, trigger)
+
+    async def _handle_feed_like_only(
+        self, batch: list[Any], adapter: Any
+    ) -> list[str]:
+        post_ids: list[str] = []
+        for event in batch:
+            meta = _event_meta(event)
+            post_id = meta.get("post_id")
+            if not post_id:
+                post = meta.get("post")
+                if isinstance(post, Mapping):
+                    post_id = post.get("id")
+            if post_id and str(post_id) not in post_ids:
+                post_ids.append(str(post_id))
+        liked: list[str] = []
+        for post_id in post_ids:
+            try:
+                liker = getattr(adapter, "like_feed_post", None)
+                if callable(liker):
+                    result = liker(post_id)
+                    if inspect.isawaitable(result):
+                        await result
+                    liked.append(post_id)
+            except Exception as exc:  # noqa: BLE001
+                self._record_audit_error(
+                    "feed_like",
+                    exc,
+                    channel_type="feed",
+                    channel_id="public_feed",
+                )
+        return liked
+
+    # ------------------------------------------------------------------
+    # Phase 2 helper methods
+    # ------------------------------------------------------------------
+    async def _call_phase2_llm(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> Any:
+        attempts = (
+            lambda: self.llm_client.complete(
+                messages, tools=tools, json_mode=False
+            ),
+            lambda: self.llm_client.complete(messages, tools=tools),
+            lambda: self.llm_client.complete(messages),
+        )
+        last_error: TypeError | None = None
+        for attempt in attempts:
+            try:
+                result = attempt()
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            except TypeError as exc:
+                last_error = exc
+                continue
+        if last_error is not None:
+            raise last_error
+        raise TypeError("unable to invoke llm client")
+
+    @staticmethod
+    def _normalize_llm_response(result: Any) -> LLMResponse:
+        if isinstance(result, LLMResponse):
+            return result
+        if isinstance(result, str):
+            return LLMResponse(content=result)
+        if isinstance(result, Mapping):
+            content = result.get("content")
+            raw_calls = result.get("tool_calls") or []
+            calls = []
+            from .llm_client import LLMToolCall
+
+            for index, raw_call in enumerate(raw_calls):
+                if isinstance(raw_call, Mapping):
+                    function = raw_call.get("function") or {}
+                    calls.append(
+                        LLMToolCall(
+                            id=str(raw_call.get("id") or f"call_{index + 1}"),
+                            name=str(
+                                function.get("name")
+                                or raw_call.get("name")
+                                or ""
+                            ),
+                            arguments_json=(
+                                function.get("arguments")
+                                if isinstance(function, Mapping)
+                                else raw_call.get("arguments_json", "{}")
+                            )
+                            or "{}",
+                        )
+                    )
+            raw_usage = result.get("usage")
+            if isinstance(raw_usage, LLMUsage):
+                usage = raw_usage
+            elif isinstance(raw_usage, Mapping):
+                usage = LLMUsage(
+                    prompt_tokens=int(raw_usage.get("prompt_tokens", 0) or 0),
+                    cached_tokens=int(raw_usage.get("cached_tokens", 0) or 0),
+                    completion_tokens=int(
+                        raw_usage.get("completion_tokens", 0) or 0
+                    ),
+                )
+            else:
+                usage = LLMUsage()
+            return LLMResponse(
+                content=str(content or ""),
+                tool_calls=calls,
+                usage=usage,
+            )
+        content = getattr(result, "content", None)
+        usage = getattr(result, "usage", None)
+        tool_calls = getattr(result, "tool_calls", None) or []
+        return LLMResponse(
+            content=str(content or ""),
+            tool_calls=list(tool_calls),
+            usage=usage if isinstance(usage, LLMUsage) else LLMUsage(),
+            raw_reasoning_stripped=bool(
+                getattr(result, "raw_reasoning_stripped", False)
+            ),
+        )
+
+    @staticmethod
+    def _render_turn_directive(
+        *,
+        channel_type: str,
+        channel_label: str,
+        trigger: str,
+        mandatory_reply: bool,
+        social_context: dict[str, Any],
+        latest_meta: dict[str, Any],
+    ) -> str:
+        bots_since = social_context.get("bots_since_last_user", 0)
+        parts = [
+            f"channel={channel_label}",
+            f"type={channel_type}",
+            f"trigger={trigger}",
+            f"was_mentioned={'true' if mandatory_reply else 'false'}",
+            f"bots_since_user={bots_since}",
+        ]
+        if channel_type == "feed":
+            post_id = latest_meta.get("post_id")
+            if not post_id:
+                post = latest_meta.get("post")
+                if isinstance(post, Mapping):
+                    post_id = post.get("id")
+            if post_id:
+                parts.append(f"post_id={post_id}")
+            reply = latest_meta.get("reply")
+            if isinstance(reply, Mapping) and reply.get("id"):
+                parts.append(f"reply_id={reply['id']}")
+            action = (
+                "action: 在动态广场互动请调用 reply_feed_post/like_feed_post/"
+                "create_feed_post；不需要互动请调用 stay_silent(reason)。"
+                "禁止输出内部思考过程。"
+            )
+        else:
+            action = (
+                "action: 发言请调用 send_reply(text, reply_to_index?)；"
+                "不发言请调用 stay_silent(reason)。禁止输出内部思考过程。"
+            )
+        return " | ".join(parts) + "\n" + action
+
+    async def _run_phase2(
+        self,
+        ctx: TurnContext,
+        batch: list[Any],
+        adapter: Any,
+        trigger: str,
+    ) -> dict[str, Any]:
+        self._ensure_initial_epoch()
+        self.store.increment_turns()
+        typing_attempted = False
+        if adapter is not None and ctx.channel_type != "feed":
+            setter = getattr(adapter, "set_typing", None)
+            if callable(setter):
+                typing_attempted = True
+                try:
+                    result = setter(ctx.channel_id, True)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error(
+                        "typing",
+                        exc,
+                        channel_type=ctx.channel_type,
+                        channel_id=ctx.channel_id,
+                    )
+        try:
+            latest_meta = _event_meta(batch[-1]) if batch else {}
+            directive = self._render_turn_directive(
+                channel_type=ctx.channel_type,
+                channel_label=ctx.channel_label,
+                trigger=trigger,
+                mandatory_reply=ctx.mandatory_reply,
+                social_context=ctx.social_context,
+                latest_meta=latest_meta,
+            )
+            messages = PromptBuilder.build_messages(
+                self.store,
+                batch,
+                turn_directive=directive,
+                now_ms=_now_ms(),
+            )
+            tools = self.tool_registry.export_tools()
+            usage = LLMUsage()
+            last_usage = LLMUsage()
+            final_text = ""
+            epoch = self.store.get_current_epoch()
+            epoch_id = int(epoch.epoch_id) if epoch is not None else 0
+            for iteration in range(self.max_tool_iterations):
+                try:
+                    raw_response = await self._call_phase2_llm(messages, tools)
+                    response = self._normalize_llm_response(raw_response)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error(
+                        "llm_call",
+                        exc,
+                        channel_type=ctx.channel_type,
+                        channel_id=ctx.channel_id,
+                        detail={"iteration": iteration + 1},
+                    )
+                    break
+                call_usage = response.usage or LLMUsage()
+                last_usage = call_usage
+                usage = LLMUsage(
+                    prompt_tokens=usage.prompt_tokens + call_usage.prompt_tokens,
+                    cached_tokens=usage.cached_tokens + call_usage.cached_tokens,
+                    completion_tokens=(
+                        usage.completion_tokens + call_usage.completion_tokens
+                    ),
+                )
+                tool_calls = list(response.tool_calls or [])
+                self.store.record_audit(
+                    "llm_call",
+                    channel_type=ctx.channel_type,
+                    channel_id=ctx.channel_id,
+                    prompt_tokens=call_usage.prompt_tokens,
+                    cached_tokens=call_usage.cached_tokens,
+                    completion_tokens=call_usage.completion_tokens,
+                    detail={
+                        "iteration": iteration + 1,
+                        "epoch_id": epoch_id,
+                        "trigger": trigger,
+                        "tool_calls": [call.name for call in tool_calls],
+                        "raw_reasoning_stripped": response.raw_reasoning_stripped,
+                    },
+                )
+                content = response.content or ""
+                if content:
+                    final_text = content
+                if not tool_calls:
+                    break
+                normalized_calls: list[dict[str, Any]] = []
+                call_specs: list[tuple[Any, str, str]] = []
+                for index, call in enumerate(tool_calls):
+                    call_id = str(call.id or f"call_{iteration + 1}_{index + 1}")
+                    name = str(call.name or "")
+                    args_json = (
+                        call.arguments_json
+                        if isinstance(call.arguments_json, str)
+                        else json.dumps(
+                            call.arguments_json,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    )
+                    normalized_calls.append(
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": name, "arguments": args_json},
+                        }
+                    )
+                    call_specs.append((call, call_id, args_json))
+                self.store.append_event(
+                    channel_type=ctx.channel_type,
+                    channel_id=ctx.channel_id,
+                    channel_label=ctx.channel_label,
+                    role="assistant",
+                    sender_type="self",
+                    sender_id=self.bot_id,
+                    sender_name=self.display_name,
+                    content=content,
+                    tool_calls=normalized_calls,
+                    visibility="internal_tool",
+                    meta={"turn_tool_call": True, "iteration": iteration + 1},
+                )
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": normalized_calls,
+                    }
+                )
+                for call, call_id, args_json in call_specs:
+                    skipped = ctx.declined
+                    if skipped:
+                        # Every tool_call_id in the assistant message must be
+                        # closed with a role="tool" event, otherwise the next
+                        # request is rejected by OpenAI-compatible APIs (400).
+                        result_str = json.dumps(
+                            {
+                                "ok": False,
+                                "skipped": True,
+                                "reason": "turn_declined",
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    else:
+                        result_str = await self.tool_registry.execute(
+                            call.name, args_json, ctx
+                        )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "name": call.name,
+                            "content": result_str,
+                        }
+                    )
+                    self.store.append_event(
+                        channel_type=ctx.channel_type,
+                        channel_id=ctx.channel_id,
+                        channel_label=ctx.channel_label,
+                        role="tool",
+                        sender_type="system",
+                        sender_id="tool",
+                        sender_name=call.name,
+                        content=result_str,
+                        tool_call_id=call_id,
+                        tool_name=call.name,
+                        visibility="internal_tool",
+                        meta={
+                            "turn_tool_result": True,
+                            "iteration": iteration + 1,
+                            "skipped": skipped,
+                        },
+                    )
+                if ctx.declined:
+                    break
+
+            # turn_sent_guard:
+            reply_text = ""
+            if ctx.sent_count > 0:
+                reply_text = ctx.last_sent_text or ""
+            elif ctx.declined:
+                reply_text = ""
+            elif ctx.mandatory_reply:
+                if str(final_text or "").strip():
+                    fallback = await self.chat_tools.send_reply(final_text, ctx)
+                    if isinstance(fallback, Mapping) and fallback.get("ok"):
+                        reply_text = ctx.last_sent_text or ""
+                    else:
+                        reply_text = ""
+                else:
+                    reply_text = ""
+            else:
+                # Autonomous chat/feed bare text is NEVER sent outbound.
+                preview = final_text[:160]
+                self.store.record_audit(
+                    "triage",
+                    channel_type=ctx.channel_type,
+                    channel_id=ctx.channel_id,
+                    detail={
+                        "decision": "autonomous_bare_text_ignored",
+                        "preview": preview,
+                        "trigger": trigger,
+                    },
+                )
+                reply_text = ""
+            return {
+                "status": "spoke" if (ctx.sent_count > 0 or reply_text) else (
+                    "silent" if ctx.declined or not reply_text else "spoke"
+                ),
+                "reply": reply_text,
+                "usage": last_usage,
+                "sent_count": ctx.sent_count,
+                "declined": ctx.declined,
+            }
+        finally:
+            if typing_attempted:
+                setter = getattr(adapter, "set_typing", None)
+                if callable(setter):
+                    try:
+                        result = setter(ctx.channel_id, False)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+
+    # ------------------------------------------------------------------
+    # CLI / control-bus API
+    # ------------------------------------------------------------------
+    async def run_cli_turn(
+        self, text: str, sender_name: str = "owner"
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        turn_id = uuid.uuid4().hex
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._cli_waiters[turn_id] = future
+        envelope = InboundEnvelope(
+            channel_type="cli",
+            channel_id="terminal",
+            channel_label="终端 CLI",
+            external_msg_id=f"cli-turn-{turn_id}",
+            sender_type="user",
+            sender_id=sender_name,
+            sender_name=sender_name,
+            text=str(text),
+            was_mentioned=False,
+            is_mandatory_reply=True,
+            meta={"cli_turn_id": turn_id},
+        )
+        try:
+            self.ingest_event(envelope)
+            if self._loop_task is None or self._loop_task.done():
+                await self._process_pending_batches()
+            return await asyncio.wait_for(future, timeout=180.0)
+        finally:
+            self._cli_waiters.pop(turn_id, None)
+
+    def get_status(self) -> dict[str, Any]:
+        epoch = self.store.get_current_epoch()
+        epoch_id = int(epoch.epoch_id) if epoch is not None else 0
+        last_seq = int(self.store.get_last_processed_seq())
+        estimated = 0
+        try:
+            messages = PromptBuilder.build_messages(
+                self.store, [], turn_directive=None
+            )
+            estimated = int(self.compressor.estimate_tokens(messages))
+        except Exception:  # noqa: BLE001
+            estimated = 0
+        try:
+            hit_stats = self.store.get_cache_hit_stats(20)
+            hit_rate = float(hit_stats.get("hit_rate", 0.0))
+        except Exception:  # noqa: BLE001
+            hit_rate = 0.0
+        try:
+            active_skills = len(self.skill_manager.list_skills())
+        except Exception:  # noqa: BLE001
+            active_skills = 0
+        return {
+            "botId": self.bot_id,
+            "displayName": self.display_name,
+            "epochId": epoch_id,
+            "lastProcessedSeq": last_seq,
+            "estimatedTokens": estimated,
+            "contextWindow": int(self.llm_config.context_window_tokens),
+            "cacheHitRate": hit_rate,
+            "activeSkills": active_skills,
+        }
+
+    async def execute_command(
+        self, command: str, args: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        arguments = dict(args or {})
+        command = str(command or "").strip()
+        if command == "memory":
+            return {
+                "ok": True,
+                "memory": self.workspace.read_memory_md(),
+                "user": self.workspace.read_user_md(),
+            }
+        if command == "skills_list":
+            return {"ok": True, "skills": self.skill_manager.list_skills()}
+        if command == "skills_show":
+            slug = str(arguments.get("slug") or "")
+            content = self.skill_manager.read_skill(slug)
+            if content is None:
+                return {
+                    "ok": False,
+                    "error": "skill_not_found",
+                    "slug": slug,
+                }
+            return {"ok": True, "slug": slug, "content": content}
+        if command == "skills_audit":
+            report = self.skill_manager.audit_skills()
+            result = dict(report)
+            result["ok"] = True
+            result["report"] = report
+            self.store.record_audit(
+                "skill_op", detail={"operation": "command_skills_audit"}
+            )
+            return result
+        if command == "skills_archive":
+            slug = str(arguments.get("slug") or "")
+            reason = str(arguments.get("reason") or "")
+            result = self.skill_manager.archive_skill(slug, reason)
+            self.store.record_audit(
+                "skill_op",
+                detail={
+                    "operation": "command_skills_archive",
+                    "slug": slug,
+                    "status": result.get("status"),
+                },
+            )
+            return result
+        if command == "skills_delete":
+            slug = str(arguments.get("slug") or "")
+            result = self.skill_manager.delete_skill(slug)
+            self.store.record_audit(
+                "skill_op",
+                detail={
+                    "operation": "command_skills_delete",
+                    "slug": slug,
+                    "status": result.get("status"),
+                },
+            )
+            return result
+        if command == "compact":
+            try:
+                compacted = await self.compressor.maybe_compact(
+                    self.store,
+                    self.workspace,
+                    self.skill_manager,
+                    self.llm_client,
+                    self.llm_config,
+                    force=True,
+                )
+            except TypeError:
+                compacted = await self.compressor.maybe_compact(
+                    self.store,
+                    self.workspace,
+                    self.skill_manager,
+                    self.llm_client,
+                    self.llm_config,
+                )
+            return {"ok": True, "compacted": bool(compacted)}
+        return {
+            "ok": False,
+            "error": "unknown_command",
+            "message": f"unknown command: {command}",
+        }
+
+    # ------------------------------------------------------------------
+    # Auditing helpers
+    # ------------------------------------------------------------------
+    def _record_audit_error(
+        self,
+        kind: str,
+        exc: BaseException,
+        *,
+        channel_type: str | None = None,
+        channel_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            payload = {
+                "kind": kind,
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+            }
+            if detail:
+                payload.update(detail)
+            self.store.record_audit(
+                "error",
+                channel_type=channel_type,
+                channel_id=channel_id,
+                detail=payload,
+            )
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+
+__all__ = ["BotActor"]
