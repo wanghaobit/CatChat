@@ -6,28 +6,48 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class InboundEnvelope(BaseModel):
     """Normalised inbound event delivered to :meth:`BotActor.ingest_event`."""
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     channel_type: Literal[
         "cli", "clawchat_dm", "clawchat_group", "feed", "onebot"
-    ]
-    channel_id: str
-    channel_label: str
+    ] = "cli"
+    channel_id: str = ""
+    channel_label: str = ""
+    event_type: str | None = None
     external_msg_id: str | None = None
-    sender_type: Literal["user", "bot"]
-    sender_id: str
-    sender_name: str
+    sender_type: Literal["user", "bot", "system"] = "user"
+    sender_id: str = "system"
+    sender_name: str = ""
     text: str = ""
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     was_mentioned: bool = False
     is_mandatory_reply: bool = False
+    is_direct_addressed: bool = False
     meta: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "channel" in data and "channel_type" not in data:
+            data["channel_type"] = data.get("channel")
+        direct = bool(data.get("is_direct_addressed", False))
+        if direct:
+            data.setdefault("is_mandatory_reply", True)
+            data.setdefault("was_mentioned", True)
+        return data
+
+    @property
+    def channel(self) -> str:
+        return self.channel_type
 
 
 class ChannelAdapter(ABC):

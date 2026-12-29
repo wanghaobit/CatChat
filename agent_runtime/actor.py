@@ -14,8 +14,11 @@ from typing import Any
 from .channels.base import InboundEnvelope
 from .context_compressor import ContextCompressor
 from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
+from .heartbeat import IdleHeartbeatEngine
+from .job_manager import BackgroundJobManager
 from .llm_client import LLMResponse, LLMUsage
 from .prompt_builder import PromptBuilder, turn_continuation_instruction
+from .reminder_scheduler import ReminderScheduler
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
 
@@ -97,12 +100,77 @@ class BotActor:
         self.timezone = str(
             getattr(self.runtime_config, "timezone", "") or ""
         )
-        self.job_manager = kwargs.get("job_manager")
-        self.reminder_scheduler = kwargs.get("reminder_scheduler")
         self.bot_id = str(getattr(bot_config, "id", "bot"))
         self.display_name = str(
             getattr(bot_config, "display_name", None) or self.bot_id
         )
+        injected_jobs = kwargs.get(
+            "job_manager", kwargs.get("background_job_manager")
+        )
+        if injected_jobs is None:
+            try:
+                self.job_manager: Any = BackgroundJobManager(
+                    store=store,
+                    workspace=workspace,
+                    actor=self,
+                    bot_config=bot_config,
+                    max_concurrent_jobs=int(
+                        kwargs.get("max_concurrent_jobs", 3) or 3
+                    ),
+                    default_timeout_seconds=float(
+                        kwargs.get("job_timeout_seconds", 1800.0) or 1800.0
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - keep actor constructible
+                self.job_manager = None
+        else:
+            self.job_manager = injected_jobs
+        injected_reminders = kwargs.get("reminder_scheduler")
+        if injected_reminders is None:
+            try:
+                self.reminder_scheduler: Any = ReminderScheduler(
+                    store=store,
+                    actor=self,
+                    workspace=workspace,
+                    bot_config=bot_config,
+                    poll_interval=float(
+                        kwargs.get("reminder_poll_interval", 15.0) or 15.0
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - keep actor constructible
+                self.reminder_scheduler = None
+        else:
+            self.reminder_scheduler = injected_reminders
+        injected_heartbeat = kwargs.get(
+            "heartbeat_engine", kwargs.get("idle_heartbeat_engine")
+        )
+        if injected_heartbeat is None:
+            try:
+                self.heartbeat_engine: Any = IdleHeartbeatEngine(
+                    actor=self,
+                    store=store,
+                    workspace=workspace,
+                    bot_config=bot_config,
+                    config=self.runtime_config,
+                    interval_seconds=kwargs.get(
+                        "heartbeat_interval_seconds"
+                    ),
+                    recent_activity_cooldown_seconds=float(
+                        kwargs.get(
+                            "heartbeat_recent_activity_cooldown_seconds",
+                            kwargs.get(
+                                "recent_activity_cooldown_seconds", 600.0
+                            ),
+                        )
+                        or 0.0
+                    ),
+                )
+            except Exception:  # noqa: BLE001 - keep actor constructible
+                self.heartbeat_engine = None
+        else:
+            self.heartbeat_engine = injected_heartbeat
+        self._turn_lock = asyncio.Lock()
+        self._phase2_active = False
         try:
             self.llm_config = (
                 bot_config.resolved_llm(self.runtime_config)
@@ -233,6 +301,7 @@ class BotActor:
             return []
         raw: Any = None
         for method_name in (
+            "running_jobs_snapshot",
             "list_running_jobs",
             "list_running",
             "running_jobs",
@@ -386,6 +455,28 @@ class BotActor:
         self._loop_task = asyncio.create_task(
             self._run_loop(), name=f"bot-actor-{self.bot_id}"
         )
+        job_manager = getattr(self, "job_manager", None)
+        if job_manager is not None:
+            starter = getattr(job_manager, "start", None)
+            if callable(starter):
+                try:
+                    result = starter()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error("job_manager_start", exc)
+        for engine in (
+            getattr(self, "reminder_scheduler", None),
+            getattr(self, "heartbeat_engine", None),
+        ):
+            starter = getattr(engine, "start", None)
+            if callable(starter):
+                try:
+                    result = starter()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error("engine_start", exc)
         return self
 
     async def stop(self) -> None:
@@ -399,6 +490,19 @@ class BotActor:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
                 pass
+        for engine in (
+            getattr(self, "heartbeat_engine", None),
+            getattr(self, "reminder_scheduler", None),
+            getattr(self, "job_manager", None),
+        ):
+            stopper = getattr(engine, "stop", None)
+            if callable(stopper):
+                try:
+                    result = stopper()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error("engine_stop", exc)
         for future in list(self._cli_waiters.values()):
             if not future.done():
                 future.cancel()
@@ -450,6 +554,8 @@ class BotActor:
         )
         meta = dict(envelope.meta or {})
         meta.setdefault("is_mandatory_reply", bool(envelope.is_mandatory_reply))
+        if envelope.event_type:
+            meta.setdefault("event_type", envelope.event_type)
         channel_label = envelope.channel_label or envelope.channel_id
         seq, inserted = self.store.append_event(
             channel_type=envelope.channel_type,
@@ -761,6 +867,19 @@ class BotActor:
             "turn_continuation_drive": turn_drive,
             "timezone": self.effective_timezone(),
         }
+        for key in (
+            "event_type",
+            "heartbeat_action",
+            "reminder_id",
+            "schedule_type",
+            "job_id",
+            "title",
+            "status",
+            "exit_code",
+            "output_tail",
+        ):
+            if key in latest_meta:
+                context[key] = latest_meta[key]
         if channel_type == "feed":
             for key in (
                 "post_id",
@@ -830,7 +949,34 @@ class BotActor:
             if external_id:
                 index_map[index] = str(external_id)
                 latest_trigger_msg_id = str(external_id)
-        mandatory_reply = (
+        latest_meta = _event_meta(batch[-1]) if batch else {}
+        latest_event_type = str(
+            latest_meta.get("event_type") or latest_meta.get("event") or ""
+        )
+        heartbeat_action = latest_meta.get("heartbeat_action")
+        if not heartbeat_action and latest_event_type.startswith(
+            "heartbeat."
+        ):
+            heartbeat_action = latest_event_type.split(".", 1)[1]
+        if heartbeat_action not in {
+            "post_feed",
+            "browse_feed",
+            "proactive_dm",
+        }:
+            heartbeat_action = None
+        reminder_present = latest_event_type == "reminder.due" or bool(
+            latest_meta.get("reminder_id") and not latest_meta.get("job_id")
+        )
+        job_event_type: str | None = None
+        if latest_event_type in {"job.completed", "job.failed"}:
+            job_event_type = latest_event_type
+        elif latest_meta.get("job_id"):
+            job_status = str(latest_meta.get("status") or "").lower()
+            if job_status == "completed":
+                job_event_type = "job.completed"
+            elif job_status in {"failed", "timed_out"}:
+                job_event_type = "job.failed"
+        base_mandatory = (
             channel_type in {"cli", "clawchat_dm"}
             or any(bool(_event_attr(event, "was_mentioned", False)) for event in batch)
             or any(
@@ -840,6 +986,17 @@ class BotActor:
                 )
                 for event in batch
             )
+        )
+        if heartbeat_action is not None:
+            mandatory_reply = False
+        elif reminder_present or job_event_type is not None:
+            mandatory_reply = True
+        else:
+            mandatory_reply = base_mandatory
+        bypass_triage = bool(
+            heartbeat_action is not None
+            or reminder_present
+            or job_event_type is not None
         )
         autonomy_enabled = True
         for event in batch:
@@ -900,11 +1057,22 @@ class BotActor:
             state = {}
 
         decision: Any = None
-        trigger = (
-            "mandatory"
-            if mandatory_reply
-            else ("feed_autonomous" if channel_type == "feed" else "autonomous")
-        )
+        if reminder_present:
+            trigger = "reminder"
+        elif job_event_type is not None:
+            trigger = job_event_type
+        elif heartbeat_action is not None:
+            trigger = f"heartbeat.{heartbeat_action}"
+        else:
+            trigger = (
+                "mandatory"
+                if mandatory_reply
+                else (
+                    "feed_autonomous"
+                    if channel_type == "feed"
+                    else "autonomous"
+                )
+            )
         social_context = self._build_social_context(
             batch,
             channel_type=channel_type,
@@ -914,7 +1082,7 @@ class BotActor:
             state=state,
         )
 
-        if not mandatory_reply:
+        if not mandatory_reply and not bypass_triage:
             if not autonomy_enabled and channel_type in {
                 "clawchat_group",
                 "onebot",
@@ -1211,9 +1379,87 @@ class BotActor:
                 + "\n"
                 + turn_continuation_instruction(turn_drive)
             )
+        event_type = str(
+            latest_meta.get("event_type")
+            or latest_meta.get("event")
+            or ""
+        )
+        heartbeat_action = latest_meta.get("heartbeat_action")
+        if not heartbeat_action and event_type.startswith("heartbeat."):
+            heartbeat_action = event_type.split(".", 1)[1]
+        if heartbeat_action == "post_feed":
+            rendered += (
+                "\n[自主生活心跳 post_feed] 这是外部生活灵感触发，不是普通聊天。"
+                "如果此刻确实有一闪而过、自然想分享的生活灵感，请调用 "
+                "create_feed_post 发一条轻松自然的原创动态；"
+                "如果觉得不必发或没有真实灵感，请调用 stay_silent(reason) "
+                "允许临场反悔，绝不硬发。"
+            )
+        elif heartbeat_action == "browse_feed":
+            rendered += (
+                "\n[自主生活心跳 browse_feed] 可以自然浏览动态广场：看到真正"
+                "有共鸣的动态可调用 like_feed_post 或 reply_feed_post；"
+                "没有兴趣请调用 stay_silent(reason)。"
+            )
+        elif heartbeat_action == "proactive_dm":
+            rendered += (
+                "\n[自主生活心跳 proactive_dm] 如果此刻真的有想和主人分享的事，"
+                "请调用 send_reply 发一条自然轻松的私聊问候或分享；"
+                "如果觉得无需打扰，请调用 stay_silent(reason)。"
+            )
+        if event_type == "reminder.due" or (
+            latest_meta.get("reminder_id")
+            and not latest_meta.get("job_id")
+            and not event_type.startswith("heartbeat.")
+        ):
+            rendered += (
+                "\n[定时提醒到期] 这是用户之前托付的提醒。请用你自己的自然口吻，"
+                "在原渠道发一条提醒用户的消息（调用 send_reply），"
+                "把提醒内容自然表达出来，不要机械复读系统文案。"
+            )
+        if event_type in {"job.completed", "job.failed"} or (
+            latest_meta.get("job_id")
+            and str(latest_meta.get("status") or "") in {
+                "completed",
+                "failed",
+                "timed_out",
+            }
+            and not event_type.startswith("heartbeat.")
+        ):
+            job_id = latest_meta.get("job_id")
+            title = latest_meta.get("title")
+            status = latest_meta.get("status")
+            exit_code = latest_meta.get("exit_code")
+            output_tail = str(
+                latest_meta.get("output_tail") or ""
+            )[:600]
+            rendered += (
+                f"\n[后台任务结果] job_id={job_id} | title={title} | "
+                f"status={status} | exit_code={exit_code} | "
+                f"output_tail={output_tail}\n"
+                "这是后台任务结束汇报：请结合任务标题、状态、退出码与输出尾部，"
+                "用自然口吻调用 send_reply 向用户汇报结果（成功说明产出，"
+                "失败或超时说明原因），不要泄露内部思考过程。"
+            )
         return rendered
 
     async def _run_phase2(
+        self,
+        ctx: TurnContext,
+        batch: list[Any],
+        adapter: Any,
+        trigger: str,
+    ) -> dict[str, Any]:
+        async with self._turn_lock:
+            self._phase2_active = True
+            try:
+                return await self._run_phase2_inner(
+                    ctx, batch, adapter, trigger
+                )
+            finally:
+                self._phase2_active = False
+
+    async def _run_phase2_inner(
         self,
         ctx: TurnContext,
         batch: list[Any],

@@ -1653,11 +1653,13 @@ class SlashCommandEngine:
                 actor=actor,
             )
         self._reset_tokens.pop(token, None)
-        cancelled_jobs = await self._cancel_actor_jobs_for_reset(actor)
-        zone_a = PromptBuilder.build_zone_a(
-            workspace, getattr(actor, "skill_manager", None)
-        )
-        try:
+        turn_lock = getattr(actor, "_turn_lock", None)
+
+        async def _perform_soft_reset() -> tuple[int, dict[str, Any]]:
+            cancelled_jobs = await self._cancel_actor_jobs_for_reset(actor)
+            zone_a = PromptBuilder.build_zone_a(
+                workspace, getattr(actor, "skill_manager", None)
+            )
             reset_result = store.soft_reset_session(
                 zone_a,
                 reason="admin_slash_reset",
@@ -1669,6 +1671,14 @@ class SlashCommandEngine:
                     "conv_id": context.get("conv_id"),
                 },
             )
+            return cancelled_jobs, reset_result
+
+        try:
+            if turn_lock is not None and hasattr(turn_lock, "__aenter__"):
+                async with turn_lock:
+                    cancelled_jobs, reset_result = await _perform_soft_reset()
+            else:
+                cancelled_jobs, reset_result = await _perform_soft_reset()
         except Exception as exc:  # noqa: BLE001
             return self._receipt(
                 ok=False,

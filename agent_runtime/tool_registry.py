@@ -11,7 +11,9 @@ from typing import Any
 from .tools.chat_tools import ChatTools
 from .tools.feed_tools import FeedTools
 from .tools.filesystem import FilesystemTools
+from .tools.job_tools import JobTools
 from .tools.memory_tools import MemoryTools
+from .tools.reminder_tools import ReminderTools
 from .tools.shell import ShellTools
 from .tools.skill_tools import SkillTools
 
@@ -32,6 +34,10 @@ class TurnContext:
     freshness_checker: Callable[..., Any] | None = None
     batch_events: list[Any] = field(default_factory=list)
     social_context: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def channel(self) -> str:
+        return self.channel_type
 
 
 def _schema_object(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -246,6 +252,88 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             ["command"],
         ),
     ),
+    "create_reminder": (
+        "创建一个定时提醒（相对延迟、指定本地时间、固定间隔或 5 字段 Cron 四选一）。",
+        _schema_object(
+            {
+                "content": _str_prop("提醒内容"),
+                "delay_minutes": _int_prop("可选：多少分钟后触发一次"),
+                "run_at": _str_prop(
+                    "可选：ISO8601 本地时间，如 2026-12-29T21:00"
+                ),
+                "repeat_interval_minutes": _int_prop(
+                    "可选：每隔多少分钟重复提醒"
+                ),
+                "repeat_cron": _str_prop(
+                    "可选：5 字段 Cron 表达式，如 0 22 * * *"
+                ),
+            },
+            ["content"],
+        ),
+    ),
+    "list_reminders": (
+        "查看当前 Bot 的定时提醒列表。",
+        _schema_object(
+            {
+                "include_inactive": _bool_prop(
+                    "可选：是否包含已触发/已取消的提醒", False
+                )
+            }
+        ),
+    ),
+    "cancel_reminder": (
+        "取消指定定时提醒。",
+        _schema_object(
+            {"reminder_id": _str_prop("要取消的提醒 ID")},
+            ["reminder_id"],
+        ),
+    ),
+    "start_background_job": (
+        "在 workspace/ 内后台异步启动 shell 任务，立即返回 job_id，不阻塞当前对话；仅 enable_shell 开启时可用。",
+        _schema_object(
+            {
+                "title": _str_prop("简短中文任务名"),
+                "command": _str_prop("在 workspace/ 内执行的 shell 命令"),
+                "timeout_seconds": _int_prop(
+                    "可选：超时秒数，默认 1800"
+                ),
+                "timeout_sec": _int_prop(
+                    "可选：timeout_seconds 的别名"
+                ),
+            },
+            ["title", "command"],
+        ),
+    ),
+    "list_jobs": (
+        "查看后台任务列表（默认只看运行中的任务）。",
+        _schema_object(
+            {
+                "include_finished": _bool_prop(
+                    "可选：是否包含已结束任务", False
+                )
+            }
+        ),
+    ),
+    "get_job_output": (
+        "查看指定后台任务的最新输出尾部。",
+        _schema_object(
+            {
+                "job_id": _str_prop("后台任务 ID"),
+                "tail_chars": _int_prop("可选：返回尾部字符数", 2000),
+            },
+            ["job_id"],
+        ),
+    ),
+    "cancel_job": (
+        "立即终止指定后台任务（进程组）并抑制其后续完成回调。",
+        _schema_object(
+            {
+                "job_id": _str_prop("后台任务 ID"),
+                "reason": _str_prop("可选：取消原因"),
+            },
+            ["job_id"],
+        ),
+    ),
 }
 
 TOOL_ORDER = list(TOOL_SCHEMAS.keys())
@@ -340,9 +428,16 @@ class ToolRegistry:
             "write_file": self._tool_write_file,
             "list_dir": self._tool_list_dir,
             "run_shell": self._tool_run_shell,
+            "create_reminder": self._tool_create_reminder,
+            "list_reminders": self._tool_list_reminders,
+            "cancel_reminder": self._tool_cancel_reminder,
+            "start_background_job": self._tool_start_background_job,
+            "list_jobs": self._tool_list_jobs,
+            "get_job_output": self._tool_get_job_output,
+            "cancel_job": self._tool_cancel_job,
         }
         for name in TOOL_ORDER:
-            if name == "run_shell" and not self.enable_shell:
+            if name in {"run_shell", "start_background_job"} and not self.enable_shell:
                 continue
             description, parameters = TOOL_SCHEMAS[name]
             self._tools[name] = self._make_tool(
@@ -356,22 +451,24 @@ class ToolRegistry:
         self.enable_shell = bool(
             getattr(self.bot_config, "enable_shell", self.enable_shell)
         )
-        if self.enable_shell and "run_shell" not in self._tools:
-            description, parameters = TOOL_SCHEMAS["run_shell"]
-            self._tools["run_shell"] = self._make_tool(
-                "run_shell", description, parameters, self._tool_run_shell
-            )
+        self.set_enable_shell(self.enable_shell)
 
     def set_enable_shell(self, enabled: bool) -> None:
         self.enable_shell = bool(enabled)
+        shell_tools = {
+            "run_shell": self._tool_run_shell,
+            "start_background_job": self._tool_start_background_job,
+        }
         if self.enable_shell:
-            if "run_shell" not in self._tools:
-                description, parameters = TOOL_SCHEMAS["run_shell"]
-                self._tools["run_shell"] = self._make_tool(
-                    "run_shell", description, parameters, self._tool_run_shell
-                )
+            for name, handler in shell_tools.items():
+                if name not in self._tools:
+                    description, parameters = TOOL_SCHEMAS[name]
+                    self._tools[name] = self._make_tool(
+                        name, description, parameters, handler
+                    )
         else:
-            self._tools.pop("run_shell", None)
+            for name in shell_tools:
+                self._tools.pop(name, None)
 
     set_actor = bind_actor
 
@@ -495,6 +592,25 @@ class ToolRegistry:
         if self.workspace is None:
             raise RuntimeError("workspace dependency is not configured")
         return ShellTools(self.workspace, enabled=self.enable_shell)
+
+    def _reminder_tools(self) -> ReminderTools:
+        return ReminderTools(
+            store=self.store,
+            actor=self.actor,
+            scheduler=getattr(self.actor, "reminder_scheduler", None),
+            bot_config=self.bot_config,
+            workspace=self.workspace,
+        )
+
+    def _job_tools(self) -> JobTools:
+        return JobTools(
+            store=self.store,
+            actor=self.actor,
+            job_manager=getattr(self.actor, "job_manager", None),
+            workspace=self.workspace,
+            bot_config=self.bot_config,
+            shell_enabled=self.enable_shell,
+        )
 
     # ------------------------------------------------------------------
     # Built-in handlers
@@ -640,6 +756,78 @@ class ToolRegistry:
         return await self._shell_tools().run_shell(
             args.get("command", ""),
             timeout_sec=args.get("timeout_sec", 15),
+            ctx=ctx,
+        )
+
+    async def _tool_create_reminder(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._reminder_tools().create_reminder(
+            args.get("content", ""),
+            delay_minutes=args.get("delay_minutes"),
+            run_at=args.get("run_at"),
+            repeat_interval_minutes=args.get(
+                "repeat_interval_minutes"
+            ),
+            repeat_cron=args.get("repeat_cron"),
+            ctx=ctx,
+        )
+
+    async def _tool_list_reminders(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._reminder_tools().list_reminders(
+            include_inactive=bool(args.get("include_inactive", False)),
+            ctx=ctx,
+        )
+
+    async def _tool_cancel_reminder(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._reminder_tools().cancel_reminder(
+            args.get("reminder_id", ""), ctx=ctx
+        )
+
+    async def _tool_start_background_job(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        if not self.enable_shell:
+            raise PermissionError(
+                "start_background_job is disabled for this bot"
+            )
+        timeout = args.get("timeout_seconds")
+        if timeout is None:
+            timeout = args.get("timeout_sec", 1800)
+        return await self._job_tools().start_background_job(
+            args.get("title", ""),
+            args.get("command", ""),
+            timeout_seconds=timeout,
+            ctx=ctx,
+        )
+
+    async def _tool_list_jobs(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._job_tools().list_jobs(
+            include_finished=bool(args.get("include_finished", False)),
+            ctx=ctx,
+        )
+
+    async def _tool_get_job_output(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._job_tools().get_job_output(
+            args.get("job_id", ""),
+            tail_chars=args.get("tail_chars", 2000),
+            ctx=ctx,
+        )
+
+    async def _tool_cancel_job(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._job_tools().cancel_job(
+            args.get("job_id", ""),
+            reason=str(args.get("reason") or ""),
             ctx=ctx,
         )
 

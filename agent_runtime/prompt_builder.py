@@ -398,9 +398,10 @@ def _render_running_jobs(running_jobs: Any) -> str:
     if len(lines) == 1:
         return ""
     lines.append(
-        "指引：若用户最新插话要求停止、改方向或与上述正在运行的任务冲突，"
-        "请立即调用 cancel_job(job_id) 止损；若只是闲聊或补充说明，"
-        "则保持任务继续运行并正常回复。"
+        "指引：如有运行中的后台任务，若用户最新插话要求停止、改方向或与"
+        "上述正在运行的任务冲突，请立即调用 cancel_job(job_id) 及时止损，"
+        "并正常自然回复用户；若只是闲聊或补充说明，则保持任务继续运行并"
+        "正常回复，无需等任务结束。"
     )
     return "\n".join(lines)
 

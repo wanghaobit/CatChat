@@ -12,6 +12,7 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -1027,6 +1028,14 @@ async def update_bot_runtime_config(
     )
 
 
+def _is_loopback_url(base_url: str) -> bool:
+    try:
+        host = (urlsplit(str(base_url)).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+
+
 def _redact_secret(message: str, api_key: str) -> str:
     if not api_key:
         return message
@@ -1120,9 +1129,10 @@ async def test_llm_connectivity(
         "Authorization": f"Bearer {api_key}",
     }
     started = time.perf_counter()
+    trust_env = not _is_loopback_url(base_url)
     try:
         async with httpx.AsyncClient(
-            timeout=12.0, trust_env=False
+            timeout=12.0, trust_env=trust_env
         ) as client:
             response = await client.post(
                 url, headers=headers, json=request_payload

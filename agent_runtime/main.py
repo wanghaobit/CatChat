@@ -91,6 +91,9 @@ class AgentRuntimeManager:
         self.llm_clients: dict[str, Any] = {}
         self.workspaces: dict[str, BotWorkspace] = {}
         self.skill_managers: dict[str, SkillManager] = {}
+        self.reminder_schedulers: dict[str, Any] = {}
+        self.job_managers: dict[str, Any] = {}
+        self.heartbeat_engines: dict[str, Any] = {}
         self.local_app: FastAPI = self.create_local_app()
         self.app = self.local_app
         self.control_port = int(self.config.control_port)
@@ -182,6 +185,14 @@ class AgentRuntimeManager:
                     **actor_params,
                 )
                 self.actors[bot.id] = actor
+                for attr, registry in (
+                    ("reminder_scheduler", self.reminder_schedulers),
+                    ("job_manager", self.job_managers),
+                    ("heartbeat_engine", self.heartbeat_engines),
+                ):
+                    engine = getattr(actor, attr, None)
+                    if engine is not None:
+                        registry[bot.id] = engine
                 cli_adapter = CLIChannelAdapter()
                 self.cli_adapters[bot.id] = cli_adapter
                 if self.adapter_factory is not None:

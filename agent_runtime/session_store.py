@@ -14,6 +14,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Self
 
@@ -141,6 +142,29 @@ class AuditLog(dict):
             raise AttributeError(name) from exc
 
 
+class Reminder(dict):
+    """Reminder row mapping with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+class BackgroundJob(dict):
+    """Background job row mapping with attribute access."""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+_UNSET = object()
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -213,6 +237,41 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     completion_tokens INTEGER DEFAULT 0,
     detail_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    schedule_type TEXT NOT NULL CHECK(schedule_type IN ('once', 'interval', 'cron')),
+    schedule_spec TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT '',
+    next_run_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'fired', 'cancelled')),
+    created_at INTEGER NOT NULL,
+    last_fired_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due
+    ON reminders(status, next_run_at);
+
+CREATE TABLE IF NOT EXISTS background_jobs (
+    job_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    command TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'running', 'completed', 'failed', 'cancelled', 'timed_out', 'interrupted'
+    )),
+    pid INTEGER,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    exit_code INTEGER,
+    output_tail TEXT NOT NULL DEFAULT '',
+    cancel_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status
+    ON background_jobs(status, started_at DESC);
 """
 
 
@@ -789,6 +848,252 @@ class SessionStore:
         self.set_state("pending_zone_c_deltas", [])
 
     # ------------------------------------------------------------------
+    # Reminders
+    # ------------------------------------------------------------------
+    def create_reminder(
+        self,
+        channel: str,
+        channel_id: str,
+        content: str,
+        schedule_type: str,
+        schedule_spec: str,
+        next_run_at: int,
+        *,
+        timezone: str = "",
+        status: str = "active",
+        reminder_id: str | None = None,
+    ) -> Reminder:
+        if schedule_type not in {"once", "interval", "cron"}:
+            raise ValueError(f"invalid schedule_type: {schedule_type}")
+        rid = reminder_id or uuid.uuid4().hex
+        ts = _now_ms()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO reminders("
+                "id, channel, channel_id, content, schedule_type, schedule_spec, "
+                "timezone, next_run_at, status, created_at, last_fired_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (
+                    rid,
+                    str(channel),
+                    str(channel_id),
+                    str(content),
+                    str(schedule_type),
+                    str(schedule_spec),
+                    str(timezone or ""),
+                    int(next_run_at),
+                    str(status),
+                    ts,
+                ),
+            )
+        row = self.get_reminder(rid)
+        assert row is not None
+        return row
+
+    def get_reminder(self, reminder_id: str) -> Reminder | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reminders WHERE id = ?", (str(reminder_id),)
+            ).fetchone()
+        return None if row is None else Reminder(dict(row))
+
+    def list_reminders(
+        self, include_inactive: bool = False
+    ) -> list[Reminder]:
+        query = "SELECT * FROM reminders"
+        if not include_inactive:
+            query += " WHERE status = 'active'"
+        query += " ORDER BY created_at ASC, id ASC"
+        with self._lock:
+            rows = self._conn.execute(query).fetchall()
+        return [Reminder(dict(row)) for row in rows]
+
+    def list_due_reminders(self, now_ms: int) -> list[Reminder]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reminders "
+                "WHERE status = 'active' AND next_run_at <= ? "
+                "ORDER BY next_run_at ASC, id ASC",
+                (int(now_ms),),
+            ).fetchall()
+        return [Reminder(dict(row)) for row in rows]
+
+    def update_reminder_after_fire(
+        self,
+        reminder_id: str,
+        *,
+        status: str,
+        next_run_at: int | None,
+        last_fired_at: int | None,
+    ) -> Reminder | None:
+        existing = self.get_reminder(reminder_id)
+        if existing is None:
+            return None
+        final_next = (
+            int(existing["next_run_at"])
+            if next_run_at is None
+            else int(next_run_at)
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE reminders SET status = ?, next_run_at = ?, "
+                "last_fired_at = ? WHERE id = ?",
+                (
+                    str(status),
+                    final_next,
+                    None if last_fired_at is None else int(last_fired_at),
+                    str(reminder_id),
+                ),
+            )
+        return self.get_reminder(reminder_id)
+
+    def cancel_reminder(self, reminder_id: str) -> Reminder | None:
+        existing = self.get_reminder(reminder_id)
+        if existing is None:
+            return None
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE reminders SET status = 'cancelled' "
+                "WHERE id = ? AND status = 'active'",
+                (str(reminder_id),),
+            )
+        return self.get_reminder(reminder_id)
+
+    # ------------------------------------------------------------------
+    # Background jobs
+    # ------------------------------------------------------------------
+    def create_background_job(
+        self,
+        job_id: str | None = None,
+        title: str = "",
+        command: str = "",
+        channel: str = "",
+        channel_id: str = "",
+        pid: int | None = None,
+        status: str = "running",
+        started_at: int | None = None,
+    ) -> BackgroundJob:
+        jid = job_id or f"job_{uuid.uuid4().hex[:12]}"
+        ts = _now_ms() if started_at is None else int(started_at)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO background_jobs("
+                "job_id, title, command, channel, channel_id, status, pid, "
+                "started_at, finished_at, exit_code, output_tail, cancel_reason"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', '')",
+                (
+                    jid,
+                    str(title),
+                    str(command),
+                    str(channel),
+                    str(channel_id),
+                    str(status),
+                    None if pid is None else int(pid),
+                    ts,
+                ),
+            )
+        row = self.get_background_job(jid)
+        assert row is not None
+        return row
+
+    def get_background_job(self, job_id: str) -> BackgroundJob | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM background_jobs WHERE job_id = ?",
+                (str(job_id),),
+            ).fetchone()
+        return None if row is None else BackgroundJob(dict(row))
+
+    def list_background_jobs(
+        self, include_finished: bool = False, limit: int = 20
+    ) -> list[BackgroundJob]:
+        query = "SELECT * FROM background_jobs"
+        if not include_finished:
+            query += " WHERE status = 'running'"
+        query += " ORDER BY started_at DESC, job_id DESC LIMIT ?"
+        with self._lock:
+            rows = self._conn.execute(
+                query, (max(1, int(limit)),)
+            ).fetchall()
+        return [BackgroundJob(dict(row)) for row in rows]
+
+    def update_background_job(
+        self,
+        job_id: str,
+        status: Any = _UNSET,
+        pid: Any = _UNSET,
+        finished_at: Any = _UNSET,
+        exit_code: Any = _UNSET,
+        output_tail: Any = _UNSET,
+        cancel_reason: Any = _UNSET,
+        title: Any = _UNSET,
+        command: Any = _UNSET,
+        **extra: Any,
+    ) -> BackgroundJob | None:
+        allowed = {
+            "status",
+            "pid",
+            "finished_at",
+            "exit_code",
+            "output_tail",
+            "cancel_reason",
+            "title",
+            "command",
+        }
+        fields = {
+            "status": status,
+            "pid": pid,
+            "finished_at": finished_at,
+            "exit_code": exit_code,
+            "output_tail": output_tail,
+            "cancel_reason": cancel_reason,
+            "title": title,
+            "command": command,
+        }
+        for key, value in extra.items():
+            if key in allowed:
+                fields[key] = value
+        assignments: list[str] = []
+        values: list[Any] = []
+        for key in (
+            "status",
+            "pid",
+            "finished_at",
+            "exit_code",
+            "output_tail",
+            "cancel_reason",
+            "title",
+            "command",
+        ):
+            value = fields[key]
+            if value is _UNSET:
+                continue
+            assignments.append(f"{key} = ?")
+            values.append(value)
+        if not assignments:
+            return self.get_background_job(job_id)
+        values.append(str(job_id))
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                f"UPDATE background_jobs SET {', '.join(assignments)} "
+                "WHERE job_id = ?",
+                values,
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_background_job(job_id)
+
+    def mark_stale_running_jobs_interrupted(self) -> int:
+        ts = _now_ms()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "UPDATE background_jobs SET status = 'interrupted', "
+                "finished_at = ? WHERE status = 'running'",
+                (ts,),
+            )
+            return int(cursor.rowcount)
+
+    # ------------------------------------------------------------------
     # Turns
     # ------------------------------------------------------------------
     def increment_turns(self) -> int:
@@ -917,7 +1222,9 @@ class SessionStore:
 __all__ = [
     "SCHEMA_SQL",
     "AuditLog",
+    "BackgroundJob",
     "CompactionEpoch",
+    "Reminder",
     "SessionEvent",
     "SessionFileLock",
     "SessionLockError",
