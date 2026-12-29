@@ -135,7 +135,21 @@ def _read_soul(workspace: Any) -> str:
     return str(workspace)
 
 
-def _format_events(events: Any, *, numbered: bool = False) -> str:
+def _event_field(event: Any, name: str, default: Any = None) -> Any:
+    if isinstance(event, Mapping):
+        if name in event:
+            return event.get(name)
+        camel = "".join(
+            part.capitalize() if index else part
+            for index, part in enumerate(name.split("_"))
+        )
+        return event.get(camel, default)
+    return getattr(event, name, default)
+
+
+def _format_events(
+    events: Any, *, numbered: bool = False, timezone: str = ""
+) -> str:
     if not events:
         return "（无）"
     lines: list[str] = []
@@ -145,7 +159,11 @@ def _format_events(events: Any, *, numbered: bool = False) -> str:
         return str(events)
     for index, event in enumerate(iterable, start=1):
         try:
-            line = format_event_line(event, index=index if numbered else None)
+            line = format_event_line(
+                event,
+                index=index if numbered else None,
+                timezone=timezone,
+            )
         except Exception:  # noqa: BLE001 - tolerate malformed event mappings
             if isinstance(event, Mapping):
                 line = str(event.get("content", event))
@@ -245,8 +263,129 @@ def _extract_response_data(result: Any) -> Any:
 class GroupTriageEngine:
     """Phase 1 evaluator shared by group chat and the public feed."""
 
-    def __init__(self, *, model_override: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        model_override: str | None = None,
+        social_config: Any = None,
+        bot_config: Any = None,
+    ) -> None:
         self.model_override = model_override
+        self.social_config = social_config
+        self.bot_config = bot_config
+
+    def _social_source(self) -> Any:
+        cfg = self.bot_config
+        if cfg is not None:
+            social = getattr(cfg, "social", None)
+            if social is not None:
+                return social
+        return self.social_config
+
+    def _social_int(self, name: str, default: int) -> int:
+        source = self._social_source()
+        if source is None:
+            return default
+        raw: Any
+        if isinstance(source, Mapping):
+            camel = "".join(
+                part.capitalize() if index else part
+                for index, part in enumerate(name.split("_"))
+            )
+            raw = source.get(name, source.get(camel))
+        else:
+            raw = getattr(source, name, None)
+        if raw is None:
+            return default
+        try:
+            return max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            return default
+
+    def resolve_threshold(self, channel_type: str) -> float:
+        if channel_type == "feed":
+            return float(self._social_int("feed_reply_threshold", 60))
+        return float(self._social_int("group_reply_threshold", 55))
+
+    @staticmethod
+    def _context_value(
+        social_context: Any, *keys: str, default: Any = None
+    ) -> Any:
+        if not isinstance(social_context, Mapping):
+            return default
+        for key in keys:
+            if key in social_context and social_context[key] is not None:
+                return social_context[key]
+        return default
+
+    def _context_flags(
+        self, batch_events: Any, social_context: Any
+    ) -> tuple[bool, int, int, str]:
+        events: list[Any] = []
+        try:
+            events = list(batch_events or [])
+        except TypeError:
+            events = []
+        latest = events[-1] if events else None
+        sender_type = str(
+            _event_field(latest, "sender_type", "") or ""
+        ).lower() if latest is not None else ""
+        trigger_from_bot = sender_type == "bot"
+        context_flag = self._context_value(
+            social_context, "trigger_from_bot", "triggerFromBot"
+        )
+        if context_flag is not None:
+            trigger_from_bot = bool(context_flag) or trigger_from_bot
+        raw_bots_since = self._context_value(
+            social_context,
+            "bots_since_last_user",
+            "botsSinceLastUser",
+            default=0,
+        )
+        try:
+            bots_since = int(raw_bots_since or 0)
+        except (TypeError, ValueError):
+            bots_since = 0
+        drive = self._social_int("turn_continuation_drive", 25)
+        latest_content = (
+            str(_event_field(latest, "content", "") or "")
+            if latest is not None
+            else ""
+        )
+        return trigger_from_bot, bots_since, drive, latest_content
+
+    @staticmethod
+    def _looks_like_polite_ball(content: str) -> bool:
+        text = str(content or "").strip()
+        if not text:
+            return False
+        ball_markers = (
+            "？",
+            "?",
+            "你怎么看",
+            "你觉得呢",
+            "大家觉得",
+            "觉得呢",
+            "怎么看",
+            "@",
+        )
+        return any(marker in text for marker in ball_markers)
+
+    def _should_suppress_bot_ball(
+        self,
+        *,
+        channel_type: str,
+        batch_events: Any,
+        social_context: Any,
+    ) -> bool:
+        if channel_type not in {"clawchat_group", "onebot"}:
+            return False
+        trigger_from_bot, bots_since, drive, content = (
+            self._context_flags(batch_events, social_context)
+        )
+        if not trigger_from_bot or drive > 40:
+            return False
+        return bots_since >= 2 or self._looks_like_polite_ball(content)
 
     def _build_messages(
         self,
@@ -256,11 +395,34 @@ class GroupTriageEngine:
         batch_events: Any,
         channel_type: str,
         social_context: Any,
-        threshold: float = 55,
+        threshold: float | None = None,
+        timezone: str = "",
     ) -> list[dict[str, Any]]:
         soul = _read_soul(workspace).strip()
         soul_excerpt = soul if len(soul) <= 1800 else soul[:1800] + "…"
+        if threshold is None:
+            threshold = self.resolve_threshold(channel_type)
         threshold_display = round(float(threshold))
+        group_threshold = self._social_int("group_reply_threshold", 55)
+        feed_threshold = self._social_int("feed_reply_threshold", 60)
+        trigger_from_bot, bots_since, drive, _content = self._context_flags(
+            batch_events, social_context
+        )
+        resolved_timezone = timezone or str(
+            self._context_value(social_context, "timezone", default="")
+            or ""
+        )
+        anti_ball_rule = (
+            "防客套接力规则（Default-No）：若本轮最新消息来自其他 Bot "
+            f"（trigger_from_bot={'true' if trigger_from_bot else 'false'}）"
+            "且只是礼貌性句尾反问/抛球（如“大家觉得呢？”“xx你怎么看？”），"
+            "而人类并未继续说话，尤其当 bots_since_last_user >= 2 且 "
+            "turn_continuation_drive <= 40 时，默认判定为 stay_silent"
+            "（social_fit=thread_winding_down 或 yield_to_user, action=silent），"
+            "不要与 Bot 客套接力把人类甩开。"
+            f"（当前 bots_since_last_user={bots_since}, "
+            f"turn_continuation_drive={drive}）\n"
+        )
         system_prompt = (
             "你是一个真实聊天社群成员的内部直觉评估器，负责判断“我现在要不要说话”。\n"
             "你要结合下面的 SOUL 人格设定、最近聊天上下文、本轮新消息和社交态势，"
@@ -282,13 +444,20 @@ class GroupTriageEngine:
             f"放行门槛说明：当前发言门槛为 {threshold_display} 分（good_addition 按 0.45*interest + 0.55*relevance 计算；"
             "essential 只要 relevance 达标即可发言）。当你判断确实该自然开口（action='speak'）时，"
             "请给出与之匹配的分数，不要一边选 speak 一边打低分；决定不说话时请选 silent。\n"
+            f"当前社交驱动：group_reply_threshold={group_threshold}，"
+            f"feed_reply_threshold={feed_threshold}，"
+            f"turn_continuation_drive={drive}。\n"
+            f"{anti_ball_rule}"
             f"Schema: {json.dumps(TRIAGE_JSON_SCHEMA, ensure_ascii=False)}\n\n"
             f"[SOUL]\n{soul_excerpt or '（无人格设定，按自然好友直觉判断）'}"
         )
         user_prompt = (
             f"channel_type={channel_type}\n"
-            f"[近期上下文]\n{_format_events(recent_events)}\n\n"
-            f"[本轮累计新消息]\n{_format_events(batch_events, numbered=True)}\n\n"
+            f"trigger_from_bot={'true' if trigger_from_bot else 'false'} | "
+            f"bots_since_last_user={bots_since} | "
+            f"turn_continuation_drive={drive}\n"
+            f"[近期上下文]\n{_format_events(recent_events, timezone=resolved_timezone)}\n\n"
+            f"[本轮累计新消息]\n{_format_events(batch_events, numbered=True, timezone=resolved_timezone)}\n\n"
             f"[社交态势]\n{_format_social_context(social_context)}\n\n"
             "请输出 JSON 裁决。"
         )
@@ -304,9 +473,13 @@ class GroupTriageEngine:
         batch_events: Any,
         channel_type: str,
         social_context: Any,
-        threshold: float,
-        llm: Any,
+        threshold: float | None = None,
+        llm: Any = None,
+        *,
+        timezone: str = "",
     ) -> tuple[TriageDecision, bool]:
+        if threshold is None:
+            threshold = self.resolve_threshold(channel_type)
         try:
             messages = self._build_messages(
                 workspace=workspace,
@@ -315,6 +488,7 @@ class GroupTriageEngine:
                 channel_type=channel_type,
                 social_context=social_context,
                 threshold=threshold,
+                timezone=timezone,
             )
         except Exception:  # noqa: BLE001 - safe silence on prompt assembly failure
             return _fallback_decision(), False
@@ -365,6 +539,22 @@ class GroupTriageEngine:
         except Exception:  # noqa: BLE001 - invalid JSON/schema degrades to silence
             return _fallback_decision(), False
 
+        if self._should_suppress_bot_ball(
+            channel_type=channel_type,
+            batch_events=batch_events,
+            social_context=social_context,
+        ):
+            decision = TriageDecision(
+                interest_score=decision.interest_score,
+                relevance_score=decision.relevance_score,
+                social_fit="thread_winding_down",
+                action="silent",
+                reason=(
+                    "Bot 间礼貌性抛球/连续 Bot 发言达到抑制条件，"
+                    "社交驱动约束默认保持静默"
+                )[:160],
+            )
+            return decision, False
         should_speak = self._compute_should_speak(
             decision, channel_type=channel_type, threshold=threshold
         )

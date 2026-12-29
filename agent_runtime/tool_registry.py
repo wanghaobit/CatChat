@@ -76,6 +76,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                 "text": _str_prop("要发送的自然回复正文"),
                 "reply_to_index": _int_prop("可选：引用当前批次中的消息编号（如 1,2）"),
                 "image_path": _str_prop("可选：workspace 内要发送的图片路径"),
+                "file_path": _str_prop(
+                    "可选：workspace 内普通文件路径（如 report.csv / summary.pdf），与 image_path 互斥"
+                ),
             },
             ["text"],
         ),
@@ -358,7 +361,16 @@ class ToolRegistry:
             self._tools["run_shell"] = self._make_tool(
                 "run_shell", description, parameters, self._tool_run_shell
             )
-        elif not self.enable_shell:
+
+    def set_enable_shell(self, enabled: bool) -> None:
+        self.enable_shell = bool(enabled)
+        if self.enable_shell:
+            if "run_shell" not in self._tools:
+                description, parameters = TOOL_SCHEMAS["run_shell"]
+                self._tools["run_shell"] = self._make_tool(
+                    "run_shell", description, parameters, self._tool_run_shell
+                )
+        else:
             self._tools.pop("run_shell", None)
 
     set_actor = bind_actor
@@ -493,6 +505,7 @@ class ToolRegistry:
             ctx,
             reply_to_index=args.get("reply_to_index"),
             image_path=args.get("image_path"),
+            file_path=args.get("file_path"),
         )
 
     async def _tool_stay_silent(self, args: dict[str, Any], ctx: TurnContext) -> Any:

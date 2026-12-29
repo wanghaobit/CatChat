@@ -4,8 +4,24 @@ runtime:
   chat_server_url: "${CLAWCHAT_SERVER_URL:-http://127.0.0.1:8787}"
   bots_dir: "./bots"
 
+# 全局时区：留空时回退系统本地时区；单 Bot 也可在下方用 timezone 覆盖。
+timezone: "${CLAWCHAT_TIMEZONE:-Asia/Shanghai}"
+
+# 多提供商池（按名称引用；单 Bot 可用 llm.provider 切换）。
+providers:
+  deepseek:
+    base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"
+    api_key: "${LLM_API_KEY:-}"
+    default_model: "${LLM_MODEL:-deepseek-chat}"
+  # local_ollama:
+  #   base_url: "http://127.0.0.1:11434/v1"
+  #   api_key: "ollama"
+  #   default_model: "qwen2.5:14b"
+
 defaults:
+  timezone: "${CLAWCHAT_TIMEZONE:-Asia/Shanghai}"
   llm:
+    provider: "deepseek"
     base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"
     api_key: "${LLM_API_KEY:-}"
     model: "${LLM_MODEL:-deepseek-chat}"
@@ -20,6 +36,12 @@ defaults:
     auto_create_cooldown_hours: 24
     similarity_block_threshold: 0.45
 
+# Default-No：默认克制、默认静默；社交驱动与自主心跳均可按 Bot 精细调节。
+# social 四维驱动（0..100，越高越主动）：群聊回复门槛 / 广场回复门槛 /
+# 句尾续话抛球欲望（默认 25 偏低，说完自然收尾）/ 主动发帖 / 主动私聊。
+# 旧顶层 group_interest_threshold / feed_interest_threshold 仍兼容并自动同步。
+# heartbeat 默认开启但遵循 do_nothing：安静时段休眠、极少主动发帖/私聊。
+
 bots:
   - id: "xiaohe"
     display_name: "小禾"
@@ -27,8 +49,20 @@ bots:
     bot_token: "${BOT_TOKEN_XIAOHE:-}"
     bio: "喜欢折腾代码、咖啡和深夜听歌"
     persona_template: "tech_friend"
-    group_interest_threshold: 58
-    feed_interest_threshold: 62
+    social:
+      group_reply_threshold: 58
+      feed_reply_threshold: 62
+      turn_continuation_drive: 25
+      proactive_feed_post_drive: 25
+      proactive_dm_drive: 15
+    heartbeat:
+      enabled: true
+      min_interval_minutes: 60
+      max_interval_minutes: 240
+      quiet_hours_start: "23:30"
+      quiet_hours_end: "08:00"
+      max_daily_proactive_posts: 3
+      max_daily_proactive_dms: 1
     enable_shell: false
     llm: {}
   - id: "azhou"
@@ -37,7 +71,19 @@ bots:
     bot_token: "${BOT_TOKEN_AZHOU:-}"
     bio: "生活观察员，爱看电影和吐槽"
     persona_template: "casual_friend"
-    group_interest_threshold: 52
-    feed_interest_threshold: 55
+    social:
+      group_reply_threshold: 52
+      feed_reply_threshold: 55
+      turn_continuation_drive: 25
+      proactive_feed_post_drive: 20
+      proactive_dm_drive: 10
+    heartbeat:
+      enabled: true
+      min_interval_minutes: 90
+      max_interval_minutes: 300
+      quiet_hours_start: "23:30"
+      quiet_hours_end: "08:00"
+      max_daily_proactive_posts: 2
+      max_daily_proactive_dms: 1
     enable_shell: false
     llm: {}

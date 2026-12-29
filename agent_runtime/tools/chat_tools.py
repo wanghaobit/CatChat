@@ -325,6 +325,57 @@ class ChatTools:
         return result
 
     @staticmethod
+    async def _adapter_send_file(
+        adapter: Any,
+        channel_id: str,
+        file_path: str,
+        *,
+        text: str,
+        reply_to_id: str | None,
+        client_nonce: str,
+        is_autonomous: bool | None,
+    ) -> Any:
+        sender = getattr(adapter, "send_file", None)
+        if not callable(sender):
+            return {
+                "ok": False,
+                "error": "send_file_unsupported",
+                "message": "adapter does not support send_file",
+            }
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "reply_to_message_id": reply_to_id,
+            "client_nonce": client_nonce,
+        }
+        if is_autonomous is not None:
+            try:
+                signature = inspect.signature(sender)
+                accepts = "is_autonomous" in signature.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in signature.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = True
+            if accepts:
+                kwargs["is_autonomous"] = is_autonomous
+        try:
+            result = sender(channel_id, file_path, **kwargs)
+        except TypeError:
+            try:
+                result = sender(
+                    channel_id,
+                    file_path,
+                    text=text,
+                    reply_to_message_id=reply_to_id,
+                    client_nonce=client_nonce,
+                )
+            except TypeError:
+                result = sender(channel_id, file_path, text)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    @staticmethod
     def _append_self_sent(
         store: Any,
         bot_id: str,
@@ -365,25 +416,39 @@ class ChatTools:
         ctx: Any = None,
         reply_to_index: int | None = None,
         image_path: str | None = None,
+        file_path: str | None = None,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
         raw_text = "" if text is None else str(text)
-        scrub = scrub_outbound_text(raw_text)
-        if scrub.clean_text is None:
-            self._audit(
-                "leak_suppressed",
-                ctx,
-                {
-                    "reason": scrub.suppressed_reason,
-                    "stripped_think": scrub.stripped_think,
-                },
-            )
+        has_image = bool(image_path is not None and str(image_path).strip())
+        has_file = bool(file_path is not None and str(file_path).strip())
+        if has_image and has_file:
             return {
                 "ok": False,
-                "error": "leak_suppressed",
-                "suppressed_reason": scrub.suppressed_reason,
+                "error": "conflicting_attachments",
+                "message": "单条消息不能同时附带图片和文件",
             }
-        clean_text = scrub.clean_text
+        scrub = scrub_outbound_text(raw_text)
+        stripped_think = scrub.stripped_think
+        if scrub.clean_text is None:
+            if (has_image or has_file) and not raw_text.strip():
+                clean_text = ""
+            else:
+                self._audit(
+                    "leak_suppressed",
+                    ctx,
+                    {
+                        "reason": scrub.suppressed_reason,
+                        "stripped_think": scrub.stripped_think,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "leak_suppressed",
+                    "suppressed_reason": scrub.suppressed_reason,
+                }
+        else:
+            clean_text = scrub.clean_text
 
         resolved_image_path: str | None = None
         if image_path is not None and str(image_path).strip():
@@ -424,6 +489,48 @@ class ChatTools:
                 return {
                     "ok": False,
                     "error": "invalid_image_path",
+                    "message": message,
+                }
+
+        resolved_file_path: str | None = None
+        if has_file:
+            workspace = self.workspace or getattr(self.actor, "workspace", None)
+            if workspace is None:
+                message = "workspace is not configured for file_path validation"
+                self._audit(
+                    "error",
+                    ctx,
+                    {
+                        "tool": "send_reply",
+                        "error": "invalid_file_path",
+                        "file_path": str(file_path),
+                        "message": message,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "invalid_file_path",
+                    "message": message,
+                }
+            try:
+                resolved_file_path = str(
+                    resolve_workspace_file(workspace, str(file_path))
+                )
+            except Exception as exc:  # noqa: BLE001 - reject unsafe/missing files
+                message = str(exc) or "invalid file path"
+                self._audit(
+                    "error",
+                    ctx,
+                    {
+                        "tool": "send_reply",
+                        "error": "invalid_file_path",
+                        "file_path": str(file_path),
+                        "message": message,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "invalid_file_path",
                     "message": message,
                 }
 
@@ -469,15 +576,30 @@ class ChatTools:
             }
         nonce = uuid.uuid4().hex
         try:
-            result = await self._adapter_send(
-                adapter,
-                str(getattr(ctx, "channel_id", "")),
-                clean_text,
-                reply_to_id=reply_to_id,
-                image_path=resolved_image_path,
-                client_nonce=nonce,
-                is_autonomous=not bool(getattr(ctx, "mandatory_reply", False)),
-            )
+            if resolved_file_path is not None:
+                result = await self._adapter_send_file(
+                    adapter,
+                    str(getattr(ctx, "channel_id", "")),
+                    resolved_file_path,
+                    text=clean_text,
+                    reply_to_id=reply_to_id,
+                    client_nonce=nonce,
+                    is_autonomous=not bool(
+                        getattr(ctx, "mandatory_reply", False)
+                    ),
+                )
+            else:
+                result = await self._adapter_send(
+                    adapter,
+                    str(getattr(ctx, "channel_id", "")),
+                    clean_text,
+                    reply_to_id=reply_to_id,
+                    image_path=resolved_image_path,
+                    client_nonce=nonce,
+                    is_autonomous=not bool(
+                        getattr(ctx, "mandatory_reply", False)
+                    ),
+                )
         except Exception as exc:  # noqa: BLE001 - tool error is returned to LLM
             self._audit("error", ctx, {"tool": "send_reply", "message": str(exc)})
             return {"ok": False, "error": "send_failed", "message": str(exc)}
@@ -506,16 +628,24 @@ class ChatTools:
                 "reply_to_id": reply_to_id,
                 "reply_to_index": reply_to_index,
                 "client_nonce": nonce,
+                **(
+                    {"file_path": resolved_file_path}
+                    if resolved_file_path is not None
+                    else {}
+                ),
             },
         )
-        return {
+        response: dict[str, Any] = {
             "ok": True,
             "sent": True,
             "text": clean_text,
             "reply_to_id": reply_to_id,
             "message_id": message_id,
-            "stripped_think": scrub.stripped_think,
+            "stripped_think": stripped_think,
         }
+        if resolved_file_path is not None:
+            response["file_path"] = resolved_file_path
+        return response
 
     async def stay_silent(self, reason: str, ctx: Any = None) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)

@@ -15,7 +15,7 @@ from .channels.base import InboundEnvelope
 from .context_compressor import ContextCompressor
 from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
 from .llm_client import LLMResponse, LLMUsage
-from .prompt_builder import PromptBuilder
+from .prompt_builder import PromptBuilder, turn_continuation_instruction
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
 
@@ -93,11 +93,24 @@ class BotActor:
         self.skill_manager = skill_manager
         self.llm_client = llm_client
         self.adapters: dict[str, Any] = dict(adapters or {})
+        self.runtime_config = kwargs.get("runtime_config")
+        self.timezone = str(
+            getattr(self.runtime_config, "timezone", "") or ""
+        )
+        self.job_manager = kwargs.get("job_manager")
+        self.reminder_scheduler = kwargs.get("reminder_scheduler")
         self.bot_id = str(getattr(bot_config, "id", "bot"))
         self.display_name = str(
             getattr(bot_config, "display_name", None) or self.bot_id
         )
-        self.llm_config = bot_config.resolved_llm()
+        try:
+            self.llm_config = (
+                bot_config.resolved_llm(self.runtime_config)
+                if self.runtime_config is not None
+                else bot_config.resolved_llm()
+            )
+        except Exception:  # noqa: BLE001 - tolerate minimal test doubles
+            self.llm_config = bot_config.resolved_llm()
         if max_tool_iterations is None:
             max_tool_iterations = kwargs.get("max_tool_iterations")
         self.max_tool_iterations = max(
@@ -143,9 +156,28 @@ class BotActor:
             0.0, float(4.0 if in_flight_wait_sec is None else in_flight_wait_sec)
         )
 
-        self.triage_engine = triage_engine or GroupTriageEngine(
-            model_override=self.llm_config.triage_model
-        )
+        if triage_engine is None:
+            try:
+                self.triage_engine = GroupTriageEngine(
+                    model_override=self.llm_config.triage_model,
+                    social_config=getattr(bot_config, "social", None),
+                    bot_config=bot_config,
+                )
+            except TypeError:
+                self.triage_engine = GroupTriageEngine(
+                    model_override=self.llm_config.triage_model
+                )
+        else:
+            self.triage_engine = triage_engine
+            try:
+                if getattr(self.triage_engine, "social_config", None) is None:
+                    self.triage_engine.social_config = getattr(
+                        bot_config, "social", None
+                    )
+                if getattr(self.triage_engine, "bot_config", None) is None:
+                    self.triage_engine.bot_config = bot_config
+            except Exception:  # noqa: BLE001, S110 - custom triage doubles
+                pass
         self.compressor = compressor or ContextCompressor()
         if tool_registry is None:
             tool_registry = ToolRegistry(actor=self, bot_config=bot_config)
@@ -180,6 +212,106 @@ class BotActor:
     @in_flight_wait_seconds.setter
     def in_flight_wait_seconds(self, value: Any) -> None:
         self.in_flight_wait_sec = max(0.0, float(value))
+
+    def effective_timezone(self) -> str:
+        bot_tz = str(getattr(self.bot_config, "timezone", "") or "").strip()
+        if bot_tz:
+            return bot_tz
+        return str(
+            getattr(self, "timezone", "")
+            or getattr(self.runtime_config, "timezone", "")
+            or ""
+        ).strip()
+
+    @property
+    def timezone_name(self) -> str:
+        return self.effective_timezone()
+
+    async def _running_jobs_snapshot(self) -> list[dict[str, Any]]:
+        manager = getattr(self, "job_manager", None)
+        if manager is None:
+            return []
+        raw: Any = None
+        for method_name in (
+            "list_running_jobs",
+            "list_running",
+            "running_jobs",
+            "list_jobs",
+        ):
+            method = getattr(manager, method_name, None)
+            if not callable(method):
+                continue
+            try:
+                try:
+                    result = method()
+                except TypeError:
+                    result = method(include_finished=False)
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception:  # noqa: BLE001, S112 - optional integration
+                continue
+            if isinstance(result, Mapping) and isinstance(
+                result.get("jobs"), list
+            ):
+                raw = result["jobs"]
+                break
+            if isinstance(result, list):
+                raw = result
+                break
+            if isinstance(result, Mapping):
+                values = list(result.values())
+                if values:
+                    raw = values
+                    break
+        if raw is None:
+            attr = getattr(manager, "jobs", None)
+            if isinstance(attr, Mapping):
+                raw = list(attr.values())
+            elif isinstance(attr, list):
+                raw = attr
+        jobs: list[dict[str, Any]] = []
+        for item in raw or []:
+            if isinstance(item, Mapping):
+                data = dict(item)
+            else:
+                data = {
+                    key: value
+                    for key, value in vars(item).items()
+                    if not key.startswith("_")
+                } if hasattr(item, "__dict__") else {"job_id": str(item)}
+            status = str(data.get("status", "running") or "running").lower()
+            if status in {"running", "pending", "queued"}:
+                jobs.append(data)
+        return jobs
+
+    def _sync_item_count(self, manager_attr: str, method_names: tuple[str, ...]) -> int:
+        manager = getattr(self, manager_attr, None)
+        if manager is None:
+            return 0
+        for method_name in method_names:
+            method = getattr(manager, method_name, None)
+            if not callable(method) or inspect.iscoroutinefunction(method):
+                continue
+            try:
+                try:
+                    result = method()
+                except TypeError:
+                    result = method(include_inactive=False)
+            except Exception:  # noqa: BLE001, S112 - optional integration
+                continue
+            if inspect.isawaitable(result):
+                return 0
+            if isinstance(result, Mapping) and isinstance(
+                result.get("jobs"), list
+            ):
+                return len(result["jobs"])
+            if isinstance(result, Mapping) and isinstance(
+                result.get("reminders"), list
+            ):
+                return len(result["reminders"])
+            if isinstance(result, list):
+                return len(result)
+        return 0
 
     # ------------------------------------------------------------------
     # Adapter lookup
@@ -599,6 +731,22 @@ class BotActor:
         speakers = state.get("inFlightSpeakers")
         if speakers is None:
             speakers = latest_meta.get("in_flight_speakers") or []
+        latest_sender_type = ""
+        if batch:
+            latest_sender_type = str(
+                _event_attr(batch[-1], "sender_type", "") or ""
+            ).lower()
+        trigger_from_bot = latest_sender_type == "bot" or bool(
+            latest_meta.get("trigger_from_bot")
+            or latest_meta.get("triggerFromBot")
+        )
+        social = getattr(self.bot_config, "social", None)
+        try:
+            turn_drive = int(
+                getattr(social, "turn_continuation_drive", 25) or 0
+            )
+        except (TypeError, ValueError):
+            turn_drive = 25
         context: dict[str, Any] = {
             "channel_type": channel_type,
             "channel_id": channel_id,
@@ -609,6 +757,9 @@ class BotActor:
             "bots_since_last_user": bots_since,
             "in_flight_speakers": speakers,
             "batch_size": len(batch),
+            "trigger_from_bot": trigger_from_bot,
+            "turn_continuation_drive": turn_drive,
+            "timezone": self.effective_timezone(),
         }
         if channel_type == "feed":
             for key in (
@@ -782,11 +933,31 @@ class BotActor:
                 recent_events = self._recent_context_events(
                     channel_type, channel_id, batch
                 )
-                threshold = (
-                    int(self.bot_config.feed_interest_threshold)
-                    if channel_type == "feed"
-                    else int(self.bot_config.group_interest_threshold)
-                )
+                social = getattr(self.bot_config, "social", None)
+                if channel_type == "feed":
+                    threshold = int(
+                        getattr(
+                            social,
+                            "feed_reply_threshold",
+                            getattr(
+                                self.bot_config,
+                                "feed_interest_threshold",
+                                60,
+                            ),
+                        )
+                    )
+                else:
+                    threshold = int(
+                        getattr(
+                            social,
+                            "group_reply_threshold",
+                            getattr(
+                                self.bot_config,
+                                "group_interest_threshold",
+                                55,
+                            ),
+                        )
+                    )
                 decision, should_speak = await self.triage_engine.evaluate(
                     workspace=self.workspace,
                     recent_events=recent_events,
@@ -998,12 +1169,19 @@ class BotActor:
         latest_meta: dict[str, Any],
     ) -> str:
         bots_since = social_context.get("bots_since_last_user", 0)
+        try:
+            turn_drive = int(
+                social_context.get("turn_continuation_drive", 25) or 0
+            )
+        except (TypeError, ValueError):
+            turn_drive = 25
         parts = [
             f"channel={channel_label}",
             f"type={channel_type}",
             f"trigger={trigger}",
             f"was_mentioned={'true' if mandatory_reply else 'false'}",
             f"bots_since_user={bots_since}",
+            f"turn_continuation_drive={turn_drive}",
         ]
         if channel_type == "feed":
             post_id = latest_meta.get("post_id")
@@ -1026,7 +1204,14 @@ class BotActor:
                 "action: 发言请调用 send_reply(text, reply_to_index?)；"
                 "不发言请调用 stay_silent(reason)。禁止输出内部思考过程。"
             )
-        return " | ".join(parts) + "\n" + action
+        rendered = " | ".join(parts) + "\n" + action
+        if channel_type in {"clawchat_group", "feed", "onebot"}:
+            rendered = (
+                rendered
+                + "\n"
+                + turn_continuation_instruction(turn_drive)
+            )
+        return rendered
 
     async def _run_phase2(
         self,
@@ -1063,11 +1248,22 @@ class BotActor:
                 social_context=ctx.social_context,
                 latest_meta=latest_meta,
             )
+            running_jobs = await self._running_jobs_snapshot()
+            social = getattr(self.bot_config, "social", None)
+            try:
+                turn_drive = int(
+                    getattr(social, "turn_continuation_drive", 25) or 0
+                )
+            except (TypeError, ValueError):
+                turn_drive = 25
             messages = PromptBuilder.build_messages(
                 self.store,
                 batch,
                 turn_directive=directive,
                 now_ms=_now_ms(),
+                timezone=self.effective_timezone(),
+                running_jobs=running_jobs,
+                turn_continuation_drive=turn_drive,
             )
             tools = self.tool_registry.export_tools()
             usage = LLMUsage()
@@ -1311,15 +1507,51 @@ class BotActor:
             active_skills = len(self.skill_manager.list_skills())
         except Exception:  # noqa: BLE001
             active_skills = 0
+        try:
+            total_turns = int(self.store.get_state("total_turns", "0") or 0)
+        except Exception:  # noqa: BLE001
+            total_turns = 0
+        social = getattr(self.bot_config, "social", None)
+        social_view = {
+            "groupReplyThreshold": int(
+                getattr(social, "group_reply_threshold", 55)
+            ),
+            "feedReplyThreshold": int(
+                getattr(social, "feed_reply_threshold", 60)
+            ),
+            "turnContinuationDrive": int(
+                getattr(social, "turn_continuation_drive", 25)
+            ),
+            "proactiveFeedPostDrive": int(
+                getattr(social, "proactive_feed_post_drive", 25)
+            ),
+            "proactiveDmDrive": int(getattr(social, "proactive_dm_drive", 15)),
+        }
         return {
             "botId": self.bot_id,
             "displayName": self.display_name,
             "epochId": epoch_id,
             "lastProcessedSeq": last_seq,
+            "totalTurns": total_turns,
             "estimatedTokens": estimated,
             "contextWindow": int(self.llm_config.context_window_tokens),
             "cacheHitRate": hit_rate,
             "activeSkills": active_skills,
+            "llmProvider": str(getattr(self.llm_config, "provider", "") or ""),
+            "llmModel": str(getattr(self.llm_config, "model", "") or ""),
+            "triageModel": str(
+                getattr(self.llm_config, "triage_model", "") or ""
+            ),
+            "timezone": self.effective_timezone(),
+            "social": social_view,
+            "runningJobs": self._sync_item_count(
+                "job_manager",
+                ("list_running_jobs", "list_running", "list_jobs"),
+            ),
+            "activeReminders": self._sync_item_count(
+                "reminder_scheduler",
+                ("list_active", "list_reminders"),
+            ),
         }
 
     async def execute_command(

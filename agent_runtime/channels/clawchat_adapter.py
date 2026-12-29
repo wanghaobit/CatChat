@@ -206,18 +206,84 @@ class ClawChatAdapter(ChannelAdapter):
             except Exception:  # noqa: BLE001, S110
                 pass
 
+    def _apply_profile(
+        self,
+        display_name: Any = None,
+        bio: Any = None,
+        *,
+        record_delta: bool = True,
+    ) -> None:
+        old_name = self.display_name
+        old_bio = self.bio
+        new_name = (
+            str(display_name).strip()
+            if display_name is not None and str(display_name).strip()
+            else old_name
+        )
+        new_bio = (
+            str(bio)
+            if bio is not None
+            else old_bio
+        )
+        self.display_name = new_name
+        self.bio = new_bio
+        bot_config = self.bot_config
+        if bot_config is not None:
+            try:
+                bot_config.display_name = new_name
+                bot_config.bio = new_bio
+            except Exception:  # noqa: BLE001, S110 - minimal test doubles
+                pass
+        if self.actor is not None:
+            try:
+                self.actor.display_name = new_name
+                if getattr(self.actor, "bot_config", None) is not None:
+                    self.actor.bot_config.display_name = new_name
+                    self.actor.bot_config.bio = new_bio
+            except Exception:  # noqa: BLE001, S110 - minimal test doubles
+                pass
+        if record_delta and (new_name != old_name or new_bio != old_bio):
+            store = (
+                getattr(self.actor, "store", None)
+                if self.actor is not None
+                else None
+            )
+            adder = getattr(store, "add_zone_c_delta", None)
+            if callable(adder):
+                changes: list[str] = []
+                if new_name != old_name:
+                    changes.append(f"昵称改为「{new_name}」")
+                if new_bio != old_bio:
+                    changes.append(f"简介改为「{new_bio}」")
+                try:
+                    adder(
+                        "管理员更新了你的昵称/简介：" + "，".join(changes)
+                    )
+                except Exception:  # noqa: BLE001, S110 - delta is advisory
+                    pass
+
     async def _sync_profile(self) -> None:
         try:
             data = await self._request(
                 "PUT",
                 "/internal/bots/profile",
-                json_body={"displayName": self.display_name, "bio": self.bio},
+                json_body={
+                    "displayName": self.display_name,
+                    "bio": self.bio,
+                    "syncMode": "seed",
+                },
                 retries=0,
             )
             if isinstance(data, Mapping):
                 bot = data.get("bot")
                 if isinstance(bot, Mapping) and bot.get("id"):
                     self.server_bot_id = str(bot["id"])
+                if isinstance(bot, Mapping):
+                    self._apply_profile(
+                        bot.get("displayName"),
+                        bot.get("bio"),
+                        record_delta=False,
+                    )
         except Exception as exc:  # noqa: BLE001 - profile sync is best effort
             self._audit(
                 "error",
@@ -341,11 +407,21 @@ class ClawChatAdapter(ChannelAdapter):
                 await self._handle_feed_post_created(frame)
             elif frame_type == "feed.reply.created":
                 await self._handle_feed_reply_created(frame)
+            elif frame_type == "bot.updated":
+                await self._handle_bot_updated(frame)
         except Exception as exc:  # noqa: BLE001 - malformed frame must not kill ws
             self._audit(
                 "error",
                 {"kind": "ws_frame", "frame_type": str(frame_type), "error": str(exc)},
             )
+
+    async def _handle_bot_updated(self, frame: Mapping[str, Any]) -> None:
+        bot = frame.get("bot")
+        if not isinstance(bot, Mapping):
+            bot = frame
+        display_name = bot.get("displayName", bot.get("display_name"))
+        bio = bot.get("bio")
+        self._apply_profile(display_name, bio, record_delta=True)
 
     async def _emit(self, envelope: InboundEnvelope) -> None:
         sink = None
@@ -868,6 +944,74 @@ class ClawChatAdapter(ChannelAdapter):
                 "error",
                 {
                     "kind": "send_failed",
+                    "channel_id": channel_id,
+                    "error": str(exc),
+                },
+            )
+            return {
+                "ok": False,
+                "error": "send_failed",
+                "message": str(exc),
+            }
+
+    async def send_file(
+        self,
+        channel_id: str,
+        file_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        nonce = client_nonce or uuid.uuid4().hex
+        try:
+            upload = await self._upload_file(file_path, kind="file")
+            payload: dict[str, Any] = {
+                "type": "file",
+                "clientNonce": nonce,
+                "uploadId": str(upload["id"]),
+            }
+            if text:
+                payload["text"] = text
+            if reply_to_message_id:
+                payload["replyToId"] = reply_to_message_id
+            payload["isAutonomous"] = bool(is_autonomous)
+            data = await self._request(
+                "POST",
+                f"/internal/conversations/{channel_id}/messages",
+                json_body=payload,
+            )
+            message = data.get("message") if isinstance(data, Mapping) else None
+            message_id = (
+                message.get("id") if isinstance(message, Mapping) else None
+            )
+            return {
+                "ok": True,
+                "id": message_id,
+                "message": message if isinstance(message, Mapping) else {},
+            }
+        except AdapterError as exc:
+            if exc.code != "EMERGENCY_BREAKER":
+                self._audit(
+                    "error",
+                    {
+                        "kind": "send_file_failed",
+                        "channel_id": channel_id,
+                        "code": exc.code,
+                        "message": str(exc),
+                    },
+                )
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._audit(
+                "error",
+                {
+                    "kind": "send_file_failed",
                     "channel_id": channel_id,
                     "error": str(exc),
                 },

@@ -50,6 +50,17 @@ class ChannelAdapter(ABC):
         client_nonce: str | None = None,
     ) -> dict[str, Any]: ...
 
+    async def send_file(
+        self,
+        channel_id: str,
+        file_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
     @abstractmethod
     async def set_typing(self, channel_id: str, is_typing: bool) -> None: ...
 
@@ -125,6 +136,31 @@ class CLIChannelAdapter(ChannelAdapter):
             "reply_to_id": reply_to_id,
             "image_path": image_path,
             "client_nonce": client_nonce,
+        }
+        self.sent.append(record)
+        return {
+            "ok": True,
+            "id": message_id,
+            "message": {"id": message_id, "text": text, "channelId": channel_id},
+        }
+
+    async def send_file(
+        self,
+        channel_id: str,
+        file_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        del is_autonomous, client_nonce
+        message_id = f"cli-file-{uuid.uuid4().hex}"
+        record = {
+            "id": message_id,
+            "channel_id": channel_id,
+            "text": text,
+            "file_path": file_path,
+            "reply_to_message_id": reply_to_message_id,
         }
         self.sent.append(record)
         return {

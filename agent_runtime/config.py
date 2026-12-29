@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,70 @@ DEFAULT_MAX_ACTIVE_SKILLS = 30
 DEFAULT_AUTO_CREATE_COOLDOWN_TURNS = 20
 DEFAULT_AUTO_CREATE_COOLDOWN_HOURS = 24
 DEFAULT_SIMILARITY_BLOCK_THRESHOLD = 0.45
+
+
+def _clamp_drive(value: Any) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("social drive values must be integers") from exc
+    return max(0, min(100, number))
+
+
+@dataclass
+class ProviderConfig:
+    base_url: str
+    api_key: str = ""
+    default_model: str = ""
+
+    def __post_init__(self) -> None:
+        self.base_url = str(self.base_url or "").strip()
+        self.api_key = "" if self.api_key is None else str(self.api_key)
+        self.default_model = str(self.default_model or "").strip()
+
+
+@dataclass
+class SocialDriveConfig:
+    group_reply_threshold: int = 55
+    feed_reply_threshold: int = 60
+    turn_continuation_drive: int = 25
+    proactive_feed_post_drive: int = 25
+    proactive_dm_drive: int = 15
+
+    def __post_init__(self) -> None:
+        self.group_reply_threshold = _clamp_drive(self.group_reply_threshold)
+        self.feed_reply_threshold = _clamp_drive(self.feed_reply_threshold)
+        self.turn_continuation_drive = _clamp_drive(
+            self.turn_continuation_drive
+        )
+        self.proactive_feed_post_drive = _clamp_drive(
+            self.proactive_feed_post_drive
+        )
+        self.proactive_dm_drive = _clamp_drive(self.proactive_dm_drive)
+
+
+@dataclass
+class HeartbeatConfig:
+    enabled: bool = True
+    min_interval_minutes: int = 60
+    max_interval_minutes: int = 240
+    quiet_hours_start: str = "23:30"
+    quiet_hours_end: str = "08:00"
+    max_daily_proactive_posts: int = 3
+    max_daily_proactive_dms: int = 1
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.min_interval_minutes = max(0, int(self.min_interval_minutes))
+        self.max_interval_minutes = max(0, int(self.max_interval_minutes))
+        self.quiet_hours_start = str(self.quiet_hours_start or "23:30")
+        self.quiet_hours_end = str(self.quiet_hours_end or "08:00")
+        self.max_daily_proactive_posts = max(
+            0, int(self.max_daily_proactive_posts)
+        )
+        self.max_daily_proactive_dms = max(
+            0, int(self.max_daily_proactive_dms)
+        )
 
 
 def load_dotenv_if_present(path: Path | str | None = None) -> bool:
@@ -130,6 +195,7 @@ class LlmConfig(BaseModel):
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
+    provider: str = ""
     base_url: str = DEFAULT_LLM_BASE_URL
     api_key: str = ""
     model: str = DEFAULT_LLM_MODEL
@@ -139,7 +205,7 @@ class LlmConfig(BaseModel):
     low_watermark_ratio: float = DEFAULT_LOW_WATERMARK_RATIO
     max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS
 
-    @field_validator("base_url", "model", "triage_model")
+    @field_validator("provider", "base_url", "model", "triage_model")
     @classmethod
     def _strip_strings(cls, value: str) -> str:
         return str(value).strip()
@@ -210,6 +276,64 @@ class SkillsPolicyConfig(BaseModel):
         return float(value)
 
 
+def _normalize_provider_map(
+    providers: Mapping[str, Any] | None,
+) -> dict[str, ProviderConfig]:
+    result: dict[str, ProviderConfig] = {}
+    if not isinstance(providers, Mapping):
+        return result
+    for name, raw in providers.items():
+        key = str(name).strip()
+        if not key:
+            continue
+        if isinstance(raw, ProviderConfig):
+            result[key] = raw
+        elif isinstance(raw, Mapping):
+            data = dict(raw)
+            if "baseUrl" in data and "base_url" not in data:
+                data["base_url"] = data.get("baseUrl")
+            if "apiKey" in data and "api_key" not in data:
+                data["api_key"] = data.get("apiKey")
+            if "defaultModel" in data and "default_model" not in data:
+                data["default_model"] = data.get("defaultModel")
+            result[key] = ProviderConfig(**data)
+    return result
+
+
+def _provider_to_data(provider: ProviderConfig | None) -> dict[str, Any]:
+    if provider is None:
+        return {}
+    data: dict[str, Any] = {}
+    if provider.base_url:
+        data["base_url"] = provider.base_url
+    if provider.api_key:
+        data["api_key"] = provider.api_key
+    if provider.default_model:
+        data["model"] = provider.default_model
+    return data
+
+
+def _normalize_llm_field(value: Any) -> Any:
+    return value.strip() if isinstance(value, str) else value
+
+
+def _overlay_llm_fields(
+    data: dict[str, Any], fields: Mapping[str, Any]
+) -> None:
+    for key, value in fields.items():
+        if value is None or key not in LlmConfig.model_fields:
+            continue
+        if key == "provider" and not str(value).strip():
+            continue
+        if key in {"base_url", "api_key", "model", "triage_model"} and (
+            str(value).strip() == ""
+        ):
+            # Preserve provider/default values when an upper layer leaves a
+            # field blank; explicit non-empty values still win.
+            continue
+        data[key] = value
+
+
 class BotConfig(BaseModel):
     """One bot persona and its per-bot overrides."""
 
@@ -223,10 +347,92 @@ class BotConfig(BaseModel):
     persona_template: str = "tech_friend"
     group_interest_threshold: int = Field(default=55, ge=0, le=100)
     feed_interest_threshold: int = Field(default=58, ge=0, le=100)
+    social: SocialDriveConfig = Field(default_factory=SocialDriveConfig)
+    heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    timezone: str = ""
     enable_shell: bool = False
+    use_custom_llm: bool = False
     llm: dict[str, Any] = Field(default_factory=dict)
 
     _llm_defaults: LlmConfig | None = PrivateAttr(default=None)
+    _providers: dict[str, ProviderConfig] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_runtime_blocks(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        raw = dict(value)
+        old_group = raw.get("group_interest_threshold", 55)
+        old_feed = raw.get("feed_interest_threshold", 58)
+        for key, old_value in (
+            ("group_interest_threshold", old_group),
+            ("feed_interest_threshold", old_feed),
+        ):
+            if key in raw:
+                try:
+                    number = int(old_value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be an integer") from exc
+                if not 0 <= number <= 100:
+                    raise ValueError(f"{key} must be between 0 and 100")
+        social_raw = raw.get("social")
+        if isinstance(social_raw, SocialDriveConfig):
+            social_values: dict[str, Any] = {
+                "group_reply_threshold": social_raw.group_reply_threshold,
+                "feed_reply_threshold": social_raw.feed_reply_threshold,
+                "turn_continuation_drive": social_raw.turn_continuation_drive,
+                "proactive_feed_post_drive": (
+                    social_raw.proactive_feed_post_drive
+                ),
+                "proactive_dm_drive": social_raw.proactive_dm_drive,
+            }
+        elif social_raw is None:
+            social_values = {}
+        elif isinstance(social_raw, Mapping):
+            social_values = dict(social_raw)
+        else:
+            raise ValueError("social must be a mapping")
+        if "group_reply_threshold" not in social_values:
+            social_values["group_reply_threshold"] = old_group
+        if "feed_reply_threshold" not in social_values:
+            social_values["feed_reply_threshold"] = old_feed
+        social = SocialDriveConfig(**social_values)
+        raw["social"] = social
+        raw["group_interest_threshold"] = social.group_reply_threshold
+        raw["feed_interest_threshold"] = social.feed_reply_threshold
+
+        heartbeat_raw = raw.get("heartbeat")
+        if isinstance(heartbeat_raw, HeartbeatConfig):
+            heartbeat = heartbeat_raw
+        elif heartbeat_raw is None:
+            heartbeat = HeartbeatConfig()
+        elif isinstance(heartbeat_raw, Mapping):
+            heartbeat = HeartbeatConfig(**dict(heartbeat_raw))
+        else:
+            raise ValueError("heartbeat must be a mapping")
+        raw["heartbeat"] = heartbeat
+        if raw.get("timezone") is None:
+            raw["timezone"] = ""
+        return raw
+
+    @model_validator(mode="after")
+    def _sync_legacy_thresholds(self) -> BotConfig:
+        self.group_interest_threshold = int(
+            self.social.group_reply_threshold
+        )
+        self.feed_interest_threshold = int(
+            self.social.feed_reply_threshold
+        )
+        return self
+
+    @property
+    def llm_override(self) -> dict[str, Any]:
+        return self.llm
+
+    @llm_override.setter
+    def llm_override(self, value: Mapping[str, Any] | None) -> None:
+        self.llm = dict(value or {})
 
     @field_validator("id")
     @classmethod
@@ -258,16 +464,93 @@ class BotConfig(BaseModel):
             return dict(value)
         raise ValueError("llm overrides must be a mapping")
 
-    def resolved_llm(self) -> LlmConfig:
-        """Merge this bot's ``llm`` overrides onto the runtime defaults."""
+    def resolved_llm(
+        self,
+        default_or_runtime: Any = None,
+        providers: Mapping[str, Any] | None = None,
+    ) -> LlmConfig:
+        """Resolve provider pool → defaults → bot override → final LLM config.
 
-        base = self._llm_defaults or LlmConfig()
-        data = base.model_dump()
-        for key, value in self.llm.items():
-            if value is None:
-                continue
-            if key in LlmConfig.model_fields:
-                data[key] = value
+        Backwards compatible with ``bot.resolved_llm()`` and
+        ``bot.resolved_llm(default_llm)`` while also accepting a
+        :class:`RuntimeConfig` or an explicit provider mapping.
+        """
+
+        default_llm: LlmConfig
+        provider_map: dict[str, ProviderConfig] = dict(self._providers)
+        if default_or_runtime is None:
+            default_llm = self._llm_defaults or LlmConfig()
+        elif isinstance(default_or_runtime, RuntimeConfig):
+            default_llm = default_or_runtime.defaults.llm
+            provider_map = _normalize_provider_map(
+                default_or_runtime.providers
+            )
+        elif isinstance(default_or_runtime, RuntimeDefaults):
+            default_llm = default_or_runtime.llm
+        elif isinstance(default_or_runtime, LlmConfig):
+            default_llm = default_or_runtime
+        elif isinstance(default_or_runtime, Mapping):
+            raw_mapping = dict(default_or_runtime)
+            if "llm" in raw_mapping and isinstance(
+                raw_mapping.get("llm"), Mapping
+            ):
+                default_llm = LlmConfig.model_validate(raw_mapping["llm"])
+                raw_providers = raw_mapping.get("providers")
+                if isinstance(raw_providers, Mapping):
+                    provider_map = _normalize_provider_map(raw_providers)
+            else:
+                default_llm = LlmConfig.model_validate(raw_mapping)
+        else:
+            default_llm = self._llm_defaults or LlmConfig()
+        if providers is not None:
+            provider_map.update(_normalize_provider_map(providers))
+
+        data = LlmConfig().model_dump()
+        default_provider = str(default_llm.provider or "").strip()
+        provider_triage_default = ""
+        if default_provider:
+            provider_source = provider_map.get(default_provider)
+            data.update(_provider_to_data(provider_source))
+            data["provider"] = default_provider
+            if (
+                provider_source is not None
+                and provider_source.default_model
+            ):
+                provider_triage_default = provider_source.default_model
+        explicit_defaults = {
+            field: getattr(default_llm, field)
+            for field in LlmConfig.model_fields
+            if field in default_llm.model_fields_set
+        }
+        _overlay_llm_fields(data, explicit_defaults)
+
+        override_data = self.llm if isinstance(self.llm, Mapping) else {}
+        override_provider = str(
+            override_data.get("provider") or ""
+        ).strip()
+        if override_provider:
+            override_source = provider_map.get(override_provider)
+            data.update(_provider_to_data(override_source))
+            data["provider"] = override_provider
+            if (
+                override_source is not None
+                and override_source.default_model
+            ):
+                provider_triage_default = override_source.default_model
+        _overlay_llm_fields(data, override_data)
+        explicit_triage = bool(
+            str(explicit_defaults.get("triage_model") or "").strip()
+        ) or bool(
+            str(
+                _normalize_llm_field(override_data.get("triage_model"))
+                or ""
+            ).strip()
+        )
+        if (
+            not explicit_triage
+            and provider_triage_default
+        ):
+            data["triage_model"] = provider_triage_default
         resolved = LlmConfig.model_validate(data)
         if not resolved.triage_model:
             resolved.triage_model = resolved.model
@@ -281,6 +564,7 @@ class RuntimeDefaults(BaseModel):
 
     llm: LlmConfig = Field(default_factory=LlmConfig)
     skills: SkillsPolicyConfig = Field(default_factory=SkillsPolicyConfig)
+    timezone: str = ""
 
     @field_validator("llm", mode="before")
     @classmethod
@@ -302,6 +586,8 @@ class RuntimeConfig(BaseModel):
     control_port: int = 8788
     chat_server_url: str = "http://127.0.0.1:8787"
     bots_dir: Path = Field(default_factory=lambda: Path("./bots"))
+    timezone: str = ""
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
 
@@ -310,10 +596,37 @@ class RuntimeConfig(BaseModel):
     def _coerce_bots_dir(cls, value: Any) -> Path:
         return Path(str(value))
 
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _coerce_providers(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if isinstance(value, Mapping):
+            return _normalize_provider_map(value)
+        return value
+
     @model_validator(mode="after")
     def _link_defaults(self) -> RuntimeConfig:
+        if not str(self.timezone or "").strip() and str(
+            self.defaults.timezone or ""
+        ).strip():
+            self.timezone = str(self.defaults.timezone).strip()
+        elif not str(self.timezone or "").strip():
+            self.timezone = os.environ.get("CLAWCHAT_TIMEZONE", "").strip()
+        else:
+            self.timezone = str(self.timezone or "").strip()
         for bot in self.bots:
             bot._llm_defaults = self.defaults.llm
+            bot._providers = dict(self.providers)
+        return self
+
+    def refresh_links(self) -> RuntimeConfig:
+        """Re-attach shared defaults/providers after runtime mutations."""
+
+        self._link_defaults()
+        for bot in self.bots:
+            bot._llm_defaults = self.defaults.llm
+            bot._providers = dict(self.providers)
         return self
 
     @property
@@ -340,24 +653,36 @@ class RuntimeConfig(BaseModel):
         if not isinstance(data, dict):
             raise TypeError("bots config root must be a YAML mapping")
         expanded = expand_env_vars(data, env)
+        source_env = os.environ if env is None else env
         runtime_section = expanded.get("runtime") or {}
         defaults_section = expanded.get("defaults") or {}
         bots_section = expanded.get("bots") or []
+        providers_section = expanded.get("providers") or {}
         if not isinstance(runtime_section, dict):
             raise TypeError("runtime section must be a mapping")
         if not isinstance(defaults_section, dict):
             raise TypeError("defaults section must be a mapping")
         if not isinstance(bots_section, list):
             raise TypeError("bots section must be a list")
+        if not isinstance(providers_section, dict):
+            raise TypeError("providers section must be a mapping")
 
         merged: dict[str, Any] = dict(runtime_section)
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section
+        merged["providers"] = providers_section
+        timezone_value = expanded.get("timezone")
+        if timezone_value is None:
+            timezone_value = defaults_section.get("timezone")
+        if not str(timezone_value or "").strip():
+            timezone_value = source_env.get("CLAWCHAT_TIMEZONE", "")
+        merged["timezone"] = str(timezone_value or "").strip()
         config = cls.model_validate(merged)
         # Pydantic may copy nested models during validation; ensure references
-        # to the defaults are always attached.
+        # to the defaults/providers are always attached.
         for bot in config.bots:
             bot._llm_defaults = config.defaults.llm
+            bot._providers = dict(config.providers)
         return config
 
     @classmethod
@@ -393,10 +718,13 @@ def load_bots_config(
 
 __all__ = [
     "BotConfig",
+    "HeartbeatConfig",
     "LlmConfig",
+    "ProviderConfig",
     "RuntimeConfig",
     "RuntimeDefaults",
     "SkillsPolicyConfig",
+    "SocialDriveConfig",
     "expand_env_vars",
     "load_bots_config",
     "load_config",

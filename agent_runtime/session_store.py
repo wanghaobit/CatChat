@@ -193,7 +193,8 @@ CREATE TABLE IF NOT EXISTS compaction_epochs (
     frozen_zone_a TEXT NOT NULL,
     summary_text TEXT NOT NULL DEFAULT '',
     start_seq INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    ended_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS bot_state (
@@ -248,6 +249,16 @@ class SessionStore:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            columns = {
+                str(row["name"])
+                for row in self._conn.execute(
+                    "PRAGMA table_info(compaction_epochs)"
+                ).fetchall()
+            }
+            if "ended_at" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE compaction_epochs ADD COLUMN ended_at INTEGER"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -668,6 +679,98 @@ class SessionStore:
     # ------------------------------------------------------------------
     # Zone C deltas
     # ------------------------------------------------------------------
+    def soft_reset_session(
+        self,
+        new_frozen_zone_a: str,
+        *,
+        reason: str = "admin_slash_reset",
+        actor_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically close the active epoch and open a clean context epoch.
+
+        Only the session timeline/state is reset; persona/memory/skill files
+        on disk are never touched by this method.
+        """
+
+        ts = _now_ms()
+        with self._lock:
+            current = self.get_current_epoch()
+            old_epoch_id = (
+                int(current["epoch_id"]) if current is not None else 0
+            )
+            max_row = self._conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_id FROM session_events"
+            ).fetchone()
+            max_seq = int(max_row["max_id"]) if max_row is not None else 0
+            with self._conn:
+                if current is not None:
+                    self._conn.execute(
+                        "UPDATE compaction_epochs SET ended_at = ? "
+                        "WHERE epoch_id = ? AND ended_at IS NULL",
+                        (ts, old_epoch_id),
+                    )
+                epoch_row = self._conn.execute(
+                    "SELECT COALESCE(MAX(epoch_id), 0) AS max_id "
+                    "FROM compaction_epochs"
+                ).fetchone()
+                next_epoch_id = (
+                    int(epoch_row["max_id"]) + 1
+                    if epoch_row is not None
+                    else 1
+                )
+                new_start_seq = max_seq + 1
+                self._conn.execute(
+                    "INSERT INTO compaction_epochs("
+                    "epoch_id, frozen_zone_a, summary_text, start_seq, "
+                    "created_at, ended_at"
+                    ") VALUES (?, ?, '', ?, ?, NULL)",
+                    (
+                        next_epoch_id,
+                        str(new_frozen_zone_a),
+                        new_start_seq,
+                        ts,
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT INTO bot_state(key, value) "
+                    "VALUES ('current_epoch_id', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(next_epoch_id),),
+                )
+                self._conn.execute(
+                    "INSERT INTO bot_state(key, value) "
+                    "VALUES ('last_processed_seq', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(max_seq),),
+                )
+                self._conn.execute(
+                    "INSERT INTO bot_state(key, value) "
+                    "VALUES ('pending_zone_c_deltas', '[]') "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                )
+                audit_detail: dict[str, Any] = {
+                    "reason": str(reason),
+                    "previous_epoch": old_epoch_id,
+                    "new_epoch": next_epoch_id,
+                    "cleared_events_watermark": max_seq,
+                    "start_seq": new_start_seq,
+                }
+                if actor_meta:
+                    audit_detail["actor_meta"] = actor_meta
+                self._conn.execute(
+                    "INSERT INTO audit_logs("
+                    "ts, event_type, channel_type, channel_id, "
+                    "prompt_tokens, cached_tokens, completion_tokens, "
+                    "detail_json"
+                    ") VALUES (?, 'session_reset', NULL, NULL, 0, 0, 0, ?)",
+                    (ts, _json_dumps(audit_detail)),
+                )
+        return {
+            "previousEpoch": old_epoch_id,
+            "newEpoch": next_epoch_id,
+            "clearedEventsWatermark": max_seq,
+        }
+
     def add_zone_c_delta(self, delta: Any) -> list[Any]:
         with self._lock:
             deltas = self.get_zone_c_deltas()

@@ -16,11 +16,11 @@ import json
 import mimetypes
 import time
 from collections.abc import Iterable, Mapping
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .bot_workspace import BotWorkspace
+from .timezone_utils import format_local_clock, format_local_datetime
 
 CORE_RULES = """[CORE RULES]
 - 保持真实自然的好友沟通方式，严禁客服腔、公文体和“作为AI”表述。
@@ -40,20 +40,30 @@ def _field(event: Any, name: str, default: Any = None) -> Any:
     return getattr(event, name, default)
 
 
-def _format_clock(ts_ms: int | None) -> str:
+def _format_clock(ts_ms: int | None, timezone: str = "") -> str:
     if ts_ms is None:
         return "--:--"
+    return format_local_clock(ts_ms, timezone or None)
+
+
+def _format_datetime(ts_ms: int, timezone: str = "") -> str:
+    return format_local_datetime(ts_ms, timezone or None)
+
+
+def turn_continuation_instruction(drive: Any = 25) -> str:
     try:
-        dt = datetime.fromtimestamp(int(ts_ms) / 1000).astimezone()
-    except (OverflowError, OSError, ValueError):
-        return "--:--"
-    return dt.strftime("%H:%M")
-
-
-def _format_datetime(ts_ms: int) -> str:
-    dt = datetime.fromtimestamp(int(ts_ms) / 1000).astimezone()
-    tz_name = dt.tzname() or "LOCAL"
-    return dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_name} (%z)")
+        value = int(drive)
+    except (TypeError, ValueError):
+        value = 25
+    if value <= 35:
+        return (
+            "说完你真正想表达的内容即可自然收尾，"
+            "不要为了延续话题而在句尾刻意加反问或点名/抛球给其他成员"
+            "（例如『你觉得呢？』『xx你怎么看？』）。"
+        )
+    if value <= 70:
+        return "自然聊天，只有真的好奇时才顺口追问。"
+    return "氛围融洽时可以主动抛个问题或轻松搭话。"
 
 
 def _parse_json(raw: Any, default: Any) -> Any:
@@ -75,7 +85,12 @@ def _attachments_of(event: Any) -> list[Any]:
     return parsed if isinstance(parsed, list) else []
 
 
-def format_event_line(event: Any, index: int | None = None) -> str:
+def format_event_line(
+    event: Any,
+    index: int | None = None,
+    *,
+    timezone: str = "",
+) -> str:
     """Deterministic one-line rendering of an event for Zone B / Zone C."""
 
     ts = _field(event, "ts")
@@ -83,7 +98,7 @@ def format_event_line(event: Any, index: int | None = None) -> str:
         ts_int = int(ts) if ts is not None else None
     except (TypeError, ValueError):
         ts_int = None
-    clock = _format_clock(ts_int)
+    clock = _format_clock(ts_int, timezone)
     label = str(
         _field(event, "channel_label")
         or _field(event, "channel_id")
@@ -165,11 +180,13 @@ def _normalize_tool_calls(
     return normalized
 
 
-def render_event_message(event: Any) -> dict[str, Any]:
+def render_event_message(
+    event: Any, *, timezone: str = ""
+) -> dict[str, Any]:
     """Render one historical ``session_events`` row into a chat message."""
 
     role = str(_field(event, "role") or "user")
-    content_line = format_event_line(event)
+    content_line = format_event_line(event, timezone=timezone)
     if role == "assistant":
         # Assistant history MUST stay bare: no timestamps/channel/sender
         # prefixes, otherwise the model starts mimicking that format outbound.
@@ -213,7 +230,9 @@ def _directive_value(value: Any) -> str:
     return str(value)
 
 
-def _render_turn_directive(turn_directive: Any) -> str:
+def _render_turn_directive(
+    turn_directive: Any, *, turn_continuation_drive: int = 25
+) -> str:
     if isinstance(turn_directive, Mapping):
         inner = " | ".join(
             f"{key}={_directive_value(value)}"
@@ -225,14 +244,20 @@ def _render_turn_directive(turn_directive: Any) -> str:
         if stripped.startswith("<turn_directive>") and stripped.endswith(
             "</turn_directive>"
         ):
-            return stripped
-        inner = stripped
+            inner = stripped[
+                len("<turn_directive>") : -len("</turn_directive>")
+            ].strip()
+        else:
+            inner = stripped
     elif turn_directive is None:
         inner = DEFAULT_TURN_DIRECTIVE
     else:
         inner = str(turn_directive)
     if not inner:
         inner = DEFAULT_TURN_DIRECTIVE
+    continuation = turn_continuation_instruction(turn_continuation_drive)
+    if continuation and continuation not in inner:
+        inner = f"{inner}\n{continuation}" if inner else continuation
     return f"<turn_directive>\n{inner}\n</turn_directive>"
 
 
@@ -319,14 +344,65 @@ def _render_pending_deltas(deltas: list[Any]) -> str:
     return "[本 Epoch 增量更新]\n" + "\n".join(lines)
 
 
-def _render_batch(batch_events: list[Any]) -> str:
+def _render_batch(
+    batch_events: list[Any], *, timezone: str = ""
+) -> str:
     lines = [
-        format_event_line(event, index=index)
+        format_event_line(event, index=index, timezone=timezone)
         for index, event in enumerate(batch_events, start=1)
     ]
     if not lines:
         return ""
     return "[本轮消息]\n" + "\n".join(lines)
+
+
+def _render_running_jobs(running_jobs: Any) -> str:
+    if not running_jobs:
+        return ""
+    lines: list[str] = ["[RUNNING JOBS]"]
+    for job in running_jobs:
+        if not isinstance(job, Mapping):
+            continue
+        job_id = (
+            job.get("job_id")
+            or job.get("jobId")
+            or job.get("id")
+            or ""
+        )
+        title = str(job.get("title") or job.get("name") or "")
+        elapsed_raw = (
+            job.get("elapsed")
+            if job.get("elapsed") is not None
+            else job.get("elapsed_seconds", job.get("elapsedSeconds"))
+        )
+        if isinstance(elapsed_raw, (int, float)):
+            elapsed = f"{int(elapsed_raw)}s"
+        elif elapsed_raw is None or str(elapsed_raw).strip() == "":
+            elapsed = "0s"
+        else:
+            elapsed = str(elapsed_raw)
+            if elapsed.isdigit():
+                elapsed = f"{elapsed}s"
+        tail = str(
+            job.get("tail")
+            or job.get("output_tail")
+            or job.get("outputTail")
+            or ""
+        ).replace("\r", " ").replace("\n", " ").strip()
+        if len(tail) > 500:
+            tail = tail[:500] + "…"
+        lines.append(
+            f'- job_id={job_id} | title="{title}" | '
+            f'elapsed={elapsed} | tail="{tail}"'
+        )
+    if len(lines) == 1:
+        return ""
+    lines.append(
+        "指引：若用户最新插话要求停止、改方向或与上述正在运行的任务冲突，"
+        "请立即调用 cancel_job(job_id) 止损；若只是闲聊或补充说明，"
+        "则保持任务继续运行并正常回复。"
+    )
+    return "\n".join(lines)
 
 
 class PromptBuilder:
@@ -418,6 +494,9 @@ class PromptBuilder:
         attachments: Any = None,
         *,
         now_ms: int | None = None,
+        timezone: str = "",
+        running_jobs: list[dict[str, Any]] | None = None,
+        turn_continuation_drive: int = 25,
     ) -> list[dict[str, Any]]:
         batch_events = list(current_batch_events or [])
         timestamp = _now_ms() if now_ms is None else int(now_ms)
@@ -461,22 +540,30 @@ class PromptBuilder:
                         continue
                 except (TypeError, ValueError):
                     pass
-            messages.append(render_event_message(event))
+            messages.append(render_event_message(event, timezone=timezone))
 
-        # Zone C: wall-clock time + mid-epoch deltas + numbered batch + images
-        # + recency anchor turn directive.
+        # Zone C: wall-clock time + mid-epoch deltas + numbered batch +
+        # optional running jobs + images + recency anchor turn directive.
         zone_c_sections: list[str] = [
-            f"当前时间：{_format_datetime(timestamp)}"
+            f"当前时间：{_format_datetime(timestamp, timezone)}"
         ]
         deltas = store.get_zone_c_deltas()
         if deltas:
             rendered_deltas = _render_pending_deltas(deltas)
             if rendered_deltas:
                 zone_c_sections.append(rendered_deltas)
-        rendered_batch = _render_batch(batch_events)
+        rendered_batch = _render_batch(batch_events, timezone=timezone)
         if rendered_batch:
             zone_c_sections.append(rendered_batch)
-        zone_c_sections.append(_render_turn_directive(turn_directive))
+        rendered_jobs = _render_running_jobs(running_jobs)
+        if rendered_jobs:
+            zone_c_sections.append(rendered_jobs)
+        zone_c_sections.append(
+            _render_turn_directive(
+                turn_directive,
+                turn_continuation_drive=turn_continuation_drive,
+            )
+        )
         zone_c_text = "\n\n".join(zone_c_sections)
 
         image_parts: list[dict[str, Any]] = []
@@ -512,4 +599,5 @@ __all__ = [
     "build_zone_a",
     "format_event_line",
     "render_event_message",
+    "turn_continuation_instruction",
 ]

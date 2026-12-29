@@ -21,8 +21,17 @@ from .channels.base import CLIChannelAdapter
 from .channels.clawchat_adapter import ClawChatAdapter
 from .config import RuntimeConfig, load_config, load_dotenv_if_present
 from .llm_client import OpenAICompatibleClient
+from .runtime_overrides import (
+    apply_overrides_to_config,
+    build_public_config_view,
+    load_runtime_overrides,
+    test_llm_connectivity,
+    update_bot_runtime_config,
+    update_global_runtime_config,
+)
 from .session_store import SessionFileLock, SessionLockError, SessionStore
 from .skill_manager import SkillManager
+from .slash_commands import SlashCommandEngine
 
 
 def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
@@ -61,6 +70,12 @@ class AgentRuntimeManager:
         else:
             runtime_config = config
         self.config = runtime_config
+        self.runtime_overrides = load_runtime_overrides(
+            self.config.bots_dir
+        )
+        if self.runtime_overrides:
+            apply_overrides_to_config(self.config, self.runtime_overrides)
+        self.slash_engine = SlashCommandEngine(self)
         self.llm_factory = llm_factory or llm_client_factory
         self.adapter_factory = adapter_factory
         self.read_delay_range = read_delay_range
@@ -110,6 +125,10 @@ class AgentRuntimeManager:
         if self._started:
             return self
         try:
+            raw_overrides = load_runtime_overrides(self.config.bots_dir)
+            if raw_overrides:
+                apply_overrides_to_config(self.config, raw_overrides)
+                self.runtime_overrides = raw_overrides
             for bot in self.config.bots:
                 workspace = BotWorkspace.from_bot_config(
                     self.config.bots_dir, bot
@@ -132,7 +151,7 @@ class AgentRuntimeManager:
                     store=store,
                 )
                 self.skill_managers[bot.id] = skill_manager
-                resolved_llm = bot.resolved_llm()
+                resolved_llm = bot.resolved_llm(self.config)
                 if self.llm_factory is not None:
                     llm_client = await self._call_factory(
                         self.llm_factory, bot, resolved_llm
@@ -151,6 +170,7 @@ class AgentRuntimeManager:
                     actor_params["feed_read_delay_range"] = (
                         self.feed_read_delay_range
                     )
+                actor_params.setdefault("runtime_config", self.config)
                 actor_params.update(self.actor_kwargs)
                 actor = BotActor(
                     bot_config=bot,
@@ -354,6 +374,107 @@ class AgentRuntimeManager:
                 "ok": bool(result.get("ok", True)),
                 "result": result,
             }
+
+        def _find_actor(bot_key: str) -> tuple[str, Any] | tuple[None, None]:
+            if bot_key in self.actors:
+                return bot_key, self.actors[bot_key]
+            for registered_id, actor in self.actors.items():
+                cfg = getattr(actor, "bot_config", None)
+                if cfg is not None and (
+                    str(getattr(cfg, "id", "")) == bot_key
+                    or str(getattr(cfg, "account_id", "")) == bot_key
+                ):
+                    return registered_id, actor
+            return None, None
+
+        async def _read_object(request: Request) -> tuple[dict[str, Any] | None, Any]:
+            try:
+                payload = await request.json()
+            except Exception:  # noqa: BLE001
+                return None, _error_json(
+                    400, "VALIDATION_ERROR", "invalid JSON body"
+                )
+            if not isinstance(payload, dict):
+                return None, _error_json(
+                    400, "VALIDATION_ERROR", "body must be an object"
+                )
+            return payload, None
+
+        @app.post("/local/bots/{bot_id}/slash")
+        async def bot_slash(bot_id: str, request: Request) -> Any:
+            _registered_id, actor = _find_actor(bot_id)
+            if actor is None:
+                return _error_json(
+                    404, "NOT_FOUND", f"bot not found or not running: {bot_id}"
+                )
+            payload, error = await _read_object(request)
+            if error is not None:
+                return error
+            assert payload is not None
+            if "conversationId" in payload and "convId" not in payload:
+                payload = {
+                    **payload,
+                    "convId": payload.get("conversationId"),
+                }
+            command = payload.get("command")
+            if not isinstance(command, str):
+                command = "" if command is None else str(command)
+            payload = {**payload, "command": command}
+            return await self.slash_engine.execute(
+                bot_id, payload, actor=actor
+            )
+
+        @app.get("/local/config")
+        async def get_local_config() -> dict[str, Any]:
+            return build_public_config_view(self.config, self.actors)
+
+        @app.put("/local/config/global")
+        async def put_local_config_global(request: Request) -> Any:
+            payload, error = await _read_object(request)
+            if error is not None:
+                return error
+            assert payload is not None
+            try:
+                return await update_global_runtime_config(self, payload)
+            except (ValueError, TypeError) as exc:
+                return _error_json(400, "VALIDATION_ERROR", str(exc))
+
+        @app.put("/local/config/bots/{bot_id}")
+        async def put_local_config_bot(bot_id: str, request: Request) -> Any:
+            existing = None
+            for candidate in self.config.bots:
+                if (
+                    str(candidate.id) == bot_id
+                    or str(candidate.account_id) == bot_id
+                ):
+                    existing = candidate
+                    break
+            if existing is None:
+                _registered_id, actor = _find_actor(bot_id)
+                if actor is not None:
+                    existing = getattr(actor, "bot_config", None)
+            if existing is None:
+                return _error_json(
+                    404, "NOT_FOUND", f"bot not found: {bot_id}"
+                )
+            payload, error = await _read_object(request)
+            if error is not None:
+                return error
+            assert payload is not None
+            try:
+                return await update_bot_runtime_config(
+                    self, str(existing.id), payload
+                )
+            except (ValueError, TypeError) as exc:
+                return _error_json(400, "VALIDATION_ERROR", str(exc))
+
+        @app.post("/local/config/llm/test")
+        async def post_local_llm_test(request: Request) -> Any:
+            payload, error = await _read_object(request)
+            if error is not None:
+                return error
+            assert payload is not None
+            return await test_llm_connectivity(self, payload)
 
         return app
 

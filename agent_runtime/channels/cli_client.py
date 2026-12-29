@@ -18,6 +18,7 @@ from ..config import RuntimeConfig, load_config, load_dotenv_if_present
 from ..llm_client import OpenAICompatibleClient
 from ..session_store import SessionFileLock, SessionLockError, SessionStore
 from ..skill_manager import SkillManager
+from ..slash_commands import SlashCommandEngine
 from .base import CLIChannelAdapter
 
 ATTACH_MODE = "attach"
@@ -34,6 +35,10 @@ HELP_TEXT = (
     "  /skills archive <slug>   归档技能\n"
     "  /skills delete <slug>    删除技能\n"
     "  /compact                 手动触发一次上下文压缩\n"
+    "  /model [default|<model>|<provider>/<model>]  查看/切换模型（管理员）\n"
+    "  /jobs [cancel <job_id>]  查看或取消后台任务\n"
+    "  /reminders [cancel <id>] 查看或取消定时提醒\n"
+    "  /reset [confirm <code>]  重置对话上下文（管理员，60 秒确认码）\n"
     "  /switch <bot_id>         切换 Bot（别名 /use）\n"
     "  /help                    显示本帮助\n"
     "  /exit 或 /quit           退出终端会话\n"
@@ -138,6 +143,28 @@ def _format_command_output(result: Any) -> str:
         if result.get("ok") is False:
             return json.dumps(result, ensure_ascii=False)
     return json.dumps(result, ensure_ascii=False, indent=2, default=str)
+
+
+def _format_slash_receipt(result: Any) -> str:
+    if not isinstance(result, dict):
+        return str(result)
+    title = str(result.get("title") or "").strip()
+    message = str(result.get("message") or "").strip()
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if message:
+        parts.append(message)
+    confirm_command = result.get("confirmCommand")
+    if (
+        result.get("requiresConfirmation")
+        and confirm_command
+        and str(confirm_command) not in message
+    ):
+        parts.append(f"确认指令：{confirm_command}")
+    if not parts:
+        return json.dumps(result, ensure_ascii=False, default=str)
+    return "\n".join(parts)
 
 
 def _format_status(status: dict[str, Any]) -> str:
@@ -277,6 +304,26 @@ async def _run_attach_session(
                         print_out(f"正在切换到 Bot：{target}")
                         break
                     continue
+                if cmd in {"/model", "/jobs", "/reminders", "/reset"}:
+                    try:
+                        response = await client.post(
+                            f"/local/bots/{bot_id}/slash",
+                            json={
+                                "command": line,
+                                "convId": "terminal",
+                                "conversationType": "cli",
+                                "userId": "owner",
+                                "userRole": "admin",
+                                "senderName": "owner",
+                            },
+                        )
+                        response.raise_for_status()
+                        print_out(
+                            _format_slash_receipt(response.json())
+                        )
+                    except Exception as exc:  # noqa: BLE001 - keep REPL alive
+                        print_out(f"[错误] 斜杠指令执行失败：{exc}")
+                    continue
                 try:
                     if cmd == "/bots":
                         response = await client.get("/local/bots")
@@ -383,6 +430,7 @@ async def _run_standalone_session(
                 adapters=adapter_map,
                 read_delay_range=read_delay_range,
                 in_flight_wait_sec=in_flight_wait_sec,
+                runtime_config=runtime_config,
             )
             await actor.start()
             started_actor = True
@@ -391,9 +439,16 @@ async def _run_standalone_session(
                 actor.llm_client = llm_client
             if "cli" not in actor.adapters:
                 actor.adapters["cli"] = CLIChannelAdapter()
+            if getattr(actor, "runtime_config", None) is None:
+                try:
+                    actor.runtime_config = runtime_config
+                    actor.timezone = str(runtime_config.timezone or "")
+                except Exception:  # noqa: BLE001, S110
+                    pass
             if actor._loop_task is None or actor._loop_task.done():
                 await actor.start()
                 started_actor = True
+        slash_engine = SlashCommandEngine(actor=actor)
 
         if feeder.is_interactive:
             display_name = str(
@@ -437,6 +492,22 @@ async def _run_standalone_session(
                         switch_to = target
                         print_out(f"正在切换到 Bot：{target}")
                         break
+                    continue
+                if cmd in {"/model", "/jobs", "/reminders", "/reset"}:
+                    try:
+                        receipt = await slash_engine.execute(
+                            bot_id,
+                            line,
+                            user_id="owner",
+                            user_role="admin",
+                            sender_name="owner",
+                            conversation_type="cli",
+                            conv_id="terminal",
+                            actor=actor,
+                        )
+                        print_out(_format_slash_receipt(receipt))
+                    except Exception as exc:  # noqa: BLE001 - keep REPL alive
+                        print_out(f"[错误] 斜杠指令执行失败：{exc}")
                     continue
                 try:
                     if cmd == "/bots":
