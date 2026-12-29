@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import sqlite3
 from collections.abc import AsyncIterator
@@ -19,6 +20,7 @@ from .group_coord import GroupCoordinator
 from .routes_bot import router as bot_router
 from .routes_client import router as client_router
 from .routes_feed import router as feed_router
+from .runtime_bridge import RuntimeBusBridge
 from .ws_hub import WebSocketHub
 
 logger = logging.getLogger("chat_server")
@@ -61,11 +63,27 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-        # State is initialized eagerly so TestClient instances work even without
-        # entering the lifespan context; shutdown closes live sockets and DB.
-        yield
-        await application.state.hub.close_all()
-        application.state.db.close()
+        # Mount a default bridge unless a test/caller injected one first.
+        if getattr(application.state, "runtime_bridge", None) is None:
+            application.state.runtime_bridge = RuntimeBusBridge(
+                config.runtime_bus_url
+            )
+        try:
+            yield
+        finally:
+            try:
+                await application.state.hub.close_all()
+            finally:
+                bridge = getattr(application.state, "runtime_bridge", None)
+                try:
+                    if bridge is not None:
+                        closer = getattr(bridge, "close", None)
+                        if callable(closer):
+                            result = closer()
+                            if inspect.isawaitable(result):
+                                await result
+                finally:
+                    application.state.db.close()
 
     app = FastAPI(
         title="ClawChat v2",

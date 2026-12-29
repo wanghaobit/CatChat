@@ -5,7 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from .db import ChatDatabase
-from .serializers import conversation_view, message_view
+from .serializers import (
+    bot_profile,
+    conversation_view,
+    message_view,
+    user_profile,
+)
 from .ws_hub import WebSocketHub
 
 
@@ -142,3 +147,34 @@ async def broadcast_typing_status(
         "isTyping": bool(is_typing),
     }
     await hub.broadcast_to_users(user_ids, payload)
+
+
+async def broadcast_user_updated(
+    hub: WebSocketHub, user_row: dict[str, Any]
+) -> None:
+    online = (
+        hub.is_user_online(user_row["id"])
+        if hasattr(hub, "is_user_online")
+        else False
+    )
+    payload = {
+        "type": "user.updated",
+        "user": user_profile(user_row, online),
+    }
+    await hub.broadcast_to_all_users(payload)
+
+
+async def broadcast_bot_updated(
+    hub: WebSocketHub, bot_row: dict[str, Any]
+) -> None:
+    online = (
+        hub.is_bot_online(bot_row["id"])
+        if hasattr(hub, "is_bot_online")
+        else False
+    )
+    payload = {
+        "type": "bot.updated",
+        "bot": bot_profile(bot_row, online),
+    }
+    await hub.broadcast_to_all_users(payload)
+    await hub.send_to_bot(bot_row["id"], payload)

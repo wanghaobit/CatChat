@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin', 'user')),
     avatar_upload_id TEXT,
+    timezone TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
@@ -38,6 +39,7 @@ CREATE TABLE IF NOT EXISTS bots (
     token_hash TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     avatar_upload_id TEXT,
+    profile_source TEXT NOT NULL DEFAULT 'config',
     created_at INTEGER NOT NULL
 );
 
@@ -228,8 +230,28 @@ class ChatDatabase:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA busy_timeout = 5000")
             self.conn.executescript(SCHEMA_SQL)
+            self._migrate_schema()
             self.conn.commit()
         self._ensure_default_admin()
+
+    def _table_columns(self, table: str) -> set[str]:
+        rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(row["name"]) for row in rows}
+
+    def _migrate_schema(self) -> None:
+        """Additive, backwards-compatible column migrations for old databases."""
+
+        user_columns = self._table_columns("users")
+        if "timezone" not in user_columns:
+            self.conn.execute(
+                "ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT ''"
+            )
+        bot_columns = self._table_columns("bots")
+        if "profile_source" not in bot_columns:
+            self.conn.execute(
+                "ALTER TABLE bots ADD COLUMN profile_source "
+                "TEXT NOT NULL DEFAULT 'config'"
+            )
 
     # Backwards-friendly alias.
     init_schema = initialize
@@ -331,6 +353,7 @@ class ChatDatabase:
         display_name: Any = UNSET,
         bio: Any = UNSET,
         avatar_upload_id: Any = UNSET,
+        timezone: Any = UNSET,
     ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
@@ -343,6 +366,9 @@ class ChatDatabase:
         if avatar_upload_id is not UNSET:
             fields.append("avatar_upload_id = ?")
             values.append(avatar_upload_id)
+        if timezone is not UNSET:
+            fields.append("timezone = ?")
+            values.append(timezone)
         if not fields:
             return self.get_user(user_id)
         values.append(user_id)
@@ -414,6 +440,22 @@ class ChatDatabase:
         bio: Any = UNSET,
         avatar_upload_id: Any = UNSET,
     ) -> dict[str, Any] | None:
+        return self.update_bot_profile(
+            bot_id,
+            display_name=display_name,
+            bio=bio,
+            avatar_upload_id=avatar_upload_id,
+        )
+
+    def update_bot_profile(
+        self,
+        bot_id: str,
+        *,
+        display_name: Any = UNSET,
+        bio: Any = UNSET,
+        avatar_upload_id: Any = UNSET,
+        profile_source: Any = UNSET,
+    ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
         if display_name is not UNSET:
@@ -425,6 +467,9 @@ class ChatDatabase:
         if avatar_upload_id is not UNSET:
             fields.append("avatar_upload_id = ?")
             values.append(avatar_upload_id)
+        if profile_source is not UNSET:
+            fields.append("profile_source = ?")
+            values.append(profile_source)
         if not fields:
             return self.get_bot(bot_id)
         values.append(bot_id)
@@ -942,8 +987,10 @@ class ChatDatabase:
         after: int = 0,
         after_id: str = "",
         before: int | None = None,
+        before_id: str = "",
         limit: int = 50,
         q: str | None = None,
+        message_type: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         limit = max(1, min(int(limit), 200))
         where = ["conversation_id = ?"]
@@ -952,18 +999,34 @@ class ChatDatabase:
         if search:
             where.append("text LIKE ? ESCAPE '\\'")
             params.append(f"%{_escape_like(search)}%")
+        if message_type:
+            where.append("deleted_at IS NULL")
+            where.append("message_type = ?")
+            params.append(message_type)
         base = " AND ".join(where)
 
         with self._db_lock:
             if before is not None:
+                if before_id:
+                    cursor_sql = (
+                        "(created_at < ? OR (created_at = ? AND id < ?))"
+                    )
+                    cursor_params: list[Any] = [
+                        int(before),
+                        int(before),
+                        before_id,
+                    ]
+                else:
+                    cursor_sql = "created_at < ?"
+                    cursor_params = [int(before)]
                 rows = self.conn.execute(
                     f"""
                     SELECT * FROM messages WHERE {base}
-                      AND created_at < ?
+                      AND {cursor_sql}
                     ORDER BY created_at DESC, id DESC
                     LIMIT ?
                     """,
-                    [*params, int(before), limit + 1],
+                    [*params, *cursor_params, limit + 1],
                 ).fetchall()
                 has_more = len(rows) > limit
                 rows = rows[:limit]

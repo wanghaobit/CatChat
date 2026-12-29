@@ -10,6 +10,7 @@ from .auth import verify_access_token, verify_bot_token
 from .config import ServerConfig
 from .db import ChatDatabase
 from .errors import forbidden, unauthorized
+from .runtime_bridge import RuntimeBusBridge
 
 
 def get_config(request: Request) -> ServerConfig:
@@ -26,6 +27,16 @@ def get_hub(request: Request) -> Any:
 
 def get_coord(request: Request) -> Any:
     return request.app.state.coord
+
+
+def get_runtime_bridge(request: Request) -> Any:
+    bridge = getattr(request.app.state, "runtime_bridge", None)
+    if bridge is None:
+        bridge = RuntimeBusBridge(
+            request.app.state.config.runtime_bus_url
+        )
+        request.app.state.runtime_bridge = bridge
+    return bridge
 
 
 def _bearer_token(request: Request) -> str | None:

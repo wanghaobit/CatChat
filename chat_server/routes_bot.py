@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from .config import ServerConfig
 from .db import ChatDatabase
 from .delivery import (
+    broadcast_bot_updated,
     broadcast_message_created,
     broadcast_message_deleted,
     broadcast_typing_status,
@@ -96,23 +97,31 @@ async def update_bot_profile(
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
-    fields = payload.model_dump(exclude_unset=True)
+    if (
+        payload.sync_mode == "seed"
+        and (bot.get("profile_source") or "config") == "admin"
+    ):
+        # Admin-edited profile wins over config seeding; return authoritative bot.
+        return {"bot": bot_profile(bot, hub.is_bot_online(bot["id"]))}
     updates: dict[str, Any] = {}
-    if "display_name" in fields:
-        value = fields["display_name"]
+    if "display_name" in payload.model_fields_set:
+        value = payload.display_name
         if value is None or not str(value).strip():
             raise validation_error("昵称不能为空")
         updates["display_name"] = str(value).strip()
-    if "bio" in fields:
-        value = fields["bio"]
+    if "bio" in payload.model_fields_set:
+        value = payload.bio
         updates["bio"] = "" if value is None else str(value)
     if updates:
         updated = await db.write_transaction(
-            db.update_bot, bot["id"], **updates
+            db.update_bot_profile, bot["id"], **updates
         )
         if updated is None:
             raise not_found("Bot 不存在")
+        changed = any(updated.get(key) != bot.get(key) for key in updates)
         bot = updated
+        if changed:
+            await broadcast_bot_updated(hub, bot)
     return {"bot": bot_profile(bot, hub.is_bot_online(bot["id"]))}
 
 

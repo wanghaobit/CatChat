@@ -92,6 +92,8 @@ class ServerConfig:
     emergency_max_bot_streak: int = DEFAULT_EMERGENCY_MAX_BOT_STREAK
     feed_bot_post_hourly_limit: int = DEFAULT_FEED_BOT_POST_HOURLY_LIMIT
     jwt_expire_seconds: int = DEFAULT_JWT_EXPIRE_SECONDS
+    runtime_bus_url: str = "http://127.0.0.1:8788"
+    default_timezone: str = ""
 
     def __post_init__(self) -> None:
         self.host = str(self.host)
@@ -104,6 +106,11 @@ class ServerConfig:
         self.emergency_max_bot_streak = int(self.emergency_max_bot_streak)
         self.feed_bot_post_hourly_limit = int(self.feed_bot_post_hourly_limit)
         self.jwt_expire_seconds = int(self.jwt_expire_seconds)
+        self.runtime_bus_url = (
+            str(self.runtime_bus_url).strip().rstrip("/")
+            or "http://127.0.0.1:8788"
+        )
+        self.default_timezone = str(self.default_timezone or "").strip()
 
     @property
     def db_path(self) -> Path:
@@ -116,6 +123,13 @@ class ServerConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ServerConfig:
         source = os.environ if env is None else env
+        runtime_host = _env_str(source, "CLAWCHAT_RUNTIME_HOST", "127.0.0.1")
+        runtime_port = _env_int(source, "CLAWCHAT_RUNTIME_PORT", 8788)
+        runtime_url_raw = source.get("CLAWCHAT_RUNTIME_URL")
+        if runtime_url_raw is not None and str(runtime_url_raw).strip():
+            runtime_bus_url = str(runtime_url_raw).strip()
+        else:
+            runtime_bus_url = f"http://{runtime_host}:{runtime_port}"
         return cls(
             host=_env_str(source, "CLAWCHAT_HOST", "0.0.0.0"),
             port=_env_int(source, "CLAWCHAT_PORT", 8787),
@@ -147,4 +161,6 @@ class ServerConfig:
                 "CLAWCHAT_JWT_EXPIRE_SECONDS",
                 DEFAULT_JWT_EXPIRE_SECONDS,
             ),
+            runtime_bus_url=runtime_bus_url,
+            default_timezone=_env_str(source, "CLAWCHAT_TIMEZONE", ""),
         )

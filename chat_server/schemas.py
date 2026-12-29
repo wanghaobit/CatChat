@@ -41,6 +41,7 @@ class UserProfile(CamelModel):
     role: str
     online: bool = True
     avatar_url: str | None = None
+    timezone: str = ""
 
 
 class BotProfile(CamelModel):
@@ -52,6 +53,7 @@ class BotProfile(CamelModel):
     enabled: bool = True
     online: bool = False
     avatar_url: str | None = None
+    profile_source: str = "config"
 
 
 class ActorRef(CamelModel):
@@ -169,6 +171,7 @@ class UpdateMeRequest(CamelModel):
     display_name: str | None = None
     bio: str | None = None
     avatar_upload_id: str | None = None
+    timezone: str | None = None
 
 
 class CreateUserRequest(CamelModel):
@@ -359,6 +362,48 @@ class DeleteFeedReplyResponse(CamelModel):
 class BotProfileUpdateRequest(CamelModel):
     display_name: str | None = None
     bio: str | None = None
+    sync_mode: Literal["seed", "force"] = "seed"
+
+
+class AdminUpdateBotRequest(CamelModel):
+    display_name: str | None = None
+    bio: str | None = None
+    avatar_upload_id: str | None = None
+
+
+class SlashCommandRequest(CamelModel):
+    command: str
+    target_bot_id: str | None = None
+
+
+class RuntimeLooseModel(CamelModel):
+    model_config = ConfigDict(
+        alias_generator=to_camel,
+        populate_by_name=True,
+        from_attributes=True,
+        extra="allow",
+    )
+
+
+class UpdateRuntimeGlobalRequest(RuntimeLooseModel):
+    timezone: str | None = None
+    providers: dict[str, Any] | None = None
+    default_llm: dict[str, Any] | None = None
+
+
+class UpdateRuntimeBotRequest(RuntimeLooseModel):
+    use_custom_llm: bool | None = None
+    llm_override: dict[str, Any] | None = None
+    social: dict[str, Any] | None = None
+    heartbeat: dict[str, Any] | None = None
+
+
+class TestRuntimeLlmRequest(RuntimeLooseModel):
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    fallback_bot_id: str | None = None
 
 
 class TypingRequest(CamelModel):

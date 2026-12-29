@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import sqlite3
 import time
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
@@ -16,9 +20,11 @@ from .auth import (
 from .config import ServerConfig
 from .db import ChatDatabase
 from .delivery import (
+    broadcast_bot_updated,
     broadcast_conversation_updated,
     broadcast_message_created,
     broadcast_message_deleted,
+    broadcast_user_updated,
     notify_message_inbound,
 )
 from .deps import (
@@ -27,9 +33,11 @@ from .deps import (
     get_current_user,
     get_db,
     get_hub,
+    get_runtime_bridge,
     require_admin,
 )
 from .errors import (
+    ApiError,
     conflict,
     forbidden,
     not_a_member,
@@ -38,14 +46,19 @@ from .errors import (
 )
 from .schemas import (
     AddMembersRequest,
+    AdminUpdateBotRequest,
     AvatarUpdateRequest,
     CreateBotRequest,
     CreateConversationRequest,
     CreateUserRequest,
     LoginRequest,
     SendMessageRequest,
+    SlashCommandRequest,
+    TestRuntimeLlmRequest,
     UpdateConversationRequest,
     UpdateMeRequest,
+    UpdateRuntimeBotRequest,
+    UpdateRuntimeGlobalRequest,
     UpdateSettingsRequest,
 )
 from .serializers import (
@@ -59,6 +72,82 @@ from .upload_utils import ingest_upload, media_file_response
 from .ws_hub import WebSocketHub
 
 router = APIRouter()
+logger = logging.getLogger("chat_server.routes_client")
+
+_BOT_FLAG_RE = re.compile(r"(?:^|\s)--bot(?:=|\s+)([^\s]+)")
+_MENTION_RE = re.compile(r"@([^\s@，,。.!！?？:：;；]+)")
+
+
+def _match_bot(
+    bot_rows: list[dict[str, Any]], value: Any
+) -> dict[str, Any] | None:
+    query = str(value or "").strip()
+    if not query:
+        return None
+    lowered = query.lower()
+    for bot in bot_rows:
+        candidates = {
+            str(bot.get("id") or ""),
+            str(bot.get("account_id") or ""),
+            str(bot.get("display_name") or ""),
+        }
+        if query in candidates or lowered in {item.lower() for item in candidates}:
+            return bot
+    return None
+
+
+def _resolve_slash_target(
+    db: ChatDatabase,
+    conv: dict[str, Any],
+    command: str,
+    target_bot_id: str | None,
+) -> dict[str, Any]:
+    bot_rows: list[dict[str, Any]] = []
+    for member in db.get_members(conv["id"]):
+        if member["member_type"] != "bot":
+            continue
+        bot = db.get_bot(member["member_id"])
+        if bot is not None:
+            bot_rows.append(bot)
+    if conv["type"] == "direct":
+        if not bot_rows:
+            raise validation_error("该会话中没有 Bot")
+        return bot_rows[0]
+    if target_bot_id is not None and str(target_bot_id).strip():
+        target = _match_bot(bot_rows, target_bot_id)
+        if target is None:
+            raise validation_error("目标 Bot 不在该群聊中")
+        return target
+    flag_match = _BOT_FLAG_RE.search(command)
+    if flag_match:
+        flag_value = flag_match.group(1).strip("\"'")
+        target = _match_bot(bot_rows, flag_value)
+        if target is None:
+            raise validation_error(f"未找到指定的 Bot：{flag_value}")
+        return target
+    for mention in _MENTION_RE.findall(command):
+        target = _match_bot(bot_rows, mention)
+        if target is not None:
+            return target
+    if len(bot_rows) == 1:
+        return bot_rows[0]
+    if not bot_rows:
+        raise validation_error("该会话中没有 Bot")
+    raise ApiError(
+        "AMBIGUOUS_TARGET",
+        "群聊中有多个 Bot，请指定要执行指令的目标 Bot",
+        400,
+        {
+            "bots": [
+                {
+                    "id": bot["id"],
+                    "accountId": bot["account_id"],
+                    "displayName": bot["display_name"],
+                }
+                for bot in bot_rows
+            ]
+        },
+    )
 
 
 def _unique(values: list[str]) -> list[str]:
@@ -182,9 +271,11 @@ async def update_me(
     user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
+    bridge: Any = Depends(get_runtime_bridge),
 ) -> dict[str, Any]:
     fields = payload.model_dump(exclude_unset=True)
     updates: dict[str, Any] = {}
+    previous_timezone = str(user.get("timezone") or "")
     if "display_name" in fields:
         value = fields["display_name"]
         if value is None or not str(value).strip():
@@ -208,6 +299,15 @@ async def update_me(
             ):
                 raise forbidden("无权使用该头像附件")
             updates["avatar_upload_id"] = upload_id
+    if "timezone" in fields:
+        value = fields["timezone"]
+        timezone = "" if value is None else str(value).strip()
+        if timezone:
+            try:
+                ZoneInfo(timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise validation_error(f"无效的时区：{timezone}") from exc
+        updates["timezone"] = timezone
     if updates:
         updated = await db.write_transaction(
             db.update_user, user["id"], **updates
@@ -215,6 +315,13 @@ async def update_me(
         if updated is None:
             raise not_found("用户不存在")
         user = updated
+        await broadcast_user_updated(hub, user)
+        new_timezone = str(user.get("timezone") or "")
+        if "timezone" in updates and new_timezone != previous_timezone:
+            try:
+                await bridge.sync_timezone(new_timezone)
+            except Exception as exc:  # noqa: BLE001 - best effort
+                logger.warning("sync_timezone to runtime failed: %s", exc)
     return {"user": user_profile(user, hub.is_user_online(user["id"]))}
 
 
@@ -302,13 +409,57 @@ async def admin_create_bot(
     }
 
 
-@router.put("/api/bots/{bot_id}/avatar")
-async def update_bot_avatar(
+@router.patch("/api/admin/bots/{bot_id}")
+async def admin_update_bot(
     bot_id: str,
-    payload: AvatarUpdateRequest,
-    user: dict[str, Any] = Depends(get_current_user),
+    payload: AdminUpdateBotRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    bot = db.get_bot(bot_id)
+    if bot is None:
+        raise not_found("Bot 不存在")
+    fields = payload.model_fields_set
+    updates: dict[str, Any] = {}
+    if "display_name" in fields:
+        value = payload.display_name
+        if value is None or not str(value).strip():
+            raise validation_error("昵称不能为空")
+        updates["display_name"] = str(value).strip()
+    if "bio" in fields:
+        value = payload.bio
+        updates["bio"] = "" if value is None else str(value)
+    if "avatar_upload_id" in fields:
+        upload_id = payload.avatar_upload_id
+        if upload_id is None:
+            updates["avatar_upload_id"] = None
+        else:
+            upload = db.get_upload(upload_id)
+            if upload is None:
+                raise not_found("头像附件不存在")
+            _require_upload_kind(upload, "image", "头像附件必须为图片")
+            updates["avatar_upload_id"] = upload_id
+    if "display_name" in fields or "bio" in fields:
+        updates["profile_source"] = "admin"
+    updated = bot
+    if updates:
+        updated_row = await db.write_transaction(
+            db.update_bot_profile, bot_id, **updates
+        )
+        if updated_row is None:
+            raise not_found("Bot 不存在")
+        updated = updated_row
+        await broadcast_bot_updated(hub, updated)
+    return {"bot": bot_profile(updated, hub.is_bot_online(updated["id"]))}
+
+
+async def _apply_bot_avatar_update(
+    bot_id: str,
+    payload: AvatarUpdateRequest,
+    user: dict[str, Any],
+    db: ChatDatabase,
+    hub: WebSocketHub,
 ) -> dict[str, Any]:
     bot = db.get_bot(bot_id)
     if bot is None:
@@ -338,9 +489,32 @@ async def update_bot_avatar(
     )
     if updated is None:
         raise not_found("Bot 不存在")
+    await broadcast_bot_updated(hub, updated)
     return {
         "bot": bot_profile(updated, hub.is_bot_online(updated["id"]))
     }
+
+
+@router.put("/api/bots/{bot_id}/avatar")
+async def update_bot_avatar(
+    bot_id: str,
+    payload: AvatarUpdateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    return await _apply_bot_avatar_update(bot_id, payload, user, db, hub)
+
+
+@router.put("/api/admin/bots/{bot_id}/avatar")
+async def admin_update_bot_avatar(
+    bot_id: str,
+    payload: AvatarUpdateRequest,
+    admin: dict[str, Any] = Depends(require_admin),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    return await _apply_bot_avatar_update(bot_id, payload, admin, db, hub)
 
 
 # ---------------------------------------------------------------------------
@@ -573,8 +747,12 @@ async def list_messages(
     after: int = Query(default=0, ge=0),
     after_id: str = Query(default="", alias="afterId"),
     before: int | None = Query(default=None, ge=0),
-    limit: int = Query(default=50, ge=1),
+    before_id: str = Query(default="", alias="beforeId"),
+    limit: int = Query(default=50, ge=1, le=200),
     q: str | None = Query(default=None),
+    message_type: Literal["text", "image", "file", "audio"] | None = Query(
+        default=None, alias="type"
+    ),
     user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
@@ -586,13 +764,55 @@ async def list_messages(
         after=after,
         after_id=after_id,
         before=before,
+        before_id=before_id,
         limit=limit,
         q=q,
+        message_type=message_type,
     )
     return {
         "messages": [message_view(db, hub, row) for row in rows],
         "hasMore": has_more,
     }
+
+
+@router.post("/api/conversations/{conv_id}/command")
+async def execute_conversation_command(
+    conv_id: str,
+    payload: SlashCommandRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    conv = _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    command = payload.command.strip()
+    if not command or not command.startswith("/"):
+        raise validation_error("指令不能为空且必须以 / 开头")
+    bot = _resolve_slash_target(
+        db, conv, command, payload.target_bot_id
+    )
+    target_payload = {
+        "command": command,
+        "convId": conv_id,
+        "conversationType": conv["type"],
+        "userId": user["id"],
+        "userRole": user["role"],
+        "senderName": user["display_name"],
+    }
+    result = await bridge.execute_slash(bot["account_id"], target_payload)
+    response_data: dict[str, Any] = {}
+    if isinstance(result, Mapping):
+        response_data.update(result)
+    else:
+        response_data["data"] = result
+    response_data.setdefault("ok", True)
+    response_data["ephemeral"] = True
+    response_data["botId"] = bot["id"]
+    response_data["botAccountId"] = bot["account_id"]
+    response_data["botDisplayName"] = bot["display_name"]
+    response_data["command"] = command
+    response_data.setdefault("data", {})
+    return response_data
 
 
 @router.post("/api/conversations/{conv_id}/messages")
@@ -743,3 +963,55 @@ async def get_avatar(
     ):
         raise forbidden("无权访问该头像")
     return media_file_response(db, upload)
+
+
+# ---------------------------------------------------------------------------
+# 3.5 Admin runtime configuration proxy (/api/admin/runtime/*)
+# ---------------------------------------------------------------------------
+@router.get("/api/admin/runtime/config")
+async def admin_get_runtime_config(
+    _admin: dict[str, Any] = Depends(require_admin),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    result = await bridge.get_config()
+    return result if isinstance(result, dict) else {"config": result}
+
+
+@router.put("/api/admin/runtime/global")
+async def admin_update_runtime_global(
+    payload: UpdateRuntimeGlobalRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    data = payload.model_dump(by_alias=True, exclude_unset=True)
+    timezone = data.get("timezone")
+    if timezone:
+        try:
+            ZoneInfo(str(timezone))
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise validation_error(f"无效的时区：{timezone}") from exc
+    result = await bridge.update_global_config(data)
+    return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+
+@router.put("/api/admin/runtime/bots/{bot_account_id}")
+async def admin_update_runtime_bot(
+    bot_account_id: str,
+    payload: UpdateRuntimeBotRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    data = payload.model_dump(by_alias=True, exclude_unset=True)
+    result = await bridge.update_bot_config(bot_account_id, data)
+    return result if isinstance(result, dict) else {"ok": True, "result": result}
+
+
+@router.post("/api/admin/runtime/llm/test")
+async def admin_test_runtime_llm(
+    payload: TestRuntimeLlmRequest,
+    _admin: dict[str, Any] = Depends(require_admin),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    data = payload.model_dump(by_alias=True, exclude_unset=True)
+    result = await bridge.test_llm(data)
+    return result if isinstance(result, dict) else {"ok": True, "result": result}

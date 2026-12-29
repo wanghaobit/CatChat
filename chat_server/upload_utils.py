@@ -20,6 +20,184 @@ _SAFE_SUFFIX_RE = re.compile(r"^\.[A-Za-z0-9]{1,10}$")
 _MIME_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
 
 
+_JPEG_SOF_MARKERS = {
+    0xC0,
+    0xC1,
+    0xC2,
+    0xC3,
+    0xC5,
+    0xC6,
+    0xC7,
+    0xC9,
+    0xCA,
+    0xCB,
+    0xCD,
+    0xCE,
+    0xCF,
+}
+
+
+def _parse_exif_orientation(payload: bytes) -> int | None:
+    try:
+        if not payload.startswith(b"Exif\x00\x00"):
+            return None
+        tiff = payload[6:]
+        if len(tiff) < 8:
+            return None
+        endian = tiff[:2]
+        if endian == b"II":
+            byteorder = "little"
+        elif endian == b"MM":
+            byteorder = "big"
+        else:
+            return None
+        if int.from_bytes(tiff[2:4], byteorder) != 42:
+            return None
+        ifd_offset = int.from_bytes(tiff[4:8], byteorder)
+        if ifd_offset < 0 or ifd_offset + 2 > len(tiff):
+            return None
+        position = ifd_offset
+        entry_count = int.from_bytes(
+            tiff[position : position + 2], byteorder
+        )
+        position += 2
+        for _ in range(min(entry_count, 512)):
+            if position + 12 > len(tiff):
+                break
+            tag = int.from_bytes(tiff[position : position + 2], byteorder)
+            if tag == 0x0112:
+                value = int.from_bytes(
+                    tiff[position + 8 : position + 10], byteorder
+                )
+                if 1 <= value <= 8:
+                    return value
+                return None
+            position += 12
+    except Exception:  # noqa: BLE001 - malformed EXIF must never raise
+        return None
+    return None
+
+
+def _probe_png(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None, None
+    if data[12:16] != b"IHDR":
+        return None, None
+    width = int.from_bytes(data[16:20], "big")
+    height = int.from_bytes(data[20:24], "big")
+    if width <= 0 or height <= 0:
+        return None, None
+    return width, height
+
+
+def _probe_gif(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) < 10 or data[:6] not in {b"GIF87a", b"GIF89a"}:
+        return None, None
+    width = int.from_bytes(data[6:8], "little")
+    height = int.from_bytes(data[8:10], "little")
+    if width <= 0 or height <= 0:
+        return None, None
+    return width, height
+
+
+def _probe_jpeg(data: bytes) -> tuple[int | None, int | None]:
+    if len(data) < 4 or data[:2] != b"\xff\xd8":
+        return None, None
+    orientation: int | None = None
+    index = 2
+    length = len(data)
+    while index < length:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        while index < length and data[index] == 0xFF:
+            index += 1
+        if index >= length:
+            break
+        marker = data[index]
+        index += 1
+        if marker == 0x00:
+            continue
+        if marker in {0xD8, 0x01} or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker in {0xD9, 0xDA}:
+            break
+        if index + 2 > length:
+            break
+        segment_length = int.from_bytes(data[index : index + 2], "big")
+        if segment_length < 2 or index + segment_length > length:
+            break
+        if marker == 0xE1 and orientation is None:
+            orientation = _parse_exif_orientation(
+                data[index + 2 : index + segment_length]
+            )
+        if marker in _JPEG_SOF_MARKERS and segment_length >= 7:
+            height = int.from_bytes(data[index + 3 : index + 5], "big")
+            width = int.from_bytes(data[index + 5 : index + 7], "big")
+            if width > 0 and height > 0:
+                if orientation in {5, 6, 7, 8}:
+                    width, height = height, width
+                return width, height
+        index += segment_length
+    return None, None
+
+
+def _probe_webp(data: bytes) -> tuple[int | None, int | None]:
+    if (
+        len(data) < 20
+        or data[:4] != b"RIFF"
+        or data[8:12] != b"WEBP"
+    ):
+        return None, None
+    chunk = data[12:16]
+    payload = data[20:]
+    if chunk == b"VP8 ":
+        if len(payload) < 10 or payload[3:6] != b"\x9d\x01\x2a":
+            return None, None
+        width = int.from_bytes(payload[6:8], "little") & 0x3FFF
+        height = int.from_bytes(payload[8:10], "little") & 0x3FFF
+        if width <= 0 or height <= 0:
+            return None, None
+        return width, height
+    if chunk == b"VP8L":
+        if len(payload) < 5 or payload[0] != 0x2F:
+            return None, None
+        bits = int.from_bytes(payload[1:5], "little")
+        width = (bits & 0x3FFF) + 1
+        height = ((bits >> 14) & 0x3FFF) + 1
+        return width, height
+    if chunk == b"VP8X":
+        if len(payload) < 10:
+            return None, None
+        width = int.from_bytes(payload[4:7], "little") + 1
+        height = int.from_bytes(payload[7:10], "little") + 1
+        return width, height
+    return None, None
+
+
+def probe_image_dimensions(
+    data: bytes, mime: str | None = None
+) -> tuple[int | None, int | None]:
+    """Best-effort zero-dependency image dimensions probe (PNG/GIF/JPEG/WebP)."""
+
+    del mime
+    try:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None, None
+        raw = bytes(data)
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return _probe_png(raw)
+        if raw[:6] in {b"GIF87a", b"GIF89a"}:
+            return _probe_gif(raw)
+        if raw[:2] == b"\xff\xd8":
+            return _probe_jpeg(raw)
+        if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            return _probe_webp(raw)
+        return None, None
+    except Exception:  # noqa: BLE001 - corrupted input must degrade safely
+        return None, None
+
+
 def sanitize_filename(filename: str | None) -> str:
     if not filename:
         return "upload.bin"
@@ -120,6 +298,10 @@ async def ingest_upload(
     data, safe_name, mime_type = await read_upload_payload(
         request, config, kind, filename
     )
+    width: int | None = None
+    height: int | None = None
+    if kind == "image":
+        width, height = probe_image_dimensions(data, mime_type)
     storage_name = f"{uuid.uuid4().hex}{_safe_suffix(safe_name)}"
     db.uploads_dir.mkdir(parents=True, exist_ok=True)
     target = db.uploads_dir / storage_name
@@ -133,6 +315,8 @@ async def ingest_upload(
             safe_name,
             mime_type,
             len(data),
+            width=width,
+            height=height,
             storage_name=storage_name,
         )
     except Exception:
