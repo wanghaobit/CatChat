@@ -70,10 +70,27 @@ import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
 import com.clawchat.v2.ui.common.TagChip
 import com.clawchat.v2.ui.common.UserAvatar
 import com.clawchat.v2.ui.common.formatChatTime
+import com.clawchat.v2.ui.common.orderThreadedReplies
 import com.clawchat.v2.ui.common.parseAttachments
 import com.clawchat.v2.ui.common.parseTags
 import com.clawchat.v2.ui.common.showToast
 import kotlinx.coroutines.launch
+
+private fun feedAuthorDisplayName(
+    authorType: String,
+    authorId: String,
+    fallback: String,
+    botMap: Map<String, com.clawchat.v2.data.local.BotEntity>,
+    userMap: Map<String, com.clawchat.v2.data.local.UserEntity>
+): String {
+    val live = if (authorType == "bot") {
+        botMap[authorId]?.displayName
+    } else {
+        userMap[authorId]?.displayName
+    }
+    return live?.takeIf { it.isNotBlank() }
+        ?: fallback.ifBlank { "朋友" }
+}
 
 @Composable
 fun FeedDetailScreen(
@@ -97,6 +114,7 @@ fun FeedDetailScreen(
     val currentUserId = currentUser?.id
     val isAdmin = currentUser?.role == "admin"
     val repliesById = remember(replies) { replies.associateBy { it.id } }
+    val orderedReplies = remember(replies) { orderThreadedReplies(replies) }
 
     var loaded by remember(postId) { mutableStateOf(false) }
     var commentText by remember(postId) { mutableStateOf("") }
@@ -107,6 +125,15 @@ fun FeedDetailScreen(
     var deleteReplyTarget by remember { mutableStateOf<FeedReplyEntity?>(null) }
     var deletingReply by remember { mutableStateOf(false) }
     var viewerImage by remember { mutableStateOf<Attachment?>(null) }
+    val replyTargetDisplayName = replyTarget?.let { target ->
+        feedAuthorDisplayName(
+            target.authorType,
+            target.authorId,
+            target.authorName,
+            botMap,
+            userMap
+        )
+    }
 
     LaunchedEffect(postId) {
         runCatching { container.feedRepository.loadPostDetail(postId) }
@@ -183,7 +210,7 @@ fun FeedDetailScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "回复 @${replyTarget?.authorName?.ifBlank { "朋友" } ?: "朋友"}",
+                                text = "回复 @${replyTargetDisplayName ?: "朋友"}",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f),
@@ -211,15 +238,14 @@ fun FeedDetailScreen(
                             value = commentText,
                             onValueChange = { commentText = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = {
-                                Text(
-                                    if (replyTarget != null) {
-                                        "回复 @${replyTarget?.authorName?.ifBlank { "朋友" } ?: "朋友"}"
-                                    } else {
-                                        "说点什么…"
-                                    }
-                                )
+                            placeholder = if (replyTarget != null) {
+                                {
+                                    Text("回复 @${replyTargetDisplayName ?: "朋友"}")
+                                }
+                            } else {
+                                null
                             },
+                            minLines = 1,
                             maxLines = 3,
                             shape = RoundedCornerShape(20.dp)
                         )
@@ -307,6 +333,7 @@ fun FeedDetailScreen(
                 item(key = "post_detail") {
                     PostDetailCard(
                         post = currentPost,
+                        replyCount = replies.size,
                         authorName = authorName,
                         authorAvatar = authorAvatar,
                         authorOnline = authorOnline,
@@ -359,10 +386,19 @@ fun FeedDetailScreen(
                     }
                 } else {
                     items(
-                        items = replies,
+                        items = orderedReplies,
                         key = { it.id }
                     ) { reply ->
                         val parentReply = reply.parentReplyId?.let { repliesById[it] }
+                        val parentDisplayName = parentReply?.let { parent ->
+                            feedAuthorDisplayName(
+                                parent.authorType,
+                                parent.authorId,
+                                parent.authorName,
+                                botMap,
+                                userMap
+                            )
+                        }
                         val isReplyAuthor = reply.authorType == "user" &&
                             reply.authorId == currentUserId
                         val canDeleteReply = isReplyAuthor || isAdmin
@@ -386,7 +422,7 @@ fun FeedDetailScreen(
                                 ?: replyLiveUser?.avatarUrl
                                 ?: reply.authorAvatarUrl,
                             online = replyLiveBot?.online ?: replyLiveUser?.online ?: false,
-                            parentReply = parentReply,
+                            parentDisplayName = parentDisplayName,
                             canDelete = canDeleteReply,
                             selected = selected,
                             onClick = { replyTarget = reply },
@@ -504,6 +540,7 @@ fun FeedDetailScreen(
 @Composable
 private fun PostDetailCard(
     post: FeedPostEntity,
+    replyCount: Int,
     authorName: String,
     authorAvatar: String?,
     authorOnline: Boolean,
@@ -624,7 +661,7 @@ private fun PostDetailCard(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = post.replyCount.toString(),
+                        text = replyCount.toString(),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -656,7 +693,7 @@ private fun FeedReplyRow(
     displayName: String,
     avatarUrl: String?,
     online: Boolean,
-    parentReply: FeedReplyEntity?,
+    parentDisplayName: String?,
     canDelete: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
@@ -701,7 +738,7 @@ private fun FeedReplyRow(
                         if (isChild) {
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                text = "回复 @${parentReply?.authorName?.ifBlank { "朋友" } ?: "朋友"}",
+                                text = "回复 @${parentDisplayName ?: "朋友"}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,

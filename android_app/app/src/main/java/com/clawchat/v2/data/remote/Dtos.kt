@@ -50,7 +50,8 @@ data class UserProfile(
     val bio: String = "",
     val role: String = "user",
     val online: Boolean = false,
-    val avatarUrl: String? = null
+    val avatarUrl: String? = null,
+    val timezone: String = ""
 )
 
 @Serializable
@@ -62,7 +63,8 @@ data class BotProfile(
     val bio: String = "",
     val enabled: Boolean = true,
     val online: Boolean = false,
-    val avatarUrl: String? = null
+    val avatarUrl: String? = null,
+    val profileSource: String = "config"
 )
 
 @Serializable
@@ -224,12 +226,51 @@ data class CreateBotResponse(
 data class UpdateProfileRequest(
     val displayName: String? = null,
     val bio: String? = null,
-    val avatarUploadId: String? = null
+    val avatarUploadId: String? = null,
+    val timezone: String? = null
+)
+
+@Serializable
+data class UpdateMeRequest(
+    val displayName: String? = null,
+    val bio: String? = null,
+    val avatarUploadId: String? = null,
+    val timezone: String? = null
 )
 
 @Serializable
 data class UpdateAvatarRequest(
     val avatarUploadId: String
+)
+
+@Serializable
+data class AdminUpdateBotRequest(
+    val displayName: String? = null,
+    val bio: String? = null,
+    val avatarUploadId: String? = null
+)
+
+@Serializable
+data class SlashCommandRequest(
+    val command: String,
+    val targetBotId: String? = null
+)
+
+@Serializable
+data class SlashCommandReceipt(
+    val ok: Boolean = false,
+    val ephemeral: Boolean = true,
+    val botId: String = "",
+    val botAccountId: String = "",
+    val botDisplayName: String = "",
+    val command: String = "",
+    val title: String = "",
+    val message: String = "",
+    val requiresConfirmation: Boolean = false,
+    val confirmCommand: String? = null,
+    val confirmToken: String? = null,
+    val expiresInSeconds: Int = 0,
+    val data: JsonElement? = null
 )
 
 @Serializable
@@ -366,6 +407,126 @@ data class DeleteFeedReplyResponse(
 )
 
 // ---------------------------------------------------------------------------
+// Runtime configuration / admin LLM DTOs
+// ---------------------------------------------------------------------------
+@Serializable
+data class ProviderConfigView(
+    val baseUrl: String = "",
+    val defaultModel: String = "",
+    val apiKeyConfigured: Boolean = false,
+    val apiKeyMasked: String? = null
+)
+
+@Serializable
+data class LlmConfigView(
+    val provider: String = "",
+    val baseUrl: String = "",
+    val model: String = "",
+    val triageModel: String = "",
+    val contextWindowTokens: Int? = null,
+    val highWatermarkRatio: Double? = null,
+    val lowWatermarkRatio: Double? = null,
+    val maxToolIterations: Int? = null,
+    val apiKeyConfigured: Boolean = false,
+    val apiKeyMasked: String? = null
+)
+
+@Serializable
+data class SocialDriveView(
+    val groupReplyThreshold: Int = 0,
+    val feedReplyThreshold: Int = 0,
+    val turnContinuationDrive: Int = 0,
+    val proactiveFeedPostDrive: Int = 0,
+    val proactiveDmDrive: Int = 0
+)
+
+@Serializable
+data class HeartbeatConfigView(
+    val enabled: Boolean = false,
+    val minIntervalMinutes: Int = 60,
+    val maxIntervalMinutes: Int = 240,
+    val quietHoursStart: String = "",
+    val quietHoursEnd: String = "",
+    val maxDailyProactivePosts: Int = 0,
+    val maxDailyProactiveDms: Int = 0
+)
+
+@Serializable
+data class RuntimeBotConfigView(
+    val id: String = "",
+    val accountId: String = "",
+    val displayName: String = "",
+    val enableShell: Boolean = false,
+    val useCustomLlm: Boolean = false,
+    val resolvedLlm: LlmConfigView = LlmConfigView(),
+    val llmOverride: LlmConfigView = LlmConfigView(),
+    val social: SocialDriveView = SocialDriveView(),
+    val heartbeat: HeartbeatConfigView = HeartbeatConfigView()
+)
+
+@Serializable
+data class RuntimeConfigView(
+    val timezone: String = "",
+    val providers: Map<String, ProviderConfigView> = emptyMap(),
+    val defaultLlm: LlmConfigView = LlmConfigView(),
+    val bots: List<RuntimeBotConfigView> = emptyList()
+)
+
+@Serializable
+data class TestLlmResponse(
+    val ok: Boolean = false,
+    val latencyMs: Long = 0L,
+    val model: String = "",
+    val message: String = ""
+)
+
+@Serializable
+data class ProviderConfigUpdate(
+    val baseUrl: String? = null,
+    val defaultModel: String? = null,
+    val apiKey: String? = null
+)
+
+@Serializable
+data class LlmConfigUpdate(
+    val provider: String? = null,
+    val baseUrl: String? = null,
+    val apiKey: String? = null,
+    val model: String? = null,
+    val triageModel: String? = null,
+    val contextWindowTokens: Int? = null,
+    val highWatermarkRatio: Double? = null,
+    val lowWatermarkRatio: Double? = null,
+    val maxToolIterations: Int? = null
+)
+
+@Serializable
+data class UpdateGlobalRuntimeRequest(
+    val timezone: String? = null,
+    val providers: Map<String, ProviderConfigUpdate>? = null,
+    val defaultLlm: LlmConfigUpdate? = null
+)
+
+@Serializable
+data class UpdateBotRuntimeRequest(
+    val useCustomLlm: Boolean? = null,
+    val llmOverride: LlmConfigUpdate? = null,
+    val social: SocialDriveView? = null,
+    val heartbeat: HeartbeatConfigView? = null,
+    val enableShell: Boolean? = null,
+    val timezone: String? = null
+)
+
+@Serializable
+data class TestLlmRequest(
+    val provider: String? = null,
+    val baseUrl: String? = null,
+    val apiKey: String? = null,
+    val model: String? = null,
+    val fallbackBotId: String? = null
+)
+
+// ---------------------------------------------------------------------------
 // WebSocket frames
 // ---------------------------------------------------------------------------
 @Serializable
@@ -385,6 +546,7 @@ data class WsEvent(
     val token: String? = null,
     val userId: String? = null,
     val bot: BotProfile? = null,
+    val user: UserProfile? = null,
     val time: Long? = null,
     val message: Message? = null,
     val conversation: Conversation? = null,
@@ -405,3 +567,9 @@ data class WsEvent(
     val itemType: String? = null,
     val replyId: String? = null
 )
+
+@Serializable
+data class BotUpdated(val bot: BotProfile = BotProfile())
+
+@Serializable
+data class UserUpdated(val user: UserProfile = UserProfile())

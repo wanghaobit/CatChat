@@ -38,12 +38,12 @@ object OutboxState {
 
     fun previewText(message: MessageEntity): String {
         if (message.deletedOnServer) return "[消息已撤回]"
+        if (message.messageType == "file") return "[文件]"
+        if (message.messageType == "audio") return "[语音]"
         val text = message.text?.trim().orEmpty()
         return when {
             text.isNotEmpty() -> text
             message.messageType == "image" -> "[图片]"
-            message.messageType == "audio" -> "[语音]"
-            message.messageType == "file" -> "[文件]"
             else -> ""
         }
     }

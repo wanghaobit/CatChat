@@ -2,6 +2,8 @@ package com.clawchat.v2.ui.common
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -63,6 +66,8 @@ import coil.request.ImageRequest
 import com.clawchat.v2.AppContainer
 import com.clawchat.v2.ClawChatApp
 import com.clawchat.v2.data.remote.ConversationMember
+import com.clawchat.v2.data.remote.guessMimeType
+import com.clawchat.v2.data.repo.MediaFileNames
 import com.clawchat.v2.data.repo.MediaRepository
 import com.clawchat.v2.ui.theme.OnlineGreen
 import java.io.File
@@ -180,6 +185,75 @@ fun copyUriToTempImageFile(context: Context, uri: Uri): File? {
             null
         } else {
             target
+        }
+    } catch (_: Exception) {
+        runCatching { target.delete() }
+        null
+    }
+}
+
+data class PickedOutgoingFile(
+    val file: File,
+    val displayName: String,
+    val mimeType: String
+)
+
+fun queryDisplayName(context: Context, uri: Uri): String? {
+    val resolver = context.contentResolver
+    return runCatching {
+        resolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0) cursor.getString(index) else null
+        }
+    }.getOrNull()
+}
+
+fun copyUriToOutgoingFile(
+    context: Context,
+    uri: Uri,
+    prefix: String = "file"
+): PickedOutgoingFile? {
+    val resolver = context.contentResolver
+    val displayName = queryDisplayName(context, uri)
+        ?.takeIf { it.isNotBlank() }
+        ?: "attachment_${System.currentTimeMillis()}"
+    val mime = runCatching { resolver.getType(uri) }.getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: guessMimeType(displayName)
+    val baseName = MediaFileNames.sanitizeFilename(displayName)
+    val extension = MediaFileNames.extensionOf(baseName)
+    val finalName = if (extension.isNotBlank()) {
+        baseName
+    } else {
+        val ext = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(mime)
+            ?.takeIf { it.isNotBlank() }
+        if (ext != null) "$baseName.$ext" else baseName
+    }
+    val dir = File(context.cacheDir, "outgoing")
+    if (!dir.exists() && !dir.mkdirs()) return null
+    val target = File(dir, "${prefix}_${UUID.randomUUID()}_$finalName")
+    return try {
+        val input = resolver.openInputStream(uri) ?: return null
+        input.use { source ->
+            target.outputStream().use { sink -> source.copyTo(sink) }
+        }
+        if (target.length() <= 0L) {
+            target.delete()
+            null
+        } else {
+            PickedOutgoingFile(
+                file = target,
+                displayName = finalName,
+                mimeType = mime
+            )
         }
     } catch (_: Exception) {
         runCatching { target.delete() }
@@ -481,7 +555,8 @@ fun FullscreenImageViewerDialog(
     imageUrlOrLocalPath: String,
     filename: String?,
     mediaRepository: MediaRepository,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onLocate: (() -> Unit)? = null
 ) {
     val container = currentAppContainer()
     val context = LocalContext.current
@@ -568,44 +643,68 @@ fun FullscreenImageViewerDialog(
                 )
             }
 
-            Button(
-                onClick = {
-                    if (saving) return@Button
-                    saving = true
-                    scope.launch {
-                        val saved = withContext(Dispatchers.IO) {
-                            mediaRepository.saveImageToGallery(imageUrlOrLocalPath, filename)
-                        }
-                        saving = false
-                        if (saved != null) {
-                            showToast(context, "已保存到相册 Pictures/ClawChat")
-                        } else {
-                            showToast(context, "保存失败，请稍后重试")
-                        }
-                    }
-                },
-                enabled = !saving,
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(bottom = 28.dp)
+                    .padding(bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (saving) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("保存中…")
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text("保存到相册")
+                if (onLocate != null) {
+                    Button(
+                        onClick = onLocate
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("定位到聊天")
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (saving) return@Button
+                        saving = true
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                mediaRepository.saveImageToGallery(
+                                    imageUrlOrLocalPath,
+                                    filename
+                                )
+                            }
+                            saving = false
+                            if (saved != null) {
+                                showToast(
+                                    context,
+                                    "已保存到相册 Pictures/CatChat"
+                                )
+                            } else {
+                                showToast(context, "保存失败，请稍后重试")
+                            }
+                        }
+                    },
+                    enabled = !saving
+                ) {
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存中…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存到相册")
+                    }
                 }
             }
 

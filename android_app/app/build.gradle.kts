@@ -12,11 +12,11 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
-        applicationId = "com.clawchat.v2"
+        applicationId = "com.catchat.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "2.0.0"
+        versionCode = 2
+        versionName = "2.1.0"
 
         val defaultServerUrl = (project.findProperty("clawchat.defaultServerUrl") as String?)
             ?.trim()

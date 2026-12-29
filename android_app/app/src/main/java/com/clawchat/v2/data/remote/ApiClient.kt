@@ -5,6 +5,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -139,10 +145,16 @@ class ApiClient(
     suspend fun updateMe(
         displayName: String? = null,
         bio: String? = null,
-        avatarUploadId: String? = null
+        avatarUploadId: String? = null,
+        timezone: String? = null
     ): UserProfile {
         val payload = AppJson.encodeToString(
-            UpdateProfileRequest(displayName, bio, avatarUploadId)
+            UpdateMeRequest(
+                displayName = displayName,
+                bio = bio,
+                avatarUploadId = avatarUploadId,
+                timezone = timezone
+            )
         )
         return decode<UserEnvelope>(
             requestText("PUT", "/api/me", body = jsonBody(payload))
@@ -175,6 +187,20 @@ class ApiClient(
             requestText(
                 "PUT",
                 "/api/bots/$botId/avatar",
+                body = jsonBody(payload)
+            )
+        ).bot
+    }
+
+    suspend fun adminUpdateBot(
+        botId: String,
+        request: AdminUpdateBotRequest
+    ): BotProfile {
+        val payload = AppJson.encodeToString(request)
+        return decode<BotEnvelope>(
+            requestText(
+                "PATCH",
+                "/api/admin/bots/$botId",
                 body = jsonBody(payload)
             )
         ).bot
@@ -267,8 +293,10 @@ class ApiClient(
         after: Long? = null,
         afterId: String? = null,
         before: Long? = null,
+        beforeId: String? = null,
         limit: Int? = null,
-        q: String? = null
+        q: String? = null,
+        type: String? = null
     ): MessagesEnvelope = decode(
         requestText(
             "GET",
@@ -277,11 +305,30 @@ class ApiClient(
                 "after" to after?.toString(),
                 "afterId" to afterId,
                 "before" to before?.toString(),
+                "beforeId" to beforeId,
                 "limit" to limit?.toString(),
-                "q" to q
+                "q" to q,
+                "type" to type
             )
         )
     )
+
+    suspend fun executeSlashCommand(
+        convId: String,
+        command: String,
+        targetBotId: String? = null
+    ): SlashCommandReceipt {
+        val payload = AppJson.encodeToString(
+            SlashCommandRequest(command = command, targetBotId = targetBotId)
+        )
+        return decode(
+            requestText(
+                "POST",
+                "/api/conversations/$convId/command",
+                body = jsonBody(payload)
+            )
+        )
+    }
 
     suspend fun sendMessage(
         conversationId: String,
@@ -342,6 +389,18 @@ class ApiClient(
             body = body
         )
         return decode<UploadEnvelope>(text).upload
+    }
+
+    suspend fun uploadMedia(
+        kind: String,
+        filename: String,
+        bytes: ByteArray,
+        contentType: String? = null
+    ): Attachment {
+        require(kind in setOf("image", "file", "audio")) {
+            "kind 必须为 image、file 或 audio"
+        }
+        return upload(kind, filename, bytes, contentType)
     }
 
     suspend fun downloadMedia(uploadId: String): ByteArray =
@@ -423,6 +482,156 @@ class ApiClient(
 
     suspend fun deleteFeedReply(replyId: String): DeleteFeedReplyResponse =
         decode(requestText("DELETE", "/api/feed/replies/$replyId"))
+
+    // ------------------------------------------------------------------
+    // Admin runtime configuration proxy
+    // ------------------------------------------------------------------
+    suspend fun getRuntimeConfig(): RuntimeConfigView =
+        decode(requestText("GET", "/api/admin/runtime/config"))
+
+    private fun payloadBody(payload: Any?): RequestBody {
+        val encoded = when (payload) {
+            null -> "{}"
+            is JsonElement -> AppJson.encodeToString(JsonElement.serializer(), payload)
+            is UpdateGlobalRuntimeRequest ->
+                AppJson.encodeToString(payload)
+            is UpdateBotRuntimeRequest ->
+                AppJson.encodeToString(payload)
+            is TestLlmRequest ->
+                AppJson.encodeToString(payload)
+            is Map<*, *> -> {
+                val obj = buildJsonObject {
+                    for ((key, value) in payload) {
+                        if (key == null) continue
+                        put(key.toString(), toJsonElement(value))
+                    }
+                }
+                AppJson.encodeToString(JsonElement.serializer(), obj)
+            }
+            else -> throw IllegalArgumentException("不支持的请求负载类型")
+        }
+        return jsonBody(encoded)
+    }
+
+    suspend fun updateRuntimeGlobal(
+        payload: UpdateGlobalRuntimeRequest
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/global",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun updateRuntimeGlobal(
+        payload: Map<String, Any?>
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/global",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun updateRuntimeGlobal(
+        payload: JsonElement
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/global",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun updateRuntimeBot(
+        botAccountId: String,
+        payload: UpdateBotRuntimeRequest
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/bots/$botAccountId",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun updateRuntimeBot(
+        botAccountId: String,
+        payload: Map<String, Any?>
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/bots/$botAccountId",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun updateRuntimeBot(
+        botAccountId: String,
+        payload: JsonElement
+    ): RuntimeConfigView {
+        return decode(
+            requestText(
+                "PUT",
+                "/api/admin/runtime/bots/$botAccountId",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun testRuntimeLlm(payload: TestLlmRequest): TestLlmResponse {
+        return decode(
+            requestText(
+                "POST",
+                "/api/admin/runtime/llm/test",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun testRuntimeLlm(payload: Map<String, Any?>): TestLlmResponse {
+        return decode(
+            requestText(
+                "POST",
+                "/api/admin/runtime/llm/test",
+                body = payloadBody(payload)
+            )
+        )
+    }
+
+    suspend fun testRuntimeLlm(payload: JsonElement): TestLlmResponse {
+        return decode(
+            requestText(
+                "POST",
+                "/api/admin/runtime/llm/test",
+                body = payloadBody(payload)
+            )
+        )
+    }
+}
+
+private fun toJsonElement(value: Any?): JsonElement = when (value) {
+    null -> JsonNull
+    is JsonElement -> value
+    is String -> JsonPrimitive(value)
+    is Number -> JsonPrimitive(value)
+    is Boolean -> JsonPrimitive(value)
+    is Map<*, *> -> JsonObject(
+        value.entries
+            .filter { it.key != null }
+            .associate { it.key.toString() to toJsonElement(it.value) }
+    )
+    is Iterable<*> -> JsonArray(value.map { toJsonElement(it) })
+    else -> JsonPrimitive(value.toString())
 }
 
 fun guessMimeType(filename: String): String {

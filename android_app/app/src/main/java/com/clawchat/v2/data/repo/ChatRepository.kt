@@ -11,6 +11,7 @@ import com.clawchat.v2.data.remote.Attachment
 import com.clawchat.v2.data.remote.BotProfile
 import com.clawchat.v2.data.remote.ConnectionState
 import com.clawchat.v2.data.remote.Conversation
+import com.clawchat.v2.data.remote.ConversationMember
 import com.clawchat.v2.data.remote.ConversationSettings
 import com.clawchat.v2.data.remote.CreateConversationRequest
 import com.clawchat.v2.data.remote.Message
@@ -45,18 +46,20 @@ class ChatRepository(
     private val prefs: SessionPrefs,
     private val realtimeClient: RealtimeClient,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val cacheDir: File? = null
+    private val cacheDir: File? = null,
+    private val notificationDispatcher: ((MessageEntity, String?) -> Unit)? = null,
+    private val isAppInForeground: () -> Boolean = { true }
 ) {
     companion object {
         /** Pure preview policy for conversation-list `lastMessage` sync. */
         fun previewMessage(message: Message): String {
             if (message.deleted) return "[消息已撤回]"
+            if (message.type == "file") return "[文件]"
+            if (message.type == "audio") return "[语音]"
             val text = message.text?.trim().orEmpty()
             return when {
                 text.isNotEmpty() -> text
                 message.type == "image" -> "[图片]"
-                message.type == "audio" -> "[语音]"
-                message.type == "file" -> "[文件]"
                 else -> ""
             }
         }
@@ -81,6 +84,12 @@ class ChatRepository(
 
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         chatDao.observeMessages(conversationId)
+
+    fun observeMessagesByType(
+        conversationId: String,
+        messageType: String
+    ): Flow<List<MessageEntity>> =
+        chatDao.observeMessagesByType(conversationId, messageType)
 
     fun start() {
         if (started) return
@@ -149,7 +158,95 @@ class ChatRepository(
                 val botId = event.botId ?: return
                 chatDao.updateBotOnline(botId, event.online ?: false)
             }
+            "bot.updated" -> event.bot?.let { handleBotUpdated(it) }
+            "user.updated" -> event.user?.let { handleUserUpdated(it) }
             "message.updated" -> event.message?.let { mergeIncomingMessage(it, true) }
+        }
+    }
+
+    private suspend fun handleBotUpdated(bot: BotProfile) {
+        if (bot.id.isBlank()) return
+        chatDao.upsertBot(botToEntity(bot))
+        updateProfilesInCachedViews(
+            senderType = "bot",
+            profileId = bot.id,
+            displayName = bot.displayName,
+            bio = bot.bio,
+            avatarUrl = bot.avatarUrl,
+            online = bot.online
+        )
+    }
+
+    private suspend fun handleUserUpdated(user: UserProfile) {
+        if (user.id.isBlank()) return
+        chatDao.upsertUser(userToEntity(user))
+        if (prefs.currentUser()?.id == user.id) {
+            prefs.saveUser(user)
+        }
+        updateProfilesInCachedViews(
+            senderType = "user",
+            profileId = user.id,
+            displayName = user.displayName,
+            bio = user.bio,
+            avatarUrl = user.avatarUrl,
+            online = user.online
+        )
+    }
+
+    private suspend fun updateProfilesInCachedViews(
+        senderType: String,
+        profileId: String,
+        displayName: String,
+        bio: String,
+        avatarUrl: String?,
+        online: Boolean
+    ) {
+        chatDao.updateMessageSender(
+            senderType = senderType,
+            senderId = profileId,
+            displayName = displayName,
+            avatarUrl = avatarUrl
+        )
+        val conversations = runCatching { chatDao.getAllConversations() }
+            .getOrDefault(emptyList())
+        for (conversation in conversations) {
+            if (conversation.type != "direct") continue
+            val members = runCatching {
+                AppJson.decodeFromString<List<ConversationMember>>(
+                    conversation.membersJson
+                )
+            }.getOrDefault(emptyList())
+            if (members.isEmpty()) continue
+            var matched = false
+            val updatedMembers = members.map { member ->
+                if (
+                    member.type == senderType &&
+                    member.profile.id == profileId
+                ) {
+                    matched = true
+                    member.copy(
+                        profile = member.profile.copy(
+                            displayName = displayName.ifBlank {
+                                member.profile.displayName
+                            },
+                            bio = bio,
+                            avatarUrl = avatarUrl,
+                            online = online
+                        )
+                    )
+                } else {
+                    member
+                }
+            }
+            if (!matched) continue
+            val updatedTitle = displayName.takeIf { it.isNotBlank() }
+                ?: conversation.title
+            chatDao.upsertConversation(
+                conversation.copy(
+                    title = updatedTitle,
+                    membersJson = AppJson.encodeToString(updatedMembers)
+                )
+            )
         }
     }
 
@@ -315,6 +412,49 @@ class ChatRepository(
                 merged.createdAt
             )
         }
+        if (existing == null && incrementUnreadIfNew && !merged.deletedOnServer) {
+            val me = currentUser()
+            val fromOther = !(
+                merged.senderType == "user" &&
+                    !me?.id.isNullOrBlank() &&
+                    merged.senderId == me?.id
+            )
+            if (
+                fromOther &&
+                prefs.notificationsEnabled &&
+                (
+                    !isAppInForeground() ||
+                        merged.conversationId !in activeConversations
+                )
+            ) {
+                notificationDispatcher?.invoke(
+                    merged,
+                    notificationTitleFor(conversation, merged)
+                )
+            }
+        }
+    }
+
+    private fun notificationTitleFor(
+        conversation: ConversationEntity?,
+        message: MessageEntity
+    ): String? {
+        if (conversation == null) return null
+        if (conversation.type == "group") {
+            return conversation.title?.takeIf { it.isNotBlank() }
+        }
+        val members = runCatching {
+            AppJson.decodeFromString<List<ConversationMember>>(
+                conversation.membersJson
+            )
+        }.getOrDefault(emptyList())
+        val currentUserId = currentUser()?.id
+        val other = members.firstOrNull {
+            !(it.type == "user" && it.profile.id == currentUserId)
+        } ?: members.firstOrNull()
+        return other?.profile?.displayName?.takeIf { it.isNotBlank() }
+            ?: conversation.title?.takeIf { it.isNotBlank() }
+            ?: message.senderName.takeIf { it.isNotBlank() }
     }
 
     // ------------------------------------------------------------------
@@ -516,6 +656,101 @@ class ChatRepository(
         return entity.id
     }
 
+    suspend fun sendFileMessage(
+        conversationId: String,
+        tempFile: File,
+        fileName: String,
+        mimeType: String
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val safeName = fileName.ifBlank { tempFile.name }
+        val safeMime = mimeType.ifBlank { guessMimeType(safeName) }
+        val attachment = Attachment(
+            id = "",
+            kind = "file",
+            filename = safeName,
+            mimeType = safeMime,
+            sizeBytes = tempFile.length(),
+            url = ""
+        )
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "file",
+            text = null,
+            attachmentJson = AppJson.encodeToString(
+                Attachment.serializer(),
+                attachment
+            ),
+            localMediaPath = tempFile.absolutePath,
+            replyToId = null,
+            mentionedBotIdsJson = "[]",
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, "[文件]", now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
+    suspend fun sendAudioMessage(
+        conversationId: String,
+        tempFile: File,
+        durationMs: Long
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val attachment = Attachment(
+            id = "",
+            kind = "audio",
+            filename = tempFile.name,
+            mimeType = guessMimeType(tempFile.name).takeIf {
+                it.startsWith("audio/")
+            } ?: "audio/mp4",
+            sizeBytes = tempFile.length(),
+            url = ""
+        )
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "audio",
+            text = durationMs.coerceAtLeast(0L).toString(),
+            attachmentJson = AppJson.encodeToString(
+                Attachment.serializer(),
+                attachment
+            ),
+            localMediaPath = tempFile.absolutePath,
+            replyToId = null,
+            mentionedBotIdsJson = "[]",
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, "[语音]", now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
     private suspend fun deliverMessage(localId: String) {
         var local = chatDao.getMessage(localId) ?: return
         val nonce = OutboxState.ensureClientNonce(local.clientNonce)
@@ -533,32 +768,47 @@ class ChatRepository(
                 mentionedBotIds = mentioned,
                 clientNonce = nonce
             )
-            val request = if (local.messageType == "image" && !local.localMediaPath.isNullOrBlank()) {
+            val localAttachment = local.attachmentJson?.let {
+                runCatching {
+                    AppJson.decodeFromString<Attachment>(it)
+                }.getOrNull()
+            }
+            val request = if (
+                local.messageType in setOf("image", "file", "audio") &&
+                !local.localMediaPath.isNullOrBlank()
+            ) {
                 val file = File(local.localMediaPath!!)
+                val uploadKind = local.messageType
+                val uploadName = localAttachment?.filename
+                    ?.takeIf { it.isNotBlank() }
+                    ?: file.name
+                val uploadMime = localAttachment?.mimeType
+                    ?.takeIf { it.isNotBlank() }
+                    ?: guessMimeType(uploadName)
                 val attachment = apiClient.upload(
-                    kind = "image",
-                    filename = file.name,
+                    kind = uploadKind,
+                    filename = uploadName,
                     bytes = file.readBytes(),
-                    contentType = guessMimeType(file.name)
+                    contentType = uploadMime
                 )
-                outgoing.copy(type = "image", uploadId = attachment.id)
+                outgoing.copy(type = local.messageType, uploadId = attachment.id)
             } else {
                 outgoing
             }
             val serverMessage = apiClient.sendMessage(local.conversationId, request)
             mergeIncomingMessage(serverMessage, incrementUnreadIfNew = false)
-            cleanupSentOutgoingImage(local.id, nonce)
+            cleanupSentOutgoingMedia(local.id, nonce)
         } catch (_: Exception) {
             chatDao.updateSendStatus(local.id, OutboxState.FAILED)
         }
     }
 
     /**
-     * After the server confirms an image message, remove its temporary
+     * After the server confirms a media/file message, remove its temporary
      * `cacheDir/outgoing/` copy and forget the local path. Failed messages keep
      * both the path and file so the red retry button can re-upload them.
      */
-    private suspend fun cleanupSentOutgoingImage(localId: String, nonce: String) {
+    private suspend fun cleanupSentOutgoingMedia(localId: String, nonce: String) {
         val confirmed = chatDao.findByClientNonce(nonce) ?: chatDao.getMessage(localId)
         if (confirmed == null) return
         if (confirmed.sendStatus != OutboxState.SENT) return
@@ -622,6 +872,33 @@ class ChatRepository(
             results = chatDao.searchMessagesInConversation(conversationId, query)
         }
         return results
+    }
+
+    suspend fun clearLocalConversationHistory(conversationId: String) {
+        chatDao.clearLocalConversationHistory(conversationId)
+    }
+
+    /**
+     * Pulls cloud-filtered history (image/file/audio) for a conversation and
+     * merges it into Room. Returns whether the server reports older pages.
+     */
+    suspend fun syncTypedHistory(
+        conversationId: String,
+        type: String,
+        before: Long? = null,
+        beforeId: String? = null
+    ): Boolean {
+        val response = apiClient.getMessages(
+            conversationId = conversationId,
+            before = before,
+            beforeId = beforeId,
+            limit = 100,
+            type = type
+        )
+        for (message in response.messages) {
+            mergeIncomingMessage(message, incrementUnreadIfNew = false)
+        }
+        return response.hasMore
     }
 
     suspend fun searchMessagesGlobal(

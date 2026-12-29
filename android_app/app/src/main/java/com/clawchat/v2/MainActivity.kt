@@ -2,6 +2,7 @@
 
 package com.clawchat.v2
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -55,6 +56,8 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.clawchat.v2.data.remote.ConnectionState
+import com.clawchat.v2.ui.admin.AdminBotConfigScreen
+import com.clawchat.v2.ui.admin.AdminGlobalLlmScreen
 import com.clawchat.v2.ui.chats.ChatsScreen
 import com.clawchat.v2.ui.common.formatUnreadCount
 import com.clawchat.v2.ui.contacts.ContactsScreen
@@ -76,12 +79,15 @@ private object Routes {
     const val CHAT_SEARCH = "chatSearch/{conversationId}"
     const val GROUP_MANAGE = "groupManage/{conversationId}"
     const val FEED_DETAIL = "feedDetail/{postId}"
+    const val ADMIN_BOT = "adminBot/{botId}"
+    const val ADMIN_GLOBAL_LLM = "adminGlobalLlm"
     const val HIGHLIGHT_MESSAGE_ID = "highlightMessageId"
 
     fun room(conversationId: String): String = "room/$conversationId"
     fun chatSearch(conversationId: String): String = "chatSearch/$conversationId"
     fun groupManage(conversationId: String): String = "groupManage/$conversationId"
     fun feedDetail(postId: String): String = "feedDetail/$postId"
+    fun adminBot(botId: String): String = "adminBot/$botId"
 }
 
 class MainActivity : ComponentActivity() {
@@ -89,10 +95,33 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as ClawChatApp).container
+        handleNotificationIntent(intent, container)
+        if (container.prefs.isLoggedIn() && container.prefs.keepaliveEnabled) {
+            runCatching { CatChatConnectionService.start(this) }
+        }
         setContent {
             ClawChatTheme {
                 ClawChatAppRoot(container)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val container = (application as ClawChatApp).container
+        handleNotificationIntent(intent, container)
+    }
+
+    private fun handleNotificationIntent(
+        intent: Intent?,
+        container: AppContainer
+    ) {
+        val conversationId = intent?.getStringExtra(
+            CatChatNotificationHelper.EXTRA_CONVERSATION_ID
+        )
+        if (!conversationId.isNullOrBlank()) {
+            container.requestOpenConversation(conversationId)
         }
     }
 }
@@ -134,12 +163,22 @@ private fun MainShell(
     val totalUnread = conversations.sumOf { it.unreadCount }
     val connectionState by container.realtimeClient.connectionState.collectAsState()
 
+    val pendingConversationId by container.pendingConversationId.collectAsState()
+
     LaunchedEffect(Unit) {
         container.realtimeClient.connect()
         container.chatRepository.start()
         container.feedRepository.start()
         runCatching { container.chatRepository.syncAll() }
         runCatching { container.feedRepository.refreshFeed() }
+    }
+
+    LaunchedEffect(pendingConversationId) {
+        val conversationId = pendingConversationId
+        if (!conversationId.isNullOrBlank()) {
+            navController.navigate(Routes.room(conversationId))
+            container.requestOpenConversation(null)
+        }
     }
 
     val bannerText: String? = when (connectionState) {
@@ -275,7 +314,13 @@ private fun MainShell(
                         onOpenChat = { conversationId ->
                             navController.navigate(Routes.room(conversationId))
                         },
-                        onLogout = { onLoggedOut() }
+                        onLogout = { onLoggedOut() },
+                        onOpenAdminBot = { botId ->
+                            navController.navigate(Routes.adminBot(botId))
+                        },
+                        onOpenGlobalLlm = {
+                            navController.navigate(Routes.ADMIN_GLOBAL_LLM)
+                        }
                     )
                 }
                 composable(
@@ -374,6 +419,29 @@ private fun MainShell(
                         container = container,
                         onBack = { navController.popBackStack() },
                         onPublished = { navController.popBackStack() }
+                    )
+                }
+                composable(
+                    route = Routes.ADMIN_BOT,
+                    arguments = listOf(
+                        navArgument("botId") { type = NavType.StringType }
+                    )
+                ) { entry ->
+                    val botId = entry.arguments
+                        ?.getString("botId")
+                        .orEmpty()
+                    if (botId.isNotEmpty()) {
+                        AdminBotConfigScreen(
+                            container = container,
+                            botId = botId,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                }
+                composable(Routes.ADMIN_GLOBAL_LLM) {
+                    AdminGlobalLlmScreen(
+                        container = container,
+                        onBack = { navController.popBackStack() }
                     )
                 }
             }

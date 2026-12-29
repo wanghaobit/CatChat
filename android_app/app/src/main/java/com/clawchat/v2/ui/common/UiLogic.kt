@@ -2,12 +2,15 @@ package com.clawchat.v2.ui.common
 
 import com.clawchat.v2.data.local.BotEntity
 import com.clawchat.v2.data.local.ConversationEntity
+import com.clawchat.v2.data.local.FeedReplyEntity
 import com.clawchat.v2.data.local.MessageEntity
 import com.clawchat.v2.data.local.UserEntity
 import com.clawchat.v2.data.remote.AppJson
 import com.clawchat.v2.data.remote.Attachment
 import com.clawchat.v2.data.remote.ConversationMember
 import com.clawchat.v2.data.remote.ConversationSettings
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 import kotlinx.serialization.decodeFromString
 
@@ -293,3 +296,154 @@ fun formatByteSize(bytes: Long): String {
 
 fun formatUnreadCount(count: Int): String =
     if (count > 99) "99+" else count.coerceAtLeast(0).toString()
+
+/**
+ * Adaptive image thumbnail dimensions in dp. Missing/non-positive metadata
+ * falls back to 180x180; aspect ratio is clamped to 0.55..1.8 with width in
+ * 120..220dp and height in 100..260dp.
+ */
+fun computeImageThumbnailDp(width: Int?, height: Int?): Pair<Float, Float> {
+    if (width == null || height == null || width <= 0 || height <= 0) {
+        return 180f to 180f
+    }
+    val ratio = (width.toFloat() / height.toFloat()).coerceIn(0.55f, 1.8f)
+    var w = 180f
+    var h = 180f / ratio
+    if (w < 120f) {
+        w = 120f
+        h = w / ratio
+    } else if (w > 220f) {
+        w = 220f
+        h = w / ratio
+    }
+    if (h < 100f) {
+        h = 100f
+        w = h * ratio
+    } else if (h > 260f) {
+        h = 260f
+        w = h * ratio
+    }
+    return w.coerceIn(120f, 220f) to h.coerceIn(100f, 260f)
+}
+
+private fun compareReplyOrder(
+    first: FeedReplyEntity,
+    second: FeedReplyEntity
+): Int {
+    val byTime = first.createdAt.compareTo(second.createdAt)
+    return if (byTime != 0) byTime else first.id.compareTo(second.id)
+}
+
+/**
+ * Flattens a feed comment tree into roots (sorted by createdAt/id) each
+ * immediately followed by all descendants belonging to that root.
+ * Orphan children become roots; cycles are broken deterministically.
+ */
+fun orderThreadedReplies(
+    replies: List<FeedReplyEntity>
+): List<FeedReplyEntity> {
+    if (replies.isEmpty()) return emptyList()
+    val byId = replies.associateBy { it.id }
+    val rootIdByReplyId = HashMap<String, String>(replies.size)
+    for (reply in replies) {
+        val visited = LinkedHashSet<String>()
+        var current = reply
+        while (true) {
+            if (!visited.add(current.id)) {
+                val cycleRoot = visited
+                    .mapNotNull { byId[it] }
+                    .minWithOrNull(
+                        Comparator { a, b -> compareReplyOrder(a, b) }
+                    )
+                rootIdByReplyId[reply.id] = cycleRoot?.id ?: reply.id
+                break
+            }
+            val parentId = current.parentReplyId
+            if (parentId.isNullOrBlank()) {
+                rootIdByReplyId[reply.id] = current.id
+                break
+            }
+            val parent = byId[parentId]
+            if (parent == null) {
+                rootIdByReplyId[reply.id] = current.id
+                break
+            }
+            current = parent
+        }
+    }
+    val roots = replies
+        .filter { it.id == rootIdByReplyId[it.id] }
+        .sortedWith { a, b -> compareReplyOrder(a, b) }
+    val childrenByRoot = HashMap<String, MutableList<FeedReplyEntity>>()
+    for (reply in replies) {
+        val rootId = rootIdByReplyId[reply.id] ?: reply.id
+        if (rootId == reply.id && reply.id in roots.map { it.id }) {
+            continue
+        }
+        childrenByRoot.getOrPut(rootId) { mutableListOf() }.add(reply)
+    }
+    val result = ArrayList<FeedReplyEntity>(replies.size)
+    for (root in roots) {
+        result.add(root)
+        val children = childrenByRoot[root.id].orEmpty()
+            .sortedWith { a, b -> compareReplyOrder(a, b) }
+        result.addAll(children)
+    }
+    // Append any unvisited replies (defensive fallback for malformed data).
+    if (result.size < replies.size) {
+        val seen = result.map { it.id }.toHashSet()
+        result.addAll(
+            replies.filterNot { it.id in seen }
+                .sortedWith { a, b -> compareReplyOrder(a, b) }
+        )
+    }
+    return result
+}
+
+fun formatDateGroupLabel(
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String {
+    if (epochMs <= 0L) return "未知时间"
+    val zone = ZoneId.systemDefault()
+    val date = Instant.ofEpochMilli(epochMs).atZone(zone).toLocalDate()
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    return when {
+        date == today -> "今天"
+        date == today.minusDays(1) -> "昨天"
+        else -> "${date.year}年${date.monthValue}月"
+    }
+}
+
+fun formatDateGroupTitle(
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatDateGroupLabel(epochMs, nowMs)
+
+fun dateGroupLabel(
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatDateGroupLabel(epochMs, nowMs)
+
+fun groupMessagesByDate(
+    messages: List<MessageEntity>,
+    nowMs: Long = System.currentTimeMillis()
+): List<Pair<String, List<MessageEntity>>> {
+    val grouped = LinkedHashMap<String, MutableList<MessageEntity>>()
+    for (message in messages) {
+        val label = formatDateGroupLabel(message.createdAt, nowMs)
+        grouped.getOrPut(label) { mutableListOf() }.add(message)
+    }
+    return grouped.map { it.key to it.value.toList() }
+}
+
+val SLASH_COMMAND_SUGGESTIONS = listOf(
+    "/help",
+    "/status",
+    "/model",
+    "/compact",
+    "/skills",
+    "/jobs",
+    "/reminders",
+    "/reset"
+)

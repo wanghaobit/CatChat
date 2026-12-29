@@ -63,12 +63,14 @@ class AuthRepository(
     suspend fun updateProfile(
         displayName: String? = null,
         bio: String? = null,
-        avatarUploadId: String? = null
+        avatarUploadId: String? = null,
+        timezone: String? = null
     ): UserProfile {
         val user = apiClient.updateMe(
             displayName = displayName,
             bio = bio,
-            avatarUploadId = avatarUploadId
+            avatarUploadId = avatarUploadId,
+            timezone = timezone
         )
         prefs.saveUser(user)
         return user

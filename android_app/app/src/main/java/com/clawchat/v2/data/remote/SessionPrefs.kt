@@ -125,6 +125,18 @@ class SessionPrefs(context: Context) : SessionStore {
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
 
+    var notificationsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, value).apply()
+        }
+
+    var keepaliveEnabled: Boolean
+        get() = prefs.getBoolean(KEY_KEEPALIVE_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_KEEPALIVE_ENABLED, value).apply()
+        }
+
     fun webSocketUrl(): String = ServerUrls.webSocketUrl(serverUrl)
 
     fun resolveUrl(pathOrUrl: String): String =
@@ -135,6 +147,8 @@ class SessionPrefs(context: Context) : SessionStore {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_ACCESS_TOKEN = "access_token"
         private const val KEY_CURRENT_USER = "current_user_json"
+        private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
+        private const val KEY_KEEPALIVE_ENABLED = "keepalive_enabled"
 
         fun normalizeServerUrl(raw: String?): String = ServerUrls.normalize(raw)
 

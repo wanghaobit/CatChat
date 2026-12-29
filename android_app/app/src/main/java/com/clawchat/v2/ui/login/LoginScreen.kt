@@ -168,13 +168,13 @@ fun LoginScreen(
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "ClawChat",
+                text = "CatChat",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "和朋友们在一起",
+                text = "CatChat · 和朋友们在一起",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

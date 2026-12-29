@@ -1,10 +1,14 @@
 @file:OptIn(
     androidx.compose.material3.ExperimentalMaterial3Api::class,
-    androidx.compose.foundation.ExperimentalFoundationApi::class
+    androidx.compose.foundation.ExperimentalFoundationApi::class,
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class
 )
 
 package com.clawchat.v2.ui.contacts
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,19 +30,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -46,6 +57,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -68,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.clawchat.v2.AppContainer
+import com.clawchat.v2.CatChatConnectionService
 import com.clawchat.v2.data.remote.ConnectionState
 import com.clawchat.v2.data.remote.UserProfile
 import com.clawchat.v2.data.repo.MediaFileNames
@@ -83,6 +96,18 @@ import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private val COMMON_TIMEZONES = listOf(
+    "" to "跟随系统",
+    "Asia/Shanghai" to "Asia/Shanghai",
+    "Asia/Tokyo" to "Asia/Tokyo",
+    "Asia/Hong_Kong" to "Asia/Hong_Kong",
+    "Asia/Singapore" to "Asia/Singapore",
+    "Europe/London" to "Europe/London",
+    "America/New_York" to "America/New_York",
+    "America/Los_Angeles" to "America/Los_Angeles",
+    "UTC" to "UTC"
+)
 
 private suspend fun readPickedImage(
     context: android.content.Context,
@@ -101,7 +126,9 @@ private suspend fun readPickedImage(
 fun ContactsScreen(
     container: AppContainer,
     onOpenChat: (String) -> Unit,
-    onLogout: () -> Unit
+    onLogout: () -> Unit,
+    onOpenAdminBot: (String) -> Unit = {},
+    onOpenGlobalLlm: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -116,6 +143,13 @@ fun ContactsScreen(
     var showEditProfile by remember { mutableStateOf(false) }
     var displayNameDraft by remember { mutableStateOf("") }
     var bioDraft by remember { mutableStateOf("") }
+    var timezoneDraft by remember { mutableStateOf("") }
+    var notificationsEnabled by remember {
+        mutableStateOf(container.prefs.notificationsEnabled)
+    }
+    var keepaliveEnabled by remember {
+        mutableStateOf(container.prefs.keepaliveEnabled)
+    }
     var savingProfile by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var loggingOut by remember { mutableStateOf(false) }
@@ -144,6 +178,54 @@ fun ContactsScreen(
                 me = refreshed
                 refreshCacheSize()
             }
+    }
+
+    LaunchedEffect(users) {
+        container.prefs.currentUser()?.let { stored ->
+            if (me == null || stored.id == me?.id) {
+                me = stored
+            }
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notificationsEnabled = granted
+        container.prefs.notificationsEnabled = granted
+        if (!granted) {
+            showToast(context, "未授予通知权限，无法在后台提醒新消息")
+        }
+    }
+
+    fun toggleNotifications(enabled: Boolean) {
+        if (!enabled) {
+            notificationsEnabled = false
+            container.prefs.notificationsEnabled = false
+            return
+        }
+        if (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        } else {
+            notificationsEnabled = true
+            container.prefs.notificationsEnabled = true
+        }
+    }
+
+    fun toggleKeepalive(enabled: Boolean) {
+        keepaliveEnabled = enabled
+        container.prefs.keepaliveEnabled = enabled
+        if (enabled) {
+            CatChatConnectionService.start(context)
+        } else {
+            CatChatConnectionService.stop(context)
+        }
     }
 
     val myAvatarLauncher = rememberLauncherForActivityResult(
@@ -370,6 +452,7 @@ fun ContactsScreen(
                                         onClick = {
                                             displayNameDraft = me?.displayName.orEmpty()
                                             bioDraft = me?.bio.orEmpty()
+                                            timezoneDraft = me?.timezone.orEmpty()
                                             showEditProfile = true
                                         },
                                         modifier = Modifier.size(32.dp)
@@ -392,7 +475,10 @@ fun ContactsScreen(
                                 )
                                 Spacer(Modifier.size(2.dp))
                                 Text(
-                                    text = "点击头像更换 · 当前账号 ${me?.username ?: ""}",
+                                    text = "时区：${
+                                        me?.timezone?.takeIf { it.isNotBlank() }
+                                            ?: "跟随系统"
+                                    } · 点击头像更换 · 当前账号 ${me?.username ?: ""}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -472,6 +558,95 @@ fun ContactsScreen(
                             }
                         }
                         Spacer(Modifier.size(10.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(Modifier.size(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Notifications,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "后台新消息通知",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "App 在后台或未打开会话时接收系统提醒",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = notificationsEnabled,
+                                onCheckedChange = { toggleNotifications(it) }
+                            )
+                        }
+                        Spacer(Modifier.size(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "后台常驻连接保活",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "低打扰前台服务，保持与 Bot 的实时连接",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = keepaliveEnabled,
+                                onCheckedChange = { toggleKeepalive(it) }
+                            )
+                        }
+                        if (me?.role == "admin") {
+                            Spacer(Modifier.size(10.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Spacer(Modifier.size(10.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenGlobalLlm() }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Tune,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "全局模型与提供商设置",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "管理员专属：全局时区、提供商池与默认 LLM",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "进入",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Spacer(Modifier.size(10.dp))
                         OutlinedButton(
                             onClick = { showLogoutConfirm = true },
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -535,9 +710,11 @@ fun ContactsScreen(
                 ) { friend ->
                     ContactFriendRow(
                         friend = friend,
+                        isAdmin = me?.role == "admin",
                         opening = openingFriendKey == friendKey(friend),
                         updatingAvatar = updatingBotAvatarId == friend.id,
                         onClick = { openDirectChat(friend) },
+                        onEditBot = { onOpenAdminBot(friend.id) },
                         onPickAvatar = {
                             if (friend.type == "bot" && updatingBotAvatarId == null) {
                                 pendingBotAvatar = friend
@@ -559,7 +736,10 @@ fun ContactsScreen(
             onDismissRequest = { if (!savingProfile) showEditProfile = false },
             title = { Text("编辑资料") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     OutlinedTextField(
                         value = displayNameDraft,
                         onValueChange = { displayNameDraft = it },
@@ -573,6 +753,31 @@ fun ContactsScreen(
                         label = { Text("个性签名") },
                         minLines = 2,
                         maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text(
+                        text = "个人时区",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        COMMON_TIMEZONES.forEach { (value, label) ->
+                            FilterChip(
+                                selected = timezoneDraft == value,
+                                onClick = { timezoneDraft = value },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = timezoneDraft,
+                        onValueChange = { timezoneDraft = it },
+                        label = { Text("IANA 时区（留空跟随系统）") },
+                        placeholder = { Text("例如 Asia/Shanghai 或 UTC") },
+                        singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -591,7 +796,8 @@ fun ContactsScreen(
                                     val updated: UserProfile = container.authRepository
                                         .updateProfile(
                                             displayName = name,
-                                            bio = bioDraft.trim()
+                                            bio = bioDraft.trim(),
+                                            timezone = timezoneDraft.trim()
                                         )
                                     me = updated
                                     showEditProfile = false
@@ -645,6 +851,8 @@ fun ContactsScreen(
                             loggingOut = true
                             scope.launch {
                                 try {
+                                    CatChatConnectionService.stop(context)
+                                    container.prefs.keepaliveEnabled = false
                                     container.authRepository.logout()
                                 } finally {
                                     loggingOut = false
@@ -680,9 +888,11 @@ fun ContactsScreen(
 @Composable
 private fun ContactFriendRow(
     friend: FriendItem,
+    isAdmin: Boolean,
     opening: Boolean,
     updatingAvatar: Boolean,
     onClick: () -> Unit,
+    onEditBot: () -> Unit,
     onPickAvatar: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -749,6 +959,18 @@ private fun ContactFriendRow(
                     strokeWidth = 2.dp
                 )
             } else if (friend.type == "bot") {
+                if (isAdmin) {
+                    IconButton(
+                        onClick = onEditBot,
+                        enabled = !updatingAvatar
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Edit,
+                            contentDescription = "管理 / 编辑 Bot",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
@@ -764,6 +986,15 @@ private fun ContactFriendRow(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false }
                     ) {
+                        if (isAdmin) {
+                            DropdownMenuItem(
+                                text = { Text("管理 / 编辑 Bot") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onEditBot()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("更换头像") },
                             onClick = {

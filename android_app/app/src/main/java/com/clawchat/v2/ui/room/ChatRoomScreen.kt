@@ -5,14 +5,19 @@
 
 package com.clawchat.v2.ui.room
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,17 +39,24 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -62,6 +74,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,13 +90,18 @@ import androidx.compose.ui.unit.dp
 import com.clawchat.v2.AppContainer
 import com.clawchat.v2.data.local.ConversationEntity
 import com.clawchat.v2.data.local.MessageEntity
+import com.clawchat.v2.data.remote.ApiException
+import com.clawchat.v2.data.remote.SlashCommandReceipt
 import com.clawchat.v2.data.repo.OutboxState
 import com.clawchat.v2.ui.common.AuthImage
 import com.clawchat.v2.ui.common.FriendRow
 import com.clawchat.v2.ui.common.FriendItem
 import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
+import com.clawchat.v2.ui.common.SLASH_COMMAND_SUGGESTIONS
 import com.clawchat.v2.ui.common.UserAvatar
 import com.clawchat.v2.ui.common.applyMentionSelection
+import com.clawchat.v2.ui.common.computeImageThumbnailDp
+import com.clawchat.v2.ui.common.copyUriToOutgoingFile
 import com.clawchat.v2.ui.common.copyUriToTempImageFile
 import com.clawchat.v2.ui.common.formatChatTime
 import com.clawchat.v2.ui.common.isOwnMessage
@@ -100,6 +118,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class SlashReceiptEntry(
+    val id: Long,
+    val receipt: SlashCommandReceipt,
+    val targetBotId: String?
+)
+
+private fun formatRecordingElapsed(elapsedMs: Long): String {
+    val seconds = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val minutes = seconds / 60L
+    val rem = seconds % 60L
+    return String.format(java.util.Locale.US, "%02d:%02d", minutes, rem)
+}
 
 @Composable
 fun ChatRoomScreen(
@@ -175,6 +206,17 @@ fun ChatRoomScreen(
     var showMentionPicker by remember(conversationId) { mutableStateOf(false) }
     var imageSending by remember { mutableStateOf(false) }
     var highlightedMessageKey by remember(conversationId) { mutableStateOf<String?>(null) }
+    var showAttachmentPanel by remember(conversationId) { mutableStateOf(false) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordingElapsedMs by remember { mutableStateOf(0L) }
+    var recordingStartedAt by remember { mutableStateOf(0L) }
+    val voiceRecorder = remember(conversationId) { VoiceRecorder(context) }
+    val receiptEntries = remember(conversationId) {
+        mutableStateListOf<SlashReceiptEntry>()
+    }
+    var receiptSeed by remember(conversationId) { mutableStateOf(0L) }
+    var pendingSlashCommand by remember { mutableStateOf<String?>(null) }
+    var showTargetBotPicker by remember { mutableStateOf(false) }
 
     val mentionCandidates = remember(members, currentUserId, isGroup) {
         if (!isGroup) {
@@ -215,6 +257,7 @@ fun ChatRoomScreen(
         onDispose {
             container.chatRepository.markConversationClosed(conversationId)
             container.chatRepository.clearTyping(conversationId)
+            voiceRecorder.cancel()
         }
     }
 
@@ -290,11 +333,183 @@ fun ChatRoomScreen(
         }
     }
 
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            showAttachmentPanel = false
+            replyTarget = null
+            mentionedBotIds = emptySet()
+            showMentionPicker = false
+            scope.launch {
+                val picked = withContext(Dispatchers.IO) {
+                    copyUriToOutgoingFile(context, uri, "file")
+                }
+                if (picked == null) {
+                    showToast(context, "读取文件失败")
+                } else {
+                    runCatching {
+                        container.chatRepository.sendFileMessage(
+                            conversationId = conversationId,
+                            tempFile = picked.file,
+                            fileName = picked.displayName,
+                            mimeType = picked.mimeType
+                        )
+                    }.onFailure {
+                        showToast(context, "发送文件失败")
+                        runCatching { picked.file.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    fun startRecording() {
+        if (isRecording) return
+        val file = voiceRecorder.start()
+        if (file == null) {
+            showToast(context, "无法开始录音，请检查麦克风权限")
+            return
+        }
+        recordingStartedAt = SystemClock.elapsedRealtime()
+        recordingElapsedMs = 0L
+        isRecording = true
+        showAttachmentPanel = false
+    }
+
+    val recordPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startRecording()
+        } else {
+            showToast(context, "需要麦克风权限才能录制语音")
+        }
+    }
+
+    fun stopRecording(cancel: Boolean) {
+        if (!isRecording) return
+        isRecording = false
+        val elapsed = if (recordingStartedAt > 0L) {
+            SystemClock.elapsedRealtime() - recordingStartedAt
+        } else {
+            recordingElapsedMs
+        }
+        recordingStartedAt = 0L
+        recordingElapsedMs = 0L
+        if (cancel) {
+            voiceRecorder.cancel()
+            return
+        }
+        val result = voiceRecorder.stop()
+        if (result == null) {
+            showToast(context, "录音失败，请重试")
+            return
+        }
+        val (file, duration) = result
+        if (duration < 1_000L && elapsed < 1_000L) {
+            runCatching { file.delete() }
+            showToast(context, "录音时间太短（至少 1 秒）")
+            return
+        }
+        scope.launch {
+            runCatching {
+                container.chatRepository.sendAudioMessage(
+                    conversationId = conversationId,
+                    tempFile = file,
+                    durationMs = duration
+                )
+            }.onFailure {
+                showToast(context, "发送语音失败")
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    fun toggleVoiceRecording() {
+        if (isRecording) return
+        if (
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startRecording()
+        } else {
+            recordPermissionLauncher.launch(
+                Manifest.permission.RECORD_AUDIO
+            )
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            val elapsed = if (recordingStartedAt > 0L) {
+                SystemClock.elapsedRealtime() - recordingStartedAt
+            } else {
+                0L
+            }
+            recordingElapsedMs = elapsed
+            if (elapsed >= 60_000L) {
+                stopRecording(cancel = false)
+                break
+            }
+            delay(200L)
+        }
+    }
+
+    fun appendReceipt(
+        receipt: SlashCommandReceipt,
+        targetBotId: String?
+    ) {
+        receiptSeed += 1L
+        receiptEntries.add(
+            SlashReceiptEntry(receiptSeed, receipt, targetBotId)
+        )
+        while (receiptEntries.size > 4) {
+            receiptEntries.removeAt(0)
+        }
+    }
+
+    fun runSlashCommand(command: String, targetBotId: String?) {
+        scope.launch {
+            try {
+                val receipt = container.apiClient.executeSlashCommand(
+                    convId = conversationId,
+                    command = command,
+                    targetBotId = targetBotId
+                )
+                appendReceipt(receipt, targetBotId)
+            } catch (error: Exception) {
+                if (
+                    error is ApiException &&
+                    error.statusCode == 400 &&
+                    error.code == "AMBIGUOUS_TARGET"
+                ) {
+                    pendingSlashCommand = command
+                    showTargetBotPicker = true
+                } else {
+                    val message = (error as? ApiException)?.message
+                        ?: error.message
+                        ?: "请稍后重试"
+                    showToast(context, "指令执行失败：$message")
+                }
+            }
+        }
+    }
+
     fun sendTextMessage() {
         val text = inputText.trim()
         if (text.isEmpty()) return
         if (conversation == null) {
             showToast(context, "会话加载中，请稍候")
+            return
+        }
+        if (text.startsWith("/")) {
+            inputText = ""
+            replyTarget = null
+            mentionedBotIds = emptySet()
+            showMentionPicker = false
+            showAttachmentPanel = false
+            runSlashCommand(text, null)
             return
         }
         val replyId = replyTarget?.let { it.serverId ?: it.id }
@@ -307,6 +522,7 @@ fun ChatRoomScreen(
         replyTarget = null
         mentionedBotIds = emptySet()
         showMentionPicker = false
+        showAttachmentPanel = false
         scope.launch {
             runCatching {
                 container.chatRepository.sendTextMessage(
@@ -363,7 +579,7 @@ fun ChatRoomScreen(
                     IconButton(onClick = onOpenSearch) {
                         Icon(
                             imageVector = Icons.Filled.Search,
-                            contentDescription = "搜索聊天记录"
+                            contentDescription = "聊天记录管理"
                         )
                     }
                     if (isGroup) {
@@ -408,6 +624,7 @@ fun ChatRoomScreen(
                     if (isGroup) showMentionPicker = !showMentionPicker
                 },
                 onPickImage = {
+                    showAttachmentPanel = false
                     if (!imageSending) {
                         imagePickerLauncher.launch(
                             PickVisualMediaRequest(
@@ -416,81 +633,197 @@ fun ChatRoomScreen(
                         )
                     }
                 },
+                onPickFile = {
+                    showAttachmentPanel = false
+                    filePickerLauncher.launch(arrayOf("*/*"))
+                },
                 imageSending = imageSending,
+                showAttachmentPanel = showAttachmentPanel,
+                onToggleAttachmentPanel = {
+                    if (!isRecording) {
+                        showAttachmentPanel = !showAttachmentPanel
+                    }
+                },
+                slashSuggestionsVisible = inputText.startsWith("/") &&
+                    !inputText.contains(' ') &&
+                    !inputText.contains('\n'),
+                onSlashSelected = { command ->
+                    inputText = when (command) {
+                        "/model", "/skills" -> "$command "
+                        else -> command
+                    }
+                    showMentionPicker = false
+                    showAttachmentPanel = false
+                },
+                isRecording = isRecording,
+                recordingElapsedMs = recordingElapsedMs,
+                onToggleVoice = { toggleVoiceRecording() },
+                onCancelRecording = { stopRecording(cancel = true) },
+                onSendRecording = { stopRecording(cancel = false) },
                 onSend = { sendTextMessage() }
             )
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            if (messages.isEmpty()) {
+            if (receiptEntries.isNotEmpty()) {
                 Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        text = "还没有消息",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "打个招呼，开始聊天吧",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
-                    )
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    itemsIndexed(
-                        items = messages,
-                        key = { _, message -> message.clientNonce ?: message.id }
-                    ) { index, message ->
-                        val mine = isOwnMessage(message, currentUserId)
-                        val previousCreatedAt = if (index > 0) {
-                            messages[index - 1].createdAt
-                        } else {
-                            null
-                        }
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            if (
-                                shouldShowTimeDivider(
-                                    previousCreatedAt = previousCreatedAt,
-                                    currentCreatedAt = message.createdAt
-                                )
-                            ) {
-                                ChatTimeDivider(createdAt = message.createdAt)
-                            }
-                            ChatMessageItem(
-                                message = message,
-                                isMine = mine,
-                                isGroup = isGroup,
-                                quotedMessage = message.replyToId?.let { lookup[it] },
-                                highlighted = highlightedMessageKey != null &&
-                                    highlightedMessageKey == (message.clientNonce ?: message.id),
-                                onLongPress = {
-                                    if (!message.deletedOnServer) {
-                                        selectedMessage = message
-                                    }
-                                },
-                                onImageClick = { viewerMessage = message },
-                                onRetry = {
-                                    scope.launch {
-                                        container.chatRepository.retryFailedMessage(message.id)
-                                    }
+                    receiptEntries.forEach { entry ->
+                        SlashReceiptCard(
+                            entry = entry,
+                            onDismiss = { receiptEntries.remove(entry) },
+                            onConfirm = {
+                                val confirmCommand =
+                                    entry.receipt.confirmCommand
+                                receiptEntries.remove(entry)
+                                if (!confirmCommand.isNullOrBlank()) {
+                                    runSlashCommand(
+                                        confirmCommand,
+                                        entry.targetBotId
+                                    )
                                 }
-                            )
+                            }
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                if (messages.isEmpty()) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "还没有消息",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "打个招呼，开始聊天吧",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(
+                            items = messages,
+                            key = { _, message -> message.clientNonce ?: message.id }
+                        ) { index, message ->
+                            val mine = isOwnMessage(message, currentUserId)
+                            val previousCreatedAt = if (index > 0) {
+                                messages[index - 1].createdAt
+                            } else {
+                                null
+                            }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (
+                                    shouldShowTimeDivider(
+                                        previousCreatedAt = previousCreatedAt,
+                                        currentCreatedAt = message.createdAt
+                                    )
+                                ) {
+                                    ChatTimeDivider(createdAt = message.createdAt)
+                                }
+                                ChatMessageItem(
+                                    message = message,
+                                    isMine = mine,
+                                    isGroup = isGroup,
+                                    quotedMessage = message.replyToId?.let { lookup[it] },
+                                    highlighted = highlightedMessageKey != null &&
+                                        highlightedMessageKey == (message.clientNonce ?: message.id),
+                                    onLongPress = {
+                                        if (!message.deletedOnServer) {
+                                            selectedMessage = message
+                                        }
+                                    },
+                                    onImageClick = { viewerMessage = message },
+                                    onRetry = {
+                                        scope.launch {
+                                            container.chatRepository.retryFailedMessage(message.id)
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showTargetBotPicker) {
+        val botMembers = members.filter { it.type == "bot" }
+        AlertDialog(
+            onDismissRequest = {
+                showTargetBotPicker = false
+                pendingSlashCommand = null
+            },
+            title = { Text("选择目标 Bot") },
+            text = {
+                Column {
+                    if (botMembers.isEmpty()) {
+                        Text(
+                            text = "该群聊中没有可用的 Bot",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "该指令需要明确指定要执行的 Bot：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        botMembers.forEach { member ->
+                            TextButton(
+                                onClick = {
+                                    val command = pendingSlashCommand
+                                    showTargetBotPicker = false
+                                    pendingSlashCommand = null
+                                    if (!command.isNullOrBlank()) {
+                                        runSlashCommand(
+                                            command,
+                                            member.profile.id
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = member.profile.displayName
+                                        .ifBlank { "Bot" },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTargetBotPicker = false
+                        pendingSlashCommand = null
+                    }
+                ) { Text("取消") }
+            }
+        )
     }
 
     selectedMessage?.let { message ->
@@ -615,6 +948,18 @@ private fun ChatMessageItem(
         return
     }
 
+    val attachment = parseSingleAttachment(message.attachmentJson)
+    val localFile = message.localMediaPath
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
+        ?.takeIf { it.isFile }
+    val imageModel: Any? = localFile ?: attachment?.url
+    val (thumbWidth, thumbHeight) = computeImageThumbnailDp(
+        attachment?.width,
+        attachment?.height
+    )
+    val pureImage = message.messageType == "image" &&
+        message.text.isNullOrBlank()
     val bubbleColor = if (isMine) {
         MaterialTheme.colorScheme.primary
     } else {
@@ -689,81 +1034,162 @@ private fun ChatMessageItem(
                     modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (isMine) {
-                    OutboxStatusIndicator(
-                        status = message.sendStatus,
-                        onRetry = onRetry
-                    )
-                    if (
-                        message.sendStatus == OutboxState.SENDING ||
-                        message.sendStatus == OutboxState.FAILED
+            if (pureImage) {
+                if (message.replyToId != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp)
                     ) {
-                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "${
+                                quotedMessage?.senderName
+                                    ?.takeIf { it.isNotBlank() } ?: "消息"
+                            }: ${messagePreviewText(quotedMessage)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(
+                                horizontal = 8.dp,
+                                vertical = 5.dp
+                            )
+                        )
                     }
                 }
-                Surface(
-                    shape = bubbleShape,
-                    color = bubbleColor,
-                    shadowElevation = if (isMine) 0.dp else 1.dp,
-                    modifier = Modifier.combinedClickable(
-                        onClick = {
-                            if (message.messageType == "image") onImageClick()
-                        },
-                        onLongClick = onLongPress
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        if (message.replyToId != null) {
-                            Column(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(quoteBg)
-                                    .padding(horizontal = 8.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    text = "${quotedMessage?.senderName?.takeIf { it.isNotBlank() } ?: "消息"}: ${messagePreviewText(quotedMessage)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = quoteText,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isMine) {
+                        OutboxStatusIndicator(
+                            status = message.sendStatus,
+                            onRetry = onRetry
+                        )
+                        if (
+                            message.sendStatus == OutboxState.SENDING ||
+                            message.sendStatus == OutboxState.FAILED
+                        ) {
+                            Spacer(Modifier.width(4.dp))
                         }
-                        if (message.messageType == "image") {
-                            val attachment = parseSingleAttachment(message.attachmentJson)
-                            val localFile = message.localMediaPath
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { File(it) }
-                                ?.takeIf { it.isFile }
-                            val model: Any? = localFile ?: attachment?.url
-                            AuthImage(
-                                model = model,
-                                contentDescription = "图片消息",
-                                modifier = Modifier
-                                    .width(210.dp)
-                                    .height(190.dp),
-                                shape = RoundedCornerShape(12.dp),
-                                contentScale = ContentScale.Crop
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 0.dp,
+                        border = BorderStroke(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier.combinedClickable(
+                            onClick = onImageClick,
+                            onLongClick = onLongPress
+                        )
+                    ) {
+                        AuthImage(
+                            model = imageModel,
+                            contentDescription = "图片消息",
+                            modifier = Modifier
+                                .width(thumbWidth.dp)
+                                .height(thumbHeight.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                }
+                Text(
+                    text = formatChatTime(message.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                        alpha = 0.7f
+                    ),
+                    modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isMine) {
+                        OutboxStatusIndicator(
+                            status = message.sendStatus,
+                            onRetry = onRetry
+                        )
+                        if (
+                            message.sendStatus == OutboxState.SENDING ||
+                            message.sendStatus == OutboxState.FAILED
+                        ) {
+                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
+                    Surface(
+                        shape = bubbleShape,
+                        color = bubbleColor,
+                        shadowElevation = if (isMine) 0.dp else 1.dp,
+                        modifier = Modifier.combinedClickable(
+                            onClick = {
+                                if (message.messageType == "image") {
+                                    onImageClick()
+                                }
+                            },
+                            onLongClick = onLongPress
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 8.dp
                             )
-                            val caption = message.text?.trim().orEmpty()
-                            if (caption.isNotEmpty()) {
+                        ) {
+                            if (message.replyToId != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(quoteBg)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "${
+                                            quotedMessage?.senderName
+                                                ?.takeIf { it.isNotBlank() } ?: "消息"
+                                        }: ${messagePreviewText(quotedMessage)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = quoteText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                                 Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = caption,
+                            }
+                            when (message.messageType) {
+                                "image" -> {
+                                    AuthImage(
+                                        model = imageModel,
+                                        contentDescription = "图片消息",
+                                        modifier = Modifier
+                                            .width(thumbWidth.dp)
+                                            .height(thumbHeight.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                    val caption = message.text?.trim().orEmpty()
+                                    if (caption.isNotEmpty()) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = caption,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = contentColor
+                                        )
+                                    }
+                                }
+                                "file" -> FileMessageCard(
+                                    message = message,
+                                    contentColor = contentColor
+                                )
+                                "audio" -> AudioMessageBubble(
+                                    message = message,
+                                    contentColor = contentColor
+                                )
+                                else -> Text(
+                                    text = message.text.orEmpty(),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = contentColor
                                 )
                             }
-                        } else {
-                            Text(
-                                text = message.text.orEmpty(),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = contentColor
-                            )
                         }
                     }
                 }
@@ -861,6 +1287,130 @@ private fun MessageActionDialog(
 }
 
 @Composable
+private fun SlashReceiptCard(
+    entry: SlashReceiptEntry,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val receipt = entry.receipt
+    var remaining by remember(entry.id, receipt.expiresInSeconds) {
+        mutableStateOf(receipt.expiresInSeconds.coerceAtLeast(0))
+    }
+    LaunchedEffect(entry.id, receipt.requiresConfirmation) {
+        if (receipt.requiresConfirmation) {
+            while (remaining > 0) {
+                delay(1_000L)
+                remaining = (remaining - 1).coerceAtLeast(0)
+            }
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+        ),
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "仅你可见",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = receipt.title.ifBlank { "指令回执" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭指令回执",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            if (receipt.botDisplayName.isNotBlank() || receipt.command.isNotBlank()) {
+                Text(
+                    text = listOf(
+                        receipt.botDisplayName.takeIf { it.isNotBlank() }?.let {
+                            "Bot：$it"
+                        },
+                        receipt.command.takeIf { it.isNotBlank() }?.let {
+                            "指令：$it"
+                        }
+                    ).filterNotNull().joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (receipt.message.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = receipt.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (receipt.requiresConfirmation) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (remaining > 0) {
+                            "确认有效期剩余 ${remaining}s"
+                        } else {
+                            "确认已过期，请重新发送 /reset"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (remaining > 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = onConfirm,
+                        enabled = remaining > 0 &&
+                            !receipt.confirmCommand.isNullOrBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        contentPadding = PaddingValues(
+                            horizontal = 10.dp,
+                            vertical = 4.dp
+                        )
+                    ) {
+                        Text(
+                            text = "确认重置对话上下文",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatInputBar(
     isGroup: Boolean,
     inputText: String,
@@ -872,7 +1422,17 @@ private fun ChatInputBar(
     onMentionSelected: (com.clawchat.v2.data.remote.ConversationMember) -> Unit,
     onMentionButtonClick: () -> Unit,
     onPickImage: () -> Unit,
+    onPickFile: () -> Unit,
     imageSending: Boolean,
+    showAttachmentPanel: Boolean,
+    onToggleAttachmentPanel: () -> Unit,
+    slashSuggestionsVisible: Boolean,
+    onSlashSelected: (String) -> Unit,
+    isRecording: Boolean,
+    recordingElapsedMs: Long,
+    onToggleVoice: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onSendRecording: () -> Unit,
     onSend: () -> Unit
 ) {
     Column(
@@ -883,6 +1443,42 @@ private fun ChatInputBar(
             .imePadding()
     ) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (slashSuggestionsVisible) {
+            val prefix = inputText.takeWhile { !it.isWhitespace() }
+            val suggestions = if (prefix == "/") {
+                SLASH_COMMAND_SUGGESTIONS
+            } else {
+                SLASH_COMMAND_SUGGESTIONS.filter {
+                    it.startsWith(prefix, ignoreCase = true)
+                }
+            }
+            if (suggestions.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    suggestions.forEach { command ->
+                        TextButton(
+                            onClick = { onSlashSelected(command) },
+                            contentPadding = PaddingValues(
+                                horizontal = 8.dp,
+                                vertical = 2.dp
+                            )
+                        ) {
+                            Text(
+                                text = command,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
         if (showMentionPicker && isGroup) {
             Column(
                 modifier = Modifier
@@ -971,61 +1567,141 @@ private fun ChatInputBar(
                 }
             }
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            IconButton(
-                onClick = onPickImage,
-                enabled = !imageSending
+        if (isRecording) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                if (imageSending) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Image,
-                        contentDescription = "发送图片",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            if (isGroup) {
-                IconButton(onClick = onMentionButtonClick) {
-                    Icon(
-                        imageVector = Icons.Filled.AlternateEmail,
-                        contentDescription = "提及成员",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = inputText,
-                onValueChange = onInputChange,
-                modifier = Modifier.weight(1f),
-                placeholder = {
-                    Text(if (isGroup) "说点什么… 输入 @ 提及伙伴" else "说点什么…")
-                },
-                maxLines = 4,
-                shape = RoundedCornerShape(20.dp)
-            )
-            IconButton(
-                onClick = onSend,
-                enabled = inputText.isNotBlank()
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Send,
-                    contentDescription = "发送",
-                    tint = if (inputText.isNotBlank()) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                    }
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error)
                 )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "正在录音 ${formatRecordingElapsed(recordingElapsedMs)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onCancelRecording) {
+                    Text(
+                        text = "取消",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Button(onClick = onSendRecording) {
+                    Text("发送")
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                IconButton(
+                    onClick = onToggleAttachmentPanel,
+                    enabled = !imageSending
+                ) {
+                    if (imageSending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "更多附件",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (isGroup) {
+                    IconButton(onClick = onMentionButtonClick) {
+                        Icon(
+                            imageVector = Icons.Filled.AlternateEmail,
+                            contentDescription = "提及成员",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = onInputChange,
+                    modifier = Modifier.weight(1f),
+                    placeholder = null,
+                    minLines = 1,
+                    maxLines = 4,
+                    shape = RoundedCornerShape(20.dp)
+                )
+                IconButton(
+                    onClick = onToggleVoice,
+                    enabled = !imageSending
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Mic,
+                        contentDescription = "录制语音",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onSend,
+                    enabled = inputText.isNotBlank() && !isRecording
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "发送",
+                        tint = if (inputText.isNotBlank()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        }
+                    )
+                }
+            }
+        }
+        if (showAttachmentPanel && !isRecording) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onPickImage,
+                        enabled = !imageSending
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("图片")
+                    }
+                    TextButton(
+                        onClick = onPickFile,
+                        enabled = !imageSending
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AttachFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("文件")
+                    }
+                }
             }
         }
     }

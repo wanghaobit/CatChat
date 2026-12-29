@@ -1,7 +1,9 @@
 package com.clawchat.v2
 
+import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.os.Bundle
 import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
@@ -17,10 +19,32 @@ import com.clawchat.v2.data.repo.MediaRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+object AppLifecycleState {
+    @Volatile
+    private var startedActivityCount: Int = 0
+
+    val isInForeground: Boolean
+        get() = startedActivityCount > 0
+
+    fun onActivityStarted() {
+        startedActivityCount += 1
+    }
+
+    fun onActivityStopped() {
+        startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
+    }
+}
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
     val prefs: SessionPrefs = SessionPrefs(appContext)
+    private val _pendingConversationId = MutableStateFlow<String?>(null)
+    val pendingConversationId: StateFlow<String?> =
+        _pendingConversationId.asStateFlow()
     val database: ClawChatDatabase = ClawChatDatabase.getInstance(appContext)
     val chatDao = database.chatDao()
     val feedDao = database.feedDao()
@@ -48,7 +72,17 @@ class AppContainer(context: Context) {
         prefs = prefs,
         realtimeClient = realtimeClient,
         scope = applicationScope,
-        cacheDir = appContext.cacheDir
+        cacheDir = appContext.cacheDir,
+        notificationDispatcher = { message, conversationTitle ->
+            if (prefs.notificationsEnabled) {
+                CatChatNotificationHelper.showMessageNotification(
+                    appContext,
+                    message,
+                    conversationTitle
+                )
+            }
+        },
+        isAppInForeground = { AppLifecycleState.isInForeground }
     )
     val feedRepository: FeedRepository = FeedRepository(
         feedDao = feedDao,
@@ -72,6 +106,17 @@ class AppContainer(context: Context) {
         chatRepository.start()
         feedRepository.start()
     }
+
+    fun requestOpenConversation(conversationId: String?) {
+        _pendingConversationId.value =
+            conversationId?.takeIf { it.isNotBlank() }
+    }
+
+    fun consumePendingConversation(): String? {
+        val current = _pendingConversationId.value
+        _pendingConversationId.value = null
+        return current
+    }
 }
 
 class ClawChatApp : Application(), ImageLoaderFactory {
@@ -82,6 +127,31 @@ class ClawChatApp : Application(), ImageLoaderFactory {
         super.onCreate()
         container = AppContainer(this)
         Coil.setImageLoader(this)
+        CatChatNotificationHelper.ensureChannels(this)
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(
+                activity: Activity,
+                savedInstanceState: Bundle?
+            ) = Unit
+
+            override fun onActivityStarted(activity: Activity) {
+                AppLifecycleState.onActivityStarted()
+            }
+
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+
+            override fun onActivityStopped(activity: Activity) {
+                AppLifecycleState.onActivityStopped()
+            }
+
+            override fun onActivitySaveInstanceState(
+                activity: Activity,
+                outState: Bundle
+            ) = Unit
+
+            override fun onActivityDestroyed(activity: Activity) = Unit
+        })
     }
 
     override fun newImageLoader(): ImageLoader = container.imageLoader

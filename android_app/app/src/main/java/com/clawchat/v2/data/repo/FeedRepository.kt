@@ -189,9 +189,17 @@ class FeedRepository(
     suspend fun loadPostDetail(postId: String): FeedPostEntity? {
         return try {
             val detail = apiClient.getFeedPost(postId)
-            val entity = postToEntity(detail.post)
+            val replyEntities = detail.replies.map { replyToEntity(it) }
+            val rawEntity = postToEntity(detail.post)
+            val entity = if (
+                rawEntity.replyCount != replyEntities.size
+            ) {
+                rawEntity.copy(replyCount = replyEntities.size)
+            } else {
+                rawEntity
+            }
             feedDao.upsertPost(entity)
-            feedDao.upsertReplies(detail.replies.map { replyToEntity(it) })
+            feedDao.upsertReplies(replyEntities)
             entity
         } catch (_: Exception) {
             null

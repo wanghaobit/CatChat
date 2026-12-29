@@ -1,12 +1,16 @@
 package com.clawchat.v2.data.repo
 
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import com.clawchat.v2.data.remote.ApiClient
@@ -188,8 +192,32 @@ class MediaRepository(
     }
 
     /**
+     * Downloads a server upload into `cacheDir/files/` so it can be shared
+     * through the configured FileProvider.
+     */
+    suspend fun downloadFileToCache(
+        uploadId: String,
+        fileName: String
+    ): File? = withContext(Dispatchers.IO) {
+        if (uploadId.isBlank()) return@withContext null
+        val safeName = MediaFileNames.sanitizeFilename(
+            fileName.ifBlank { uploadId }
+        )
+        val targetDir = File(context.cacheDir, "files").apply { mkdirs() }
+        val target = File(targetDir, safeName)
+        try {
+            val bytes = apiClient.downloadMedia(uploadId)
+            if (bytes.isEmpty()) return@withContext null
+            target.writeBytes(bytes)
+            target
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * Saves an image (local path or authenticated server URL) into the system
-     * gallery under ``Pictures/ClawChat``.
+     * gallery under ``Pictures/CatChat``.
      *
      * API 29+ uses MediaStore + RELATIVE_PATH + IS_PENDING; API 26-28 writes
      * directly to the public Pictures directory and runs MediaScanner.
@@ -237,7 +265,7 @@ class MediaRepository(
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, filename)
             put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ClawChat")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/CatChat")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
@@ -270,7 +298,7 @@ class MediaRepository(
             val picturesDir = Environment.getExternalStoragePublicDirectory(
                 Environment.DIRECTORY_PICTURES
             )
-            val targetDir = File(picturesDir, "ClawChat")
+            val targetDir = File(picturesDir, "CatChat")
             if (!targetDir.exists()) targetDir.mkdirs()
             val target = File(targetDir, filename)
             target.writeBytes(bytes)
@@ -284,5 +312,33 @@ class MediaRepository(
         } catch (_: Exception) {
             null
         }
+    }
+}
+
+fun openFileWithSystem(context: Context, file: File, mimeType: String) {
+    try {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(
+            context.applicationContext,
+            "没有可打开该文件的应用",
+            Toast.LENGTH_SHORT
+        ).show()
+    } catch (_: Exception) {
+        Toast.makeText(
+            context.applicationContext,
+            "无法打开文件",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 }

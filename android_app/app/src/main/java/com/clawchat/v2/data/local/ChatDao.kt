@@ -68,6 +68,20 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND hiddenLocally = 0 ORDER BY createdAt ASC, id ASC")
     suspend fun getMessages(conversationId: String): List<MessageEntity>
 
+    @Query(
+        "SELECT * FROM messages WHERE conversationId = :conversationId " +
+            "AND hiddenLocally = 0 AND deletedOnServer = 0 " +
+            "AND messageType = :messageType " +
+            "ORDER BY createdAt DESC, id DESC"
+    )
+    fun observeMessagesByType(
+        conversationId: String,
+        messageType: String
+    ): Flow<List<MessageEntity>>
+
+    @Query("UPDATE messages SET hiddenLocally = 1 WHERE conversationId = :conversationId")
+    suspend fun clearLocalConversationHistory(conversationId: String): Int
+
     @Query("SELECT * FROM messages WHERE id = :id LIMIT 1")
     suspend fun getMessage(id: String): MessageEntity?
 
@@ -102,6 +116,17 @@ interface ChatDao {
 
     @Query("UPDATE messages SET localMediaPath = NULL WHERE id = :id")
     suspend fun clearLocalMediaPath(id: String)
+
+    @Query(
+        "UPDATE messages SET senderName = :displayName, senderAvatarUrl = :avatarUrl " +
+            "WHERE senderType = :senderType AND senderId = :senderId"
+    )
+    suspend fun updateMessageSender(
+        senderType: String,
+        senderId: String,
+        displayName: String,
+        avatarUrl: String?
+    ): Int
 
     @Query("UPDATE messages SET deletedOnServer = 1, text = NULL, attachmentJson = NULL WHERE serverId = :serverId OR id = :serverId")
     suspend fun markDeletedOnServer(serverId: String)
