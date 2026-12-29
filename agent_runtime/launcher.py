@@ -20,45 +20,83 @@ import httpx
 from .channels.cli_client import run_cli_session
 from .config import RuntimeConfig, load_config, load_dotenv_if_present
 
-RESERVED_COMMANDS = {"gateway", "chat", "bots", "status", "help"}
+DEFAULT_UPDATE_REMOTE = "git@github.com:wanghaobit/CatChat.git"
+DEFAULT_UPDATE_BRANCH = "main"
+
+RESERVED_COMMANDS = {
+    "start",
+    "stop",
+    "restart",
+    "logs",
+    "update",
+    "gateway",
+    "chat",
+    "bots",
+    "status",
+    "help",
+}
 
 HELP_TEXT = (
-    "ClawChat v2 统一命令行工具\n"
+    "CatChat v2 统一命令行工具（主命令 catchat，兼容别名 clawchat）\n"
     "\n"
     "用法：\n"
-    "  clawchat                                唤醒终端版（默认选择 Bot）\n"
-    "  clawchat <bot_id>                       直接进入指定 Bot 对话\n"
-    "  clawchat chat [--bot|-b <id>] [--config|-c <path>]\n"
+    "  catchat                                 唤醒终端版（默认选择 Bot）\n"
+    "  catchat <bot_id>                        直接进入指定 Bot 对话\n"
+    "  catchat chat [--bot|-b <id>] [--config|-c <path>]\n"
     "                                          唤醒终端版（自动识别 Attach/Standalone）\n"
-    "  clawchat bots [--config|-c <path>]      列出配置的 Bot（网关在线时显示运行态）\n"
-    "  clawchat status [--config|-c <path>]    查看网关状态（gateway status 别名）\n"
-    "  clawchat gateway start [--config|-c <path>]\n"
-    "                                          后台启动 chat_server + agent_runtime\n"
-    "  clawchat gateway stop                   优雅停止后台网关\n"
-    "  clawchat gateway restart [--config|-c <path>]\n"
-    "                                          重启后台网关\n"
-    "  clawchat gateway status [--config|-c <path>]\n"
-    "                                          查看运行状态、健康探测与在线 Bot\n"
-    "  clawchat gateway logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
+    "  catchat start [--config|-c <path>]      后台启动 chat_server + agent_runtime\n"
+    "  catchat stop                            优雅停止后台网关\n"
+    "  catchat restart [--config|-c <path>]    重启后台网关\n"
+    "  catchat status [--config|-c <path>]     查看网关状态、健康探测与在线 Bot\n"
+    "  catchat logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
     "                                          查看或跟踪网关日志\n"
-    "  clawchat --help | -h | help             显示本帮助\n"
+    "  catchat bots [--config|-c <path>]       列出配置的 Bot（在线时显示运行态）\n"
+    "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
+    "                                          无损快进更新代码并按需优雅重启\n"
+    "  catchat gateway start|stop|restart|status|logs\n"
+    "                                          兼容旧网关子命令（等价于顶层命令）\n"
+    "  catchat --help | -h | help              显示本帮助\n"
+    "\n"
+    "兼容别名（clawchat）：\n"
+    "  clawchat 与 catchat 完全等价；旧脚本可继续使用："
+    "clawchat gateway start、clawchat gateway stop、clawchat gateway restart、"
+    "clawchat gateway status、clawchat gateway logs、clawchat bots。\n"
     "\n"
     "环境变量：\n"
     "  CLAWCHAT_HOME            项目根目录（默认自动推断）\n"
     "  CLAWCHAT_DATA_DIR        数据目录（相对路径基于项目根目录）\n"
     "  CLAWCHAT_BOTS_CONFIG     Bot 配置文件（相对路径基于项目根目录）\n"
+    "  CATCHAT_BIN_DIR          自更新时刷新包装脚本的目录（默认 ~/.local/bin）\n"
+    "  CATCHAT_SKIP_DEP_SYNC=1  自更新时跳过 uv sync（测试/离线场景）\n"
     "\n"
     "终端版内置命令：\n"
     "  /status /memory /skills /compact /switch <bot_id> /help /exit"
 )
 
 GATEWAY_HELP_TEXT = (
-    "ClawChat 网关命令：\n"
-    "  clawchat gateway start [--config|-c <path>]\n"
-    "  clawchat gateway stop\n"
-    "  clawchat gateway restart [--config|-c <path>]\n"
-    "  clawchat gateway status [--config|-c <path>]\n"
-    "  clawchat gateway logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]"
+    "CatChat 网关命令：\n"
+    "  catchat start [--config|-c <path>]    （= catchat gateway start）\n"
+    "  catchat stop                          （= catchat gateway stop）\n"
+    "  catchat restart [--config|-c <path>]  （= catchat gateway restart）\n"
+    "  catchat status [--config|-c <path>]   （= catchat gateway status）\n"
+    "  catchat logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
+    "  catchat gateway start|stop|restart|status|logs 同样可用\n"
+    "  clawchat 为兼容别名，行为完全一致"
+)
+
+UPDATE_HELP_TEXT = (
+    "CatChat 无损自更新命令：\n"
+    "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
+    "\n"
+    "说明：\n"
+    "  --check        仅拉取并展示可更新提交，不修改仓库、不重启服务\n"
+    "  --no-restart   更新后不自动重启网关（即使更新前网关正在运行）\n"
+    "  --branch       跟踪分支，默认 main\n"
+    "  --remote       远端 URL 或 remote 名，默认优先 origin，否则 "
+    + DEFAULT_UPDATE_REMOTE
+    + "\n"
+    "  保护 .env / bots.yaml / data/ / bots/ 零丢失；仅快进合并，"
+    "绝不强制覆盖或清理。"
 )
 
 
@@ -717,8 +755,8 @@ def _print_gateway_summary(
     print(f" agent_runtime日志: {paths.runtime_log}")
     if ngrok_pid is not None:
         print(f" ngrok 日志       : {paths.ngrok_log}")
-    print(" 常用命令         : clawchat status | clawchat gateway stop")
-    print(" 提示：输入 `clawchat` 随时唤醒终端版（热附着共享单 Session）")
+    print(" 常用命令         : catchat status | catchat stop")
+    print(" 提示：输入 `catchat` 随时唤醒终端版（热附着共享单 Session）")
     print("==============================================================")
 
 
@@ -1147,6 +1185,428 @@ def _gateway_bots(
 
 
 # ---------------------------------------------------------------------------
+# catchat update — lossless fast-forward self-update
+# ---------------------------------------------------------------------------
+def _git(
+    home: Path, *args: str, timeout: float = 120.0
+) -> subprocess.CompletedProcess[str]:
+    command = ["git", "-C", str(home), *args]
+    try:
+        return subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            command, 127, "", "未找到 git 可执行文件"
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(command, 1, "", str(exc))
+
+
+def _is_git_repo_root(home: Path) -> bool:
+    probe = _git(home, "rev-parse", "--is-inside-work-tree")
+    if probe.returncode != 0 or probe.stdout.strip().lower() != "true":
+        return False
+    top = _git(home, "rev-parse", "--show-toplevel")
+    if top.returncode == 0 and top.stdout.strip():
+        try:
+            return Path(top.stdout.strip()).resolve() == home.resolve()
+        except OSError:
+            return True
+    return True
+
+
+def _gateway_is_running(home: Path) -> bool:
+    paths = gateway_paths(home)
+    if _pid_matches(paths.server_pid, "chat_server") or _pid_matches(
+        paths.runtime_pid, "agent_runtime"
+    ):
+        return True
+    for pid_file in (paths.server_pid, paths.runtime_pid):
+        pid = _read_pid(pid_file)
+        if pid is not None and _pid_alive(pid):
+            return True
+    return False
+
+
+def _parse_update_args(args: Sequence[str]) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        "check": False,
+        "no_restart": False,
+        "branch": DEFAULT_UPDATE_BRANCH,
+        "remote": None,
+        "help": False,
+    }
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in {"-h", "--help"}:
+            options["help"] = True
+            return options
+        if arg == "--check":
+            options["check"] = True
+            index += 1
+            continue
+        if arg == "--no-restart":
+            options["no_restart"] = True
+            index += 1
+            continue
+        if arg in {"--branch", "-b"}:
+            if index + 1 >= len(args):
+                raise LauncherError("--branch 需要一个分支名")
+            options["branch"] = args[index + 1].strip()
+            index += 2
+            continue
+        if arg.startswith("--branch="):
+            options["branch"] = arg.split("=", 1)[1].strip()
+            index += 1
+            continue
+        if arg == "--remote":
+            if index + 1 >= len(args):
+                raise LauncherError("--remote 需要一个 URL 或远端名")
+            options["remote"] = args[index + 1].strip()
+            index += 2
+            continue
+        if arg.startswith("--remote="):
+            options["remote"] = arg.split("=", 1)[1].strip()
+            index += 1
+            continue
+        raise LauncherError(
+            f"未知参数：{arg}\n"
+            "用法：catchat update [--check] [--no-restart] "
+            "[--branch <branch>] [--remote <url>]"
+        )
+    if not options["branch"]:
+        raise LauncherError("--branch 不能为空")
+    return options
+
+
+def _wrapper_script(home: Path, entry: Path | str) -> str:
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "unset PYTHONPATH",
+        "unset PYTHONHOME",
+        f'export CLAWCHAT_HOME="{home.resolve()}"',
+        f'exec "{entry}" "$@"',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _refresh_update_wrappers(home: Path) -> list[str]:
+    raw_bin_dir = os.environ.get("CATCHAT_BIN_DIR", "").strip()
+    bin_dir = (
+        Path(raw_bin_dir).expanduser()
+        if raw_bin_dir
+        else Path.home() / ".local" / "bin"
+    )
+    catchat_entry = home.resolve() / ".venv" / "bin" / "catchat"
+    clawchat_entry = home.resolve() / ".venv" / "bin" / "clawchat"
+    if not catchat_entry.is_file() and clawchat_entry.is_file():
+        catchat_entry = clawchat_entry
+    if not clawchat_entry.is_file() and catchat_entry.is_file():
+        clawchat_entry = catchat_entry
+    entries = {
+        "catchat": catchat_entry,
+        "clawchat": clawchat_entry,
+    }
+    home_text = str(home.resolve())
+    matched: set[str] = set()
+    for name in ("catchat", "clawchat"):
+        wrapper = bin_dir / name
+        if not wrapper.is_file():
+            continue
+        try:
+            existing = wrapper.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if home_text in existing or str(home) in existing:
+            matched.add(name)
+    if not matched:
+        return []
+    refreshed: list[str] = []
+    for name in ("catchat", "clawchat"):
+        wrapper = bin_dir / name
+        if wrapper.is_file():
+            try:
+                existing = wrapper.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if (
+                name not in matched
+                and home_text not in existing
+                and str(home) not in existing
+            ):
+                continue
+        try:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            mode = (
+                wrapper.stat().st_mode | 0o111
+                if wrapper.exists()
+                else 0o755
+            )
+            wrapper.write_text(
+                _wrapper_script(home, entries[name]),
+                encoding="utf-8",
+            )
+            os.chmod(wrapper, mode)
+        except OSError:
+            continue
+        refreshed.append(str(wrapper))
+    return refreshed
+
+
+def _sync_update_dependencies(home: Path) -> None:
+    skip = os.environ.get("CATCHAT_SKIP_DEP_SYNC", "").strip().lower()
+    if skip in {"1", "true", "yes", "on"}:
+        print("[update] 已跳过依赖同步（CATCHAT_SKIP_DEP_SYNC）")
+        return
+    if not (home / "pyproject.toml").is_file():
+        print("[update] 提示：未找到 pyproject.toml，跳过依赖同步")
+        return
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        print(
+            "[update] 提示：未找到 uv，跳过依赖同步；"
+            "请稍后手动执行 uv sync --extra dev"
+        )
+        return
+    print("[update] 同步 Python 依赖（uv sync --extra dev）...")
+    try:
+        result = subprocess.run(
+            [uv_bin, "sync", "--extra", "dev"],
+            cwd=str(home),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(
+            f"[update] 警告：依赖同步无法执行：{exc}；"
+            "请稍后手动执行 uv sync --extra dev",
+            file=sys.stderr,
+        )
+        return
+    if result.returncode != 0:
+        print(
+            "[update] 警告：依赖同步失败，"
+            "请稍后手动执行 uv sync --extra dev",
+            file=sys.stderr,
+        )
+        tail_lines = (result.stderr or result.stdout or "").strip().splitlines()
+        for line in tail_lines[-5:]:
+            print(f"  {line}", file=sys.stderr)
+        return
+    print("[update] 依赖已同步")
+
+
+def _handle_update(home: Path, args: Sequence[str]) -> int:
+    options = _parse_update_args(args)
+    if options["help"]:
+        print(UPDATE_HELP_TEXT)
+        return 0
+    if shutil.which("git") is None:
+        print(
+            "错误：未找到 git，无法执行 catchat update；"
+            "请先安装 Git 后重试。",
+            file=sys.stderr,
+        )
+        return 1
+    if not _is_git_repo_root(home):
+        print(
+            f"错误：{home} 不是合法的 Git 仓库根目录 "
+            "(git rev-parse --is-inside-work-tree 校验失败)。\n"
+            "请确认已通过 git clone 获取 CatChat 源码，或改从项目仓库目录执行。",
+            file=sys.stderr,
+        )
+        return 1
+
+    dirty = _git(home, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0:
+        print(
+            "错误：无法检查 Git 工作区状态："
+            f"{dirty.stderr.strip() or dirty.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    if dirty.stdout.strip():
+        print(
+            "错误：检测到已跟踪源码文件存在未提交本地修改，"
+            "为避免覆盖已安全中止更新：",
+            file=sys.stderr,
+        )
+        for line in dirty.stdout.strip().splitlines():
+            print(f"  {line}", file=sys.stderr)
+        print(
+            "请先执行 git stash 或 git commit 提交本地修改后，"
+            "再重新运行 catchat update。",
+            file=sys.stderr,
+        )
+        return 1
+
+    remote = options["remote"]
+    if not remote:
+        origin = _git(home, "remote", "get-url", "origin")
+        if origin.returncode == 0 and origin.stdout.strip():
+            remote = origin.stdout.strip()
+        else:
+            remote = (
+                os.environ.get("CLAWCHAT_UPDATE_REMOTE", "").strip()
+                or DEFAULT_UPDATE_REMOTE
+            )
+    branch = str(options["branch"] or DEFAULT_UPDATE_BRANCH)
+    was_running = _gateway_is_running(home)
+    old_head = _git(home, "rev-parse", "--short", "HEAD")
+    if old_head.returncode != 0 or not old_head.stdout.strip():
+        print(
+            "错误：无法读取当前 Git 版本："
+            f"{old_head.stderr.strip() or old_head.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    old_hash = old_head.stdout.strip()
+
+    print(f"[update] 正在从 {remote} 拉取分支 {branch}...")
+    fetched = _git(home, "fetch", remote, branch, timeout=180.0)
+    if fetched.returncode != 0:
+        detail = fetched.stderr.strip() or fetched.stdout.strip()
+        print(
+            f"错误：git fetch {remote} {branch} 失败：{detail}",
+            file=sys.stderr,
+        )
+        return 1
+    remote_head = _git(home, "rev-parse", "--short", "FETCH_HEAD")
+    if remote_head.returncode != 0 or not remote_head.stdout.strip():
+        print("错误：无法读取远端 FETCH_HEAD 版本", file=sys.stderr)
+        return 1
+    remote_hash = remote_head.stdout.strip()
+    divergence = _git(
+        home, "rev-list", "--left-right", "--count", "HEAD...FETCH_HEAD"
+    )
+    if divergence.returncode != 0:
+        print(
+            "错误：无法比较本地与远端提交："
+            f"{divergence.stderr.strip() or divergence.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    parts = divergence.stdout.split()
+    try:
+        ahead = int(parts[0]) if len(parts) >= 1 else 0
+        behind = int(parts[1]) if len(parts) >= 2 else 0
+    except ValueError:
+        print(
+            f"错误：无法解析提交差异输出：{divergence.stdout.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    log_result = _git(home, "log", "--oneline", "HEAD..FETCH_HEAD")
+    commits = [
+        line.strip()
+        for line in (log_result.stdout or "").splitlines()
+        if line.strip()
+    ]
+
+    if behind == 0:
+        print(f"[update] 当前版本：{old_hash}")
+        print("[update] 已是最新版本，无需更新。")
+        return 0
+    if options["check"]:
+        print(f"[update] 当前版本：{old_hash}")
+        print(f"[update] 远端版本：{remote_hash}")
+        print(f"[update] 可更新提交（{len(commits)} 个）：")
+        for line in commits:
+            print(f"  {line}")
+        print(
+            "[update] --check 模式：仅检查更新，不修改仓库、不重启服务。"
+        )
+        return 0
+    if ahead > 0 and behind > 0:
+        print(
+            "错误：本地分支与远端已分叉 "
+            f"（ahead={ahead}, behind={behind}），无法安全快进合并。",
+            file=sys.stderr,
+        )
+        print(
+            "请手动处理本地提交与远端差异（例如 git pull --rebase "
+            "或手动合并）后再运行 catchat update。",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"[update] 正在无损快进合并：{old_hash} -> {remote_hash} "
+        f"（{len(commits)} 个提交）..."
+    )
+    merged = _git(home, "merge", "--ff-only", "FETCH_HEAD", timeout=180.0)
+    if merged.returncode != 0:
+        detail = merged.stderr.strip() or merged.stdout.strip()
+        print(
+            f"错误：git merge --ff-only FETCH_HEAD 失败：{detail}",
+            file=sys.stderr,
+        )
+        print(
+            "已安全中止，未执行任何破坏性操作；请手动检查仓库状态。",
+            file=sys.stderr,
+        )
+        return 1
+    new_head = _git(home, "rev-parse", "--short", "HEAD")
+    new_hash = (
+        new_head.stdout.strip()
+        if new_head.returncode == 0 and new_head.stdout.strip()
+        else remote_hash
+    )
+
+    _sync_update_dependencies(home)
+    refreshed = _refresh_update_wrappers(home)
+    if refreshed:
+        print("[update] 已刷新包装脚本：" + "、".join(refreshed))
+
+    restart_failed = False
+    if was_running and not options["no_restart"]:
+        print("[update] 更新前网关正在运行，正在自动优雅重启...")
+        restart_code = _gateway_restart(home)
+        if restart_code == 0:
+            restart_note = "已自动重启并通过健康检查"
+        else:
+            restart_failed = True
+            restart_note = (
+                f"自动重启失败（退出码 {restart_code}），"
+                "请检查日志并手动执行 catchat restart"
+            )
+            print(f"[update] 警告：{restart_note}", file=sys.stderr)
+    elif was_running and options["no_restart"]:
+        restart_note = (
+            "更新前网关正在运行；已按 --no-restart 跳过重启，"
+            "当前服务仍为旧版本，请稍后手动执行 catchat restart"
+        )
+        print(f"[update] {restart_note}")
+    else:
+        restart_note = "更新前网关未运行，未自动启动；可执行 catchat start 启动"
+        print(f"[update] {restart_note}")
+
+    print()
+    print("==============================================================")
+    print(" CatChat 更新完成")
+    print(f" 更新前版本 : {old_hash}")
+    print(f" 更新后版本 : {new_hash}")
+    print(f" 更新提交数 : {len(commits)} 个")
+    if commits:
+        print(" 更新提交   :")
+        for line in commits:
+            print(f"   - {line}")
+    print(" 数据配置   : .env / bots.yaml / data/ / bots/ 已完整保留（零丢失）")
+    print(f" 服务状态   : {restart_note}")
+    print("==============================================================")
+    return 1 if restart_failed else 0
+
+
+# ---------------------------------------------------------------------------
 # Argument parsing / routing
 # ---------------------------------------------------------------------------
 def _parse_config_only_args(
@@ -1274,7 +1734,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
     rest = args[1:]
     if subcommand == "start":
         config_path, help_requested = _parse_config_only_args(
-            rest, "clawchat gateway start [--config <path>]"
+            rest, "catchat gateway start [--config <path>]"
         )
         if help_requested:
             print(GATEWAY_HELP_TEXT)
@@ -1282,7 +1742,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
         return _gateway_start(home, config_path)
     if subcommand == "stop":
         _config_path, help_requested = _parse_config_only_args(
-            rest, "clawchat gateway stop"
+            rest, "catchat gateway stop"
         )
         if help_requested:
             print(GATEWAY_HELP_TEXT)
@@ -1290,7 +1750,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
         return _gateway_stop(home)
     if subcommand == "restart":
         config_path, help_requested = _parse_config_only_args(
-            rest, "clawchat gateway restart [--config <path>]"
+            rest, "catchat gateway restart [--config <path>]"
         )
         if help_requested:
             print(GATEWAY_HELP_TEXT)
@@ -1298,7 +1758,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
         return _gateway_restart(home, config_path)
     if subcommand == "status":
         config_path, help_requested = _parse_config_only_args(
-            rest, "clawchat gateway status [--config <path>]"
+            rest, "catchat gateway status [--config <path>]"
         )
         if help_requested:
             print(GATEWAY_HELP_TEXT)
@@ -1312,7 +1772,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
         return _gateway_logs(home, target, lines, follow)
     raise LauncherError(
         f"未知 gateway 子命令：{subcommand}\n"
-        "用法：clawchat gateway start|stop|restart|status|logs"
+        "用法：catchat gateway start|stop|restart|status|logs"
     )
 
 
@@ -1331,6 +1791,40 @@ def main(
         if first in {"-h", "--help", "help"}:
             print(HELP_TEXT)
             return 0
+        if first == "start":
+            config_path, help_requested = _parse_config_only_args(
+                args[1:], "catchat start [--config <path>]"
+            )
+            if help_requested:
+                print(GATEWAY_HELP_TEXT)
+                return 0
+            return _gateway_start(resolved_home, config_path)
+        if first == "stop":
+            _config_path, help_requested = _parse_config_only_args(
+                args[1:], "catchat stop"
+            )
+            if help_requested:
+                print(GATEWAY_HELP_TEXT)
+                return 0
+            return _gateway_stop(resolved_home)
+        if first == "restart":
+            config_path, help_requested = _parse_config_only_args(
+                args[1:], "catchat restart [--config <path>]"
+            )
+            if help_requested:
+                print(GATEWAY_HELP_TEXT)
+                return 0
+            return _gateway_restart(resolved_home, config_path)
+        if first == "logs":
+            target, lines, follow, help_requested = _parse_logs_args(
+                args[1:]
+            )
+            if help_requested:
+                print(GATEWAY_HELP_TEXT)
+                return 0
+            return _gateway_logs(resolved_home, target, lines, follow)
+        if first == "update":
+            return _handle_update(resolved_home, args[1:])
         if first == "gateway":
             return _handle_gateway(resolved_home, args[1:])
         if first == "chat":
@@ -1341,7 +1835,7 @@ def main(
             return run_chat(resolved_home, bot_id, config_path)
         if first == "bots":
             config_path, help_requested = _parse_config_only_args(
-                args[1:], "clawchat bots [--config <path>]"
+                args[1:], "catchat bots [--config <path>]"
             )
             if help_requested:
                 print(HELP_TEXT)
@@ -1349,7 +1843,7 @@ def main(
             return _gateway_bots(resolved_home, config_path)
         if first == "status":
             config_path, help_requested = _parse_config_only_args(
-                args[1:], "clawchat status [--config <path>]"
+                args[1:], "catchat status [--config <path>]"
             )
             if help_requested:
                 print(HELP_TEXT)

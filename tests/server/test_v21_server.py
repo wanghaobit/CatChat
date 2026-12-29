@@ -1287,3 +1287,104 @@ def test_lifespan_mounts_and_closes_injected_runtime_bridge(
         assert isinstance(
             default_app.state.runtime_bridge, RuntimeBusBridge
         )
+
+
+def test_default_admin_avatar_seeding_and_custom_preserved(
+    tmp_path: Path,
+) -> None:
+    asset_path = (
+        Path(__file__).resolve().parents[2]
+        / "chat_server"
+        / "assets"
+        / "default_admin_avatar.jpg"
+    )
+    assert asset_path.is_file()
+    asset_bytes = asset_path.read_bytes()
+    assert len(asset_bytes) > 0
+    avatar_config = ServerConfig(
+        data_dir=tmp_path / "avatar-data",
+        jwt_secret="avatar-seed-test-secret-key-32-chars",
+        admin_username="avatar-admin",
+        admin_password="avatar-admin-pass",
+    )
+    application = create_app(avatar_config)
+    with TestClient(application) as client:
+        login = client.post(
+            "/api/auth/login",
+            json={
+                "username": "avatar-admin",
+                "password": "avatar-admin-pass",
+            },
+        )
+        assert login.status_code == 200, login.text
+        headers = {
+            "Authorization": f"Bearer {login.json()['accessToken']}"
+        }
+        me = client.get("/api/me", headers=headers)
+        assert me.status_code == 200
+        user = me.json()["user"]
+        assert user["avatarUrl"] is not None
+        default_upload_id = user["avatarUrl"].rsplit("/", 1)[1]
+        db = application.state.db
+        admin_row = db.get_user_by_username("avatar-admin")
+        assert admin_row is not None
+        assert admin_row["avatar_upload_id"] == default_upload_id
+        upload = db.get_upload(default_upload_id)
+        assert upload is not None
+        assert upload["kind"] == "image"
+        assert upload["mime_type"] == "image/jpeg"
+        assert upload["width"] == 512
+        assert upload["height"] == 512
+        assert upload["owner_type"] == "user"
+        assert upload["owner_id"] == admin_row["id"]
+        assert upload["filename"] == "default_admin_avatar.jpg"
+        stored_file = db.uploads_dir / upload["storage_name"]
+        assert stored_file.is_file()
+        assert stored_file.read_bytes() == asset_bytes
+        avatar_resp = client.get(user["avatarUrl"], headers=headers)
+        assert avatar_resp.status_code == 200
+        assert avatar_resp.content == asset_bytes
+
+        custom_upload = client.post(
+            "/api/uploads",
+            headers={
+                **headers,
+                "Content-Type": "image/png",
+            },
+            params={"kind": "image", "filename": "custom.png"},
+            content=_png(32, 24),
+        )
+        assert custom_upload.status_code == 201
+        custom_id = custom_upload.json()["upload"]["id"]
+        updated = client.put(
+            "/api/me",
+            headers=headers,
+            json={"avatarUploadId": custom_id},
+        )
+        assert updated.status_code == 200
+        assert (
+            updated.json()["user"]["avatarUrl"]
+            == f"/api/avatars/{custom_id}"
+        )
+
+    # Re-opening the database must not overwrite a custom admin avatar.
+    restarted = create_app(avatar_config)
+    with TestClient(restarted) as client:
+        login = client.post(
+            "/api/auth/login",
+            json={
+                "username": "avatar-admin",
+                "password": "avatar-admin-pass",
+            },
+        )
+        headers = {
+            "Authorization": f"Bearer {login.json()['accessToken']}"
+        }
+        me = client.get("/api/me", headers=headers)
+        assert me.status_code == 200
+        assert me.json()["user"]["avatarUrl"] == (
+            f"/api/avatars/{custom_id}"
+        )
+        admin_row = restarted.state.db.get_user_by_username("avatar-admin")
+        assert admin_row is not None
+        assert admin_row["avatar_upload_id"] == custom_id

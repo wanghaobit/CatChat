@@ -258,14 +258,60 @@ class ChatDatabase:
 
     def _ensure_default_admin(self) -> None:
         username = self.config.admin_username
-        if self.get_user_by_username(username) is not None:
+        admin = self.get_user_by_username(username)
+        if admin is None:
+            admin = self.create_user(
+                username,
+                username,
+                password=self.config.admin_password,
+                role="admin",
+            )
+        self._ensure_default_admin_avatar(admin)
+
+    def _ensure_default_admin_avatar(self, admin: dict[str, Any]) -> None:
+        if admin.get("avatar_upload_id"):
             return
-        self.create_user(
-            username,
-            username,
-            password=self.config.admin_password,
-            role="admin",
+        asset_path = (
+            Path(__file__).resolve().parent
+            / "assets"
+            / "default_admin_avatar.jpg"
         )
+        if not asset_path.is_file():
+            return
+        try:
+            data = asset_path.read_bytes()
+        except OSError:
+            return
+        if not data:
+            return
+        storage_name = f"{uuid.uuid4().hex}.jpg"
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        target = self.uploads_dir / storage_name
+        try:
+            target.write_bytes(data)
+        except OSError:
+            return
+        try:
+            upload = self.create_upload(
+                "user",
+                admin["id"],
+                "image",
+                "default_admin_avatar.jpg",
+                "image/jpeg",
+                len(data),
+                width=512,
+                height=512,
+                storage_name=storage_name,
+            )
+            self.update_user(
+                admin["id"], avatar_upload_id=upload["id"]
+            )
+        except Exception:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def close(self) -> None:
         with self._db_lock:

@@ -208,12 +208,15 @@ def test_help_output_mentions_all_commands(
         assert launcher.main(args, home=home) == 0
         out = capsys.readouterr().out
         for token in (
-            "clawchat gateway start",
-            "clawchat gateway stop",
-            "clawchat gateway restart",
-            "clawchat gateway status",
-            "clawchat gateway logs",
-            "clawchat bots",
+            "catchat start",
+            "catchat stop",
+            "catchat restart",
+            "catchat status",
+            "catchat logs",
+            "catchat bots",
+            "catchat update",
+            "catchat gateway start",
+            "clawchat 与 catchat 完全等价",
             "/switch <bot_id>",
         ):
             assert token in out
@@ -341,6 +344,22 @@ def test_bots_and_gateway_subcommand_routing(
     assert launcher.main(
         ["gateway", "logs", "server", "--lines=7"], home=home
     ) == 0
+    # Top-level catchat shortcuts map to the same gateway handlers.
+    assert launcher.main(["start"], home=home) == 0
+    assert launcher.main(
+        ["start", "--config", "top.yaml"], home=home
+    ) == 0
+    assert launcher.main(["stop"], home=home) == 0
+    assert launcher.main(
+        ["restart", "-c", "top-restart.yaml"], home=home
+    ) == 0
+    assert launcher.main(["logs"], home=home) == 0
+    assert launcher.main(
+        ["logs", "runtime", "-n", "20", "-f"], home=home
+    ) == 0
+    assert launcher.main(
+        ["logs", "server", "--lines=7"], home=home
+    ) == 0
     assert recorded == [
         ("start", None),
         ("start", "custom.yaml"),
@@ -348,6 +367,13 @@ def test_bots_and_gateway_subcommand_routing(
         ("restart", "x.yaml"),
         ("status", None),
         ("status", None),
+        ("logs", ("all", 50, False)),
+        ("logs", ("runtime", 20, True)),
+        ("logs", ("server", 7, False)),
+        ("start", None),
+        ("start", "top.yaml"),
+        ("stop", None),
+        ("restart", "top-restart.yaml"),
         ("logs", ("all", 50, False)),
         ("logs", ("runtime", 20, True)),
         ("logs", ("server", 7, False)),
@@ -763,14 +789,26 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    wrapper = bin_dir / "clawchat"
-    assert wrapper.is_file()
-    assert os.access(wrapper, os.X_OK)
-    content = wrapper.read_text(encoding="utf-8")
-    assert "unset PYTHONPATH" in content
-    assert "unset PYTHONHOME" in content
-    assert f'export CLAWCHAT_HOME="{REPO_ROOT}"' in content
-    assert f'exec "{REPO_ROOT}/.venv/bin/clawchat" "$@"' in content
+    catchat_wrapper = bin_dir / "catchat"
+    clawchat_wrapper = bin_dir / "clawchat"
+    assert catchat_wrapper.is_file()
+    assert clawchat_wrapper.is_file()
+    assert os.access(catchat_wrapper, os.X_OK)
+    assert os.access(clawchat_wrapper, os.X_OK)
+    catchat_content = catchat_wrapper.read_text(encoding="utf-8")
+    clawchat_content = clawchat_wrapper.read_text(encoding="utf-8")
+    for content in (catchat_content, clawchat_content):
+        assert "unset PYTHONPATH" in content
+        assert "unset PYTHONHOME" in content
+        assert f'export CLAWCHAT_HOME="{REPO_ROOT}"' in content
+    catchat_entry = REPO_ROOT / ".venv" / "bin" / "catchat"
+    clawchat_entry = REPO_ROOT / ".venv" / "bin" / "clawchat"
+    if not catchat_entry.is_file():
+        catchat_entry = clawchat_entry
+    if not clawchat_entry.is_file():
+        clawchat_entry = catchat_entry
+    assert f'exec "{catchat_entry}" "$@"' in catchat_content
+    assert f'exec "{clawchat_entry}" "$@"' in clawchat_content
     # --install-only must not initialize project-root .env / bots.yaml / data.
     for path, existed in existed_before.items():
         assert path.exists() == existed
@@ -786,3 +824,309 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
     assert help_result.returncode == 0
     assert "--bin-dir" in help_result.stdout
     assert "--install-only" in help_result.stdout
+    assert "catchat update" in help_result.stdout
+    assert "clawchat" in help_result.stdout
+
+
+# ---------------------------------------------------------------------------
+# catchat update — real local git bare repositories
+# ---------------------------------------------------------------------------
+def _run_git(
+    repo: Path, *args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+        timeout=30,
+    )
+
+
+def _make_update_repos(
+    tmp_path: Path, name: str = "update"
+) -> tuple[Path, Path, Path]:
+    bare = tmp_path / f"{name}_remote.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(bare)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    seed = tmp_path / f"{name}_seed"
+    seed.mkdir()
+    subprocess.run(
+        ["git", "init", "-b", "main", str(seed)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    _run_git(seed, "config", "user.email", "update-test@example.com")
+    _run_git(seed, "config", "user.name", "Update Test")
+    (seed / "app.txt").write_text("version-1\n", encoding="utf-8")
+    (seed / "README.md").write_text("CatChat test repo\n", encoding="utf-8")
+    _run_git(seed, "add", "app.txt", "README.md")
+    _run_git(seed, "commit", "-m", "initial version 1")
+    _run_git(seed, "remote", "add", "origin", str(bare))
+    _run_git(seed, "push", "-u", "origin", "main")
+    home = tmp_path / f"{name}_home"
+    subprocess.run(
+        ["git", "clone", str(bare), str(home)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    _run_git(home, "config", "user.email", "update-test@example.com")
+    _run_git(home, "config", "user.name", "Update Test")
+    return home, bare, seed
+
+
+def _commit_and_push(
+    seed: Path, relative_path: str, content: str, message: str
+) -> str:
+    target = seed / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    _run_git(seed, "add", relative_path)
+    _run_git(seed, "commit", "-m", message)
+    _run_git(seed, "push", "origin", "main")
+    return _run_git(seed, "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+def _head_hash(home: Path) -> str:
+    return _run_git(home, "rev-parse", "--short", "HEAD").stdout.strip()
+
+
+def _prepare_update_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
+    _clear_launcher_env(monkeypatch)
+    bin_dir = tmp_path / "update-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("CATCHAT_SKIP_DEP_SYNC", "1")
+    monkeypatch.setenv("CATCHAT_BIN_DIR", str(bin_dir))
+    monkeypatch.delenv("CLAWCHAT_UPDATE_REMOTE", raising=False)
+    return bin_dir
+
+
+def _seed_protected_assets(home: Path) -> dict[Path, bytes]:
+    protected = {
+        home / ".env": b"LLM_API_KEY=keep-this-env\n",
+        home / "bots.yaml": b"bots:\n  - id: xiaohe\n",
+        home / "data" / "chat.sqlite": b"sqlite-preserved-bytes",
+        home / "bots" / "xiaohe" / "SOUL.md": "人格设定不可丢\n".encode(),
+        home / "docs" / "local-note.md": b"local docs note\n",
+    }
+    for path, content in protected.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return protected
+
+
+def test_catchat_update_check_and_up_to_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, _bare, seed = _make_update_repos(tmp_path, "check")
+    _prepare_update_env(monkeypatch, tmp_path)
+    protected = _seed_protected_assets(home)
+    before_hash = _head_hash(home)
+    monkeypatch.setattr(
+        launcher, "_gateway_restart", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("restart should not be called"))
+    )
+    remote_hash = _commit_and_push(
+        seed, "app.txt", "version-2\n", "feat: add version 2"
+    )
+
+    assert launcher.main(["update", "--check"], home=home) == 0
+    out = capsys.readouterr().out
+    assert before_hash in out
+    assert remote_hash in out
+    assert "feat: add version 2" in out
+    assert "可更新" in out
+    assert _head_hash(home) == before_hash
+    assert (home / "app.txt").read_text(encoding="utf-8") == "version-1\n"
+    for path, content in protected.items():
+        assert path.read_bytes() == content
+
+    # Already up to date after check on an equal HEAD? First fast-forward
+    # without restart, then verify the idempotent latest-version path.
+    assert launcher.main(["update", "--no-restart"], home=home) == 0
+    capsys.readouterr()
+    updated_hash = _head_hash(home)
+    assert updated_hash != before_hash
+    assert (home / "app.txt").read_text(encoding="utf-8") == "version-2\n"
+    assert launcher.main(["update", "--no-restart"], home=home) == 0
+    latest_out = capsys.readouterr().out
+    assert "已是最新版本" in latest_out
+    assert _head_hash(home) == updated_hash
+
+
+def test_catchat_update_fast_forward_preserves_assets_and_wrappers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, _bare, seed = _make_update_repos(tmp_path, "apply")
+    bin_dir = _prepare_update_env(monkeypatch, tmp_path)
+    protected = _seed_protected_assets(home)
+    for name in ("catchat", "clawchat"):
+        wrapper = bin_dir / name
+        wrapper.write_text(
+            "#!/usr/bin/env bash\n"
+            f'export CLAWCHAT_HOME="{home.resolve()}"\n'
+            'exec "old" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(wrapper, 0o755)
+    recorded_restart: list[Any] = []
+    monkeypatch.setattr(
+        launcher,
+        "_gateway_is_running",
+        lambda _home: True,
+    )
+    monkeypatch.setattr(
+        launcher,
+        "_gateway_restart",
+        lambda *args, **kwargs: recorded_restart.append((args, kwargs)) or 0,
+    )
+    before_hash = _head_hash(home)
+    remote_hash = _commit_and_push(
+        seed, "app.txt", "version-3\n", "feat: apply version 3"
+    )
+
+    assert launcher.main(["update", "--no-restart"], home=home) == 0
+    out = capsys.readouterr().out
+    assert "CatChat 更新完成" in out
+    assert before_hash in out
+    assert remote_hash in out
+    assert "feat: apply version 3" in out
+    assert "已完整保留" in out
+    assert "跳过重启" in out
+    assert recorded_restart == []
+    assert _head_hash(home) != before_hash
+    assert (home / "app.txt").read_text(encoding="utf-8") == "version-3\n"
+    for path, content in protected.items():
+        assert path.read_bytes() == content
+
+    catchat_content = (bin_dir / "catchat").read_text(encoding="utf-8")
+    clawchat_content = (bin_dir / "clawchat").read_text(encoding="utf-8")
+    assert f'CLAWCHAT_HOME="{home.resolve()}"' in catchat_content
+    assert (
+        f'exec "{home.resolve()}/.venv/bin/catchat" "$@"'
+        in catchat_content
+    )
+    assert (
+        f'exec "{home.resolve()}/.venv/bin/clawchat" "$@"'
+        in clawchat_content
+    )
+    assert os.access(bin_dir / "catchat", os.X_OK)
+    assert os.access(bin_dir / "clawchat", os.X_OK)
+
+
+def test_catchat_update_blocks_dirty_and_diverged_worktrees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1) Dirty tracked working tree blocks update without destructive reset.
+    home, _bare, seed = _make_update_repos(tmp_path, "dirty")
+    _prepare_update_env(monkeypatch, tmp_path)
+    _commit_and_push(
+        seed, "app.txt", "version-2\n", "feat: v2 for dirty test"
+    )
+    (home / "app.txt").write_text("local uncommitted edit\n", encoding="utf-8")
+    before_hash = _head_hash(home)
+    code = launcher.main(["update", "--no-restart"], home=home)
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert code != 0
+    assert "git stash" in combined
+    assert "app.txt" in combined
+    assert _head_hash(home) == before_hash
+    assert (home / "app.txt").read_text(encoding="utf-8") == (
+        "local uncommitted edit\n"
+    )
+
+    # 2) Diverged local/remote history is rejected (never reset --hard).
+    div_home, _div_bare, div_seed = _make_update_repos(
+        tmp_path, "diverged"
+    )
+    _prepare_update_env(monkeypatch, tmp_path)
+    (div_home / "local.txt").write_text("local commit\n", encoding="utf-8")
+    _run_git(div_home, "add", "local.txt")
+    _run_git(div_home, "commit", "-m", "local commit")
+    local_hash = _head_hash(div_home)
+    _commit_and_push(
+        div_seed, "remote.txt", "remote commit\n", "remote commit"
+    )
+    code = launcher.main(["update", "--no-restart"], home=div_home)
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert code != 0
+    assert "分叉" in combined
+    assert "手动" in combined
+    assert _head_hash(div_home) == local_hash
+    assert (div_home / "local.txt").read_text(encoding="utf-8") == (
+        "local commit\n"
+    )
+    assert not (div_home / "remote.txt").exists()
+
+
+def test_catchat_update_restart_policy_and_non_git_guidance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, _bare, seed = _make_update_repos(tmp_path, "restart")
+    _prepare_update_env(monkeypatch, tmp_path)
+    restart_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def fake_restart(*args: Any, **kwargs: Any) -> int:
+        restart_calls.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr(launcher, "_gateway_restart", fake_restart)
+    running = {"value": True}
+    monkeypatch.setattr(
+        launcher, "_gateway_is_running", lambda _home: running["value"]
+    )
+    _commit_and_push(seed, "app.txt", "version-2\n", "feat: restart v2")
+
+    # Running before update + --no-restart -> no restart.
+    assert launcher.main(["update", "--no-restart"], home=home) == 0
+    out = capsys.readouterr().out
+    assert "跳过重启" in out
+    assert restart_calls == []
+
+    # Running before update + no flag -> automatic restart.
+    _commit_and_push(seed, "app.txt", "version-3\n", "feat: restart v3")
+    assert launcher.main(["update"], home=home) == 0
+    out = capsys.readouterr().out
+    assert "自动重启" in out
+    assert len(restart_calls) == 1
+    args, _kwargs = restart_calls[0]
+    assert args and Path(args[0]).resolve() == home.resolve()
+
+    # Not running before update -> never auto-start even without --no-restart.
+    running["value"] = False
+    restart_calls.clear()
+    _commit_and_push(seed, "app.txt", "version-4\n", "feat: restart v4")
+    assert launcher.main(["update"], home=home) == 0
+    out = capsys.readouterr().out
+    assert "未运行" in out or "未自动启动" in out
+    assert restart_calls == []
+
+    # Non-Git directory gives clear guidance and nonzero exit.
+    not_repo = tmp_path / "not-a-repo"
+    not_repo.mkdir()
+    code = launcher.main(["update"], home=not_repo)
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert code != 0
+    assert "Git" in combined
+
