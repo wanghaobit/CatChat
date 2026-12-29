@@ -1,6 +1,6 @@
 [project]
 name = "clawchat"
-version = "2.0.0"
+version = "2.1.0"
 description = "ClawChat v2: Self-hosted multi-bot unified-session chat & social feed platform"
 requires-python = ">=3.11"
 dependencies = [

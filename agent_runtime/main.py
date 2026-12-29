@@ -302,7 +302,10 @@ class AgentRuntimeManager:
     # Local control bus app
     # ------------------------------------------------------------------
     def create_local_app(self) -> FastAPI:
-        app = FastAPI(title="ClawChat Agent Runtime Local Bus", version="2.0.0")
+        app = FastAPI(
+            title="CatChat Agent Runtime Local Bus",
+            version="2.1.0",
+        )
 
         @app.get("/local/health")
         async def health() -> dict[str, Any]:
