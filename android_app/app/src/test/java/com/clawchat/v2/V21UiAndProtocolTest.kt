@@ -8,13 +8,17 @@ import com.clawchat.v2.data.remote.AppJson
 import com.clawchat.v2.data.remote.BotProfile
 import com.clawchat.v2.data.remote.BotUpdated
 import com.clawchat.v2.data.remote.HeartbeatConfigView
+import com.clawchat.v2.data.remote.RuntimeBotConfigView
 import com.clawchat.v2.data.remote.RuntimeConfigView
 import com.clawchat.v2.data.remote.SlashCommandReceipt
 import com.clawchat.v2.data.remote.SocialDriveView
 import com.clawchat.v2.data.remote.TestLlmRequest
 import com.clawchat.v2.data.remote.UpdateBotRuntimeRequest
 import com.clawchat.v2.data.remote.WsEvent
+import com.clawchat.v2.data.repo.ChatRepository
 import com.clawchat.v2.data.repo.OutboxState
+import com.clawchat.v2.data.repo.shouldUpdateDirectTitleOnProfileEvent
+import com.clawchat.v2.ui.admin.matchServerAndRuntimeBot
 import com.clawchat.v2.ui.common.computeImageThumbnailDp
 import com.clawchat.v2.ui.common.formatDateGroupLabel
 import com.clawchat.v2.ui.common.groupMessagesByDate
@@ -31,7 +35,9 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -486,6 +492,130 @@ class V21UiAndProtocolTest {
         assertEquals("mock", testBody["provider"])
         assertEquals("mock-model", testBody["model"])
         assertTrue(globalRaw.contains("\"providers\""))
+    }
+
+    @Test
+    fun matchesServerUuidWithRuntimeAccountIdBothDirections() {
+        val serverUuid = "550e8400-e29b-41d4-a716-446655440000"
+        val serverBot = BotProfile(
+            id = serverUuid,
+            accountId = "xiaohe",
+            displayName = "小禾",
+            bio = "咖啡与代码"
+        )
+        val runtimeBot = RuntimeBotConfigView(
+            id = "xiaohe",
+            accountId = "xiaohe",
+            displayName = "小禾",
+            enableShell = true
+        )
+        val byUuid = matchServerAndRuntimeBot(
+            serverBots = listOf(serverBot),
+            runtimeBots = listOf(runtimeBot),
+            routeBotId = serverUuid
+        )
+        assertNotNull(byUuid)
+        assertEquals(serverUuid, byUuid!!.serverBotId)
+        assertEquals("xiaohe", byUuid.accountId)
+        assertEquals("xiaohe", byUuid.runtimeBot?.accountId)
+        assertEquals(serverUuid, byUuid.first.id)
+        assertEquals(runtimeBot, byUuid.second)
+        val (matchedServer, matchedRuntime) = byUuid
+        assertEquals(serverUuid, matchedServer.id)
+        assertEquals("xiaohe", matchedRuntime?.accountId)
+
+        val bySlug = matchServerAndRuntimeBot(
+            serverBots = listOf(serverBot),
+            runtimeBots = listOf(runtimeBot),
+            routeBotId = "xiaohe"
+        )
+        assertNotNull(bySlug)
+        assertEquals(serverUuid, bySlug!!.serverBotId)
+        assertEquals("xiaohe", bySlug.accountId)
+        assertEquals(runtimeBot, bySlug.runtimeBot)
+
+        // Runtime offline (503): server bot still resolves for profile edits.
+        val offline = matchServerAndRuntimeBot(
+            serverBots = listOf(serverBot),
+            runtimeBots = emptyList(),
+            routeBotId = serverUuid
+        )
+        assertNotNull(offline)
+        assertEquals(serverUuid, offline!!.serverBotId)
+        assertEquals("xiaohe", offline.accountId)
+        assertNull(offline.runtimeBot)
+        assertNull(
+            matchServerAndRuntimeBot(
+                serverBots = listOf(serverBot),
+                runtimeBots = listOf(runtimeBot),
+                routeBotId = "missing-bot"
+            )
+        )
+    }
+
+    @Test
+    fun selfProfileEventDoesNotOverwriteDirectConversationTitle() {
+        assertFalse(
+            shouldUpdateDirectTitleOnProfileEvent(
+                senderType = "user",
+                profileId = "u-self",
+                currentUserId = "u-self"
+            )
+        )
+        assertFalse(
+            ChatRepository.shouldUpdateDirectTitleOnProfileEvent(
+                senderType = "user",
+                profileId = "u-self",
+                currentUserId = "u-self"
+            )
+        )
+        assertTrue(
+            shouldUpdateDirectTitleOnProfileEvent(
+                senderType = "user",
+                profileId = "u-other",
+                currentUserId = "u-self"
+            )
+        )
+        assertTrue(
+            shouldUpdateDirectTitleOnProfileEvent(
+                senderType = "bot",
+                profileId = "u-self",
+                currentUserId = "u-self"
+            )
+        )
+        assertTrue(
+            shouldUpdateDirectTitleOnProfileEvent(
+                senderType = "user",
+                profileId = "u-any",
+                currentUserId = null
+            )
+        )
+    }
+
+    @Test
+    fun notificationIdsAreStablePositiveAndNeverKeepaliveId() {
+        assertEquals(1001, CatChatNotificationHelper.KEEPALIVE_NOTIFICATION_ID)
+        val conversations = listOf(
+            "conv-1",
+            "conv-2",
+            "550e8400-e29b-41d4-a716-446655440000",
+            ""
+        )
+        val ids = conversations.map {
+            CatChatNotificationHelper.notificationIdForConversation(it)
+        }
+        ids.forEach { id ->
+            assertTrue(id > 0)
+            assertNotEquals(1001, id)
+        }
+        assertEquals(
+            ids[0],
+            CatChatNotificationHelper.notificationIdForConversation("conv-1")
+        )
+        assertEquals(ids[0], notificationIdForConversation("conv-1"))
+        assertNotEquals(ids[0], ids[1])
+        val range = 2000..(2000 + 0x0fffffff)
+        ids.forEach { assertTrue(it in range) }
     }
 
     @Test

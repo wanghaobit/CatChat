@@ -50,13 +50,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import com.clawchat.v2.AppContainer
 import com.clawchat.v2.data.remote.AdminUpdateBotRequest
 import com.clawchat.v2.data.remote.ApiException
+import com.clawchat.v2.data.remote.BotProfile
 import com.clawchat.v2.data.remote.HeartbeatConfigView
 import com.clawchat.v2.data.remote.LlmConfigUpdate
+import com.clawchat.v2.data.remote.RuntimeBotConfigView
 import com.clawchat.v2.data.remote.RuntimeConfigView
 import com.clawchat.v2.data.remote.SocialDriveView
 import com.clawchat.v2.data.remote.TestLlmRequest
@@ -193,6 +196,44 @@ private fun RuntimeErrorState(
     }
 }
 
+data class BotRuntimeMatch(
+    val serverBot: BotProfile,
+    val runtimeBot: RuntimeBotConfigView?
+) {
+    val first: BotProfile
+        get() = serverBot
+    val second: RuntimeBotConfigView?
+        get() = runtimeBot
+    val serverBotId: String
+        get() = serverBot.id
+    val accountId: String
+        get() = serverBot.accountId.ifBlank { serverBot.id }
+}
+
+/**
+ * Resolves the chat_server bot record (UUID key) and the runtime config view
+ * (bots.yaml slug key). Admin profile APIs must use the server UUID; runtime
+ * config APIs and LLM fallback targeting must use the immutable accountId.
+ */
+fun matchServerAndRuntimeBot(
+    serverBots: List<BotProfile>,
+    runtimeBots: List<RuntimeBotConfigView>,
+    routeBotId: String
+): BotRuntimeMatch? {
+    if (routeBotId.isBlank()) return null
+    val serverBot = serverBots.firstOrNull {
+        it.id == routeBotId || it.accountId == routeBotId
+    } ?: return null
+    val accountId = serverBot.accountId.ifBlank { serverBot.id }
+    val runtimeBot = runtimeBots.firstOrNull {
+        it.accountId == accountId || it.id == accountId
+    }
+    return BotRuntimeMatch(
+        serverBot = serverBot,
+        runtimeBot = runtimeBot
+    )
+}
+
 @Composable
 fun AdminBotConfigScreen(
     container: AppContainer,
@@ -202,12 +243,11 @@ fun AdminBotConfigScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentUser = remember { container.prefs.currentUser() }
-    var config by remember { mutableStateOf<RuntimeConfigView?>(null) }
-    var botProfile by remember {
-        mutableStateOf<com.clawchat.v2.data.remote.BotProfile?>(null)
-    }
+    var match by remember { mutableStateOf<BotRuntimeMatch?>(null) }
     var loading by remember { mutableStateOf(true) }
     var loadError by remember { mutableStateOf<String?>(null) }
+    var runtimeOfflineMessage by remember { mutableStateOf<String?>(null) }
+    var runtimeErrorDetail by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
     var uploadingAvatar by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
@@ -215,99 +255,116 @@ fun AdminBotConfigScreen(
     var testOk by remember { mutableStateOf<Boolean?>(null) }
     var saveError by remember { mutableStateOf<String?>(null) }
 
-    val bot = remember(config, botId) {
-        config?.bots?.firstOrNull {
-            it.id == botId || it.accountId == botId
-        }
-    }
+    val serverBot = match?.serverBot
+    val runtimeBot = match?.runtimeBot
+    val runtimeKey = runtimeBot?.id ?: serverBot?.id
 
-    var displayName by remember(bot?.id) {
-        mutableStateOf(bot?.displayName.orEmpty())
+    var displayName by remember(serverBot?.id) {
+        mutableStateOf(serverBot?.displayName.orEmpty())
     }
-    var bio by remember(bot?.id) {
-        mutableStateOf("")
+    var bio by remember(serverBot?.id) {
+        mutableStateOf(serverBot?.bio.orEmpty())
     }
-    var groupThreshold by remember(bot?.id) {
-        mutableStateOf(bot?.social?.groupReplyThreshold ?: 55)
+    var groupThreshold by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.social?.groupReplyThreshold ?: 55)
     }
-    var feedThreshold by remember(bot?.id) {
-        mutableStateOf(bot?.social?.feedReplyThreshold ?: 60)
+    var feedThreshold by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.social?.feedReplyThreshold ?: 60)
     }
-    var continuationDrive by remember(bot?.id) {
-        mutableStateOf(bot?.social?.turnContinuationDrive ?: 25)
+    var continuationDrive by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.social?.turnContinuationDrive ?: 25)
     }
-    var proactivePostDrive by remember(bot?.id) {
-        mutableStateOf(bot?.social?.proactiveFeedPostDrive ?: 25)
+    var proactivePostDrive by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.social?.proactiveFeedPostDrive ?: 25)
     }
-    var proactiveDmDrive by remember(bot?.id) {
-        mutableStateOf(bot?.social?.proactiveDmDrive ?: 15)
+    var proactiveDmDrive by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.social?.proactiveDmDrive ?: 15)
     }
-    var heartbeatEnabled by remember(bot?.id) {
-        mutableStateOf(bot?.heartbeat?.enabled ?: false)
+    var heartbeatEnabled by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.heartbeat?.enabled ?: false)
     }
-    var minInterval by remember(bot?.id) {
-        mutableStateOf((bot?.heartbeat?.minIntervalMinutes ?: 60).toString())
+    var minInterval by remember(runtimeKey) {
+        mutableStateOf((runtimeBot?.heartbeat?.minIntervalMinutes ?: 60).toString())
     }
-    var maxInterval by remember(bot?.id) {
-        mutableStateOf((bot?.heartbeat?.maxIntervalMinutes ?: 240).toString())
+    var maxInterval by remember(runtimeKey) {
+        mutableStateOf((runtimeBot?.heartbeat?.maxIntervalMinutes ?: 240).toString())
     }
-    var quietStart by remember(bot?.id) {
-        mutableStateOf(bot?.heartbeat?.quietHoursStart.orEmpty())
+    var quietStart by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.heartbeat?.quietHoursStart.orEmpty())
     }
-    var quietEnd by remember(bot?.id) {
-        mutableStateOf(bot?.heartbeat?.quietHoursEnd.orEmpty())
+    var quietEnd by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.heartbeat?.quietHoursEnd.orEmpty())
     }
-    var maxDailyPosts by remember(bot?.id) {
-        mutableStateOf((bot?.heartbeat?.maxDailyProactivePosts ?: 3).toString())
+    var maxDailyPosts by remember(runtimeKey) {
+        mutableStateOf((runtimeBot?.heartbeat?.maxDailyProactivePosts ?: 3).toString())
     }
-    var maxDailyDms by remember(bot?.id) {
-        mutableStateOf((bot?.heartbeat?.maxDailyProactiveDms ?: 1).toString())
+    var maxDailyDms by remember(runtimeKey) {
+        mutableStateOf((runtimeBot?.heartbeat?.maxDailyProactiveDms ?: 1).toString())
     }
-    var enableShell by remember(bot?.id) {
-        mutableStateOf(bot?.enableShell ?: false)
+    var enableShell by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.enableShell ?: false)
     }
-    var useCustomLlm by remember(bot?.id) {
-        mutableStateOf(bot?.useCustomLlm ?: false)
+    var useCustomLlm by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.useCustomLlm ?: false)
     }
-    var provider by remember(bot?.id) {
-        mutableStateOf(bot?.llmOverride?.provider.orEmpty())
+    var provider by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.llmOverride?.provider.orEmpty())
     }
-    var baseUrl by remember(bot?.id) {
-        mutableStateOf(bot?.llmOverride?.baseUrl.orEmpty())
+    var baseUrl by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.llmOverride?.baseUrl.orEmpty())
     }
-    var model by remember(bot?.id) {
-        mutableStateOf(bot?.llmOverride?.model.orEmpty())
+    var model by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.llmOverride?.model.orEmpty())
     }
-    var triageModel by remember(bot?.id) {
-        mutableStateOf(bot?.llmOverride?.triageModel.orEmpty())
+    var triageModel by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.llmOverride?.triageModel.orEmpty())
     }
-    var apiKey by remember(bot?.id) { mutableStateOf("") }
+    var apiKey by remember(runtimeKey) { mutableStateOf("") }
 
     fun loadConfig() {
         loading = true
         loadError = null
+        runtimeOfflineMessage = null
+        runtimeErrorDetail = null
         scope.launch {
-            try {
-                val loaded = container.apiClient.getRuntimeConfig()
-                config = loaded
-                val loadedBot = loaded.bots.firstOrNull {
-                    it.id == botId || it.accountId == botId
-                }
-                if (loadedBot != null) {
-                    val profiles = runCatching {
-                        container.apiClient.getBots()
-                    }.getOrDefault(emptyList())
-                    val fullBot = profiles.firstOrNull {
-                        it.id == loadedBot.id
-                    }
-                    botProfile = fullBot
-                    bio = fullBot?.bio.orEmpty()
-                }
+            var serverError: String? = null
+            var runtimeError: String? = null
+            val serverBots = try {
+                container.apiClient.getBots()
             } catch (error: Exception) {
-                loadError = runtimeErrorMessage(error)
-            } finally {
-                loading = false
+                serverError = runtimeErrorMessage(error)
+                null
             }
+            val runtimeConfig = try {
+                container.apiClient.getRuntimeConfig()
+            } catch (error: Exception) {
+                runtimeError = runtimeErrorMessage(error)
+                null
+            }
+            if (serverBots == null) {
+                loadError = serverError ?: "无法加载 Bot 资料"
+                loading = false
+                return@launch
+            }
+            val matched = matchServerAndRuntimeBot(
+                serverBots = serverBots,
+                runtimeBots = runtimeConfig?.bots.orEmpty(),
+                routeBotId = botId
+            )
+            if (matched == null) {
+                loadError = "未找到该 Bot 配置"
+                loading = false
+                return@launch
+            }
+            match = matched
+            runtimeOfflineMessage = when {
+                runtimeConfig == null -> "运行时离线，仅可编辑基础资料"
+                matched.runtimeBot == null ->
+                    "运行时暂未返回该 Bot 配置，仅可编辑基础资料"
+                else -> null
+            }
+            runtimeErrorDetail = runtimeError
+            loading = false
         }
     }
 
@@ -318,7 +375,7 @@ fun AdminBotConfigScreen(
     val avatarLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        val target = bot
+        val target = match
         if (uri != null && target != null && !uploadingAvatar) {
             uploadingAvatar = true
             scope.launch {
@@ -328,12 +385,11 @@ fun AdminBotConfigScreen(
                         showToast(context, "读取图片失败")
                     } else {
                         val updatedBot = container.apiClient.adminUpdateBot(
-                            target.id,
+                            target.serverBotId,
                             AdminUpdateBotRequest(avatarUploadId = uploadId)
                         )
-                        botProfile = updatedBot
+                        match = target.copy(serverBot = updatedBot)
                         showToast(context, "头像已更新")
-                        loadConfig()
                     }
                 } catch (error: Exception) {
                     showToast(
@@ -348,7 +404,8 @@ fun AdminBotConfigScreen(
     }
 
     fun runSave() {
-        if (saving || bot == null) return
+        val currentMatch = match
+        if (saving || currentMatch == null) return
         val name = displayName.trim()
         if (name.isEmpty()) {
             saveError = "昵称不能为空"
@@ -359,50 +416,94 @@ fun AdminBotConfigScreen(
         scope.launch {
             try {
                 val updatedProfile = container.apiClient.adminUpdateBot(
-                    bot.id,
+                    currentMatch.serverBotId,
                     AdminUpdateBotRequest(displayName = name, bio = bio.trim())
                 )
-                botProfile = updatedProfile
-                val llmOverride = if (useCustomLlm) {
-                    LlmConfigUpdate(
-                        provider = provider.trim().takeIf { it.isNotBlank() },
-                        baseUrl = baseUrl.trim().takeIf { it.isNotBlank() },
-                        apiKey = apiKey.takeIf { it.isNotBlank() },
-                        model = model.trim().takeIf { it.isNotBlank() },
-                        triageModel = triageModel.trim().takeIf {
-                            it.isNotBlank()
+                var updatedMatch = currentMatch.copy(serverBot = updatedProfile)
+                match = updatedMatch
+                if (currentMatch.runtimeBot != null) {
+                    try {
+                        val llmOverride = if (useCustomLlm) {
+                            LlmConfigUpdate(
+                                provider = provider.trim().takeIf {
+                                    it.isNotBlank()
+                                },
+                                baseUrl = baseUrl.trim().takeIf {
+                                    it.isNotBlank()
+                                },
+                                apiKey = apiKey.takeIf { it.isNotBlank() },
+                                model = model.trim().takeIf {
+                                    it.isNotBlank()
+                                },
+                                triageModel = triageModel.trim().takeIf {
+                                    it.isNotBlank()
+                                }
+                            )
+                        } else {
+                            null
                         }
-                    )
+                        val updated = container.apiClient.updateRuntimeBot(
+                            currentMatch.accountId,
+                            UpdateBotRuntimeRequest(
+                                useCustomLlm = useCustomLlm,
+                                llmOverride = llmOverride,
+                                social = SocialDriveView(
+                                    groupReplyThreshold = groupThreshold,
+                                    feedReplyThreshold = feedThreshold,
+                                    turnContinuationDrive = continuationDrive,
+                                    proactiveFeedPostDrive = proactivePostDrive,
+                                    proactiveDmDrive = proactiveDmDrive
+                                ),
+                                heartbeat = HeartbeatConfigView(
+                                    enabled = heartbeatEnabled,
+                                    minIntervalMinutes = minInterval.toIntOrNull() ?: 60,
+                                    maxIntervalMinutes = maxInterval.toIntOrNull() ?: 240,
+                                    quietHoursStart = quietStart.trim(),
+                                    quietHoursEnd = quietEnd.trim(),
+                                    maxDailyProactivePosts =
+                                        maxDailyPosts.toIntOrNull() ?: 3,
+                                    maxDailyProactiveDms =
+                                        maxDailyDms.toIntOrNull() ?: 1
+                                ),
+                                enableShell = enableShell
+                            )
+                        )
+                        val refreshedRuntime = updated.bots.firstOrNull {
+                            it.accountId == currentMatch.accountId ||
+                                it.id == currentMatch.accountId
+                        }
+                        updatedMatch = if (refreshedRuntime != null) {
+                            updatedMatch.copy(runtimeBot = refreshedRuntime)
+                        } else {
+                            updatedMatch
+                        }
+                        match = updatedMatch
+                        runtimeOfflineMessage = null
+                        apiKey = ""
+                        showToast(context, "已保存并即时生效")
+                    } catch (error: Exception) {
+                        if (
+                            error is ApiException &&
+                            (
+                                error.statusCode == 503 ||
+                                    error.code == "RUNTIME_OFFLINE"
+                                )
+                        ) {
+                            runtimeOfflineMessage =
+                                "运行时离线，仅可编辑基础资料"
+                        }
+                        saveError =
+                            "基础资料已保存，运行时配置更新失败：${
+                                runtimeErrorMessage(error)
+                            }"
+                    }
                 } else {
-                    null
-                }
-                val updated = container.apiClient.updateRuntimeBot(
-                    bot.accountId,
-                    UpdateBotRuntimeRequest(
-                        useCustomLlm = useCustomLlm,
-                        llmOverride = llmOverride,
-                        social = SocialDriveView(
-                            groupReplyThreshold = groupThreshold,
-                            feedReplyThreshold = feedThreshold,
-                            turnContinuationDrive = continuationDrive,
-                            proactiveFeedPostDrive = proactivePostDrive,
-                            proactiveDmDrive = proactiveDmDrive
-                        ),
-                        heartbeat = HeartbeatConfigView(
-                            enabled = heartbeatEnabled,
-                            minIntervalMinutes = minInterval.toIntOrNull() ?: 60,
-                            maxIntervalMinutes = maxInterval.toIntOrNull() ?: 240,
-                            quietHoursStart = quietStart.trim(),
-                            quietHoursEnd = quietEnd.trim(),
-                            maxDailyProactivePosts = maxDailyPosts.toIntOrNull() ?: 3,
-                            maxDailyProactiveDms = maxDailyDms.toIntOrNull() ?: 1
-                        ),
-                        enableShell = enableShell
+                    apiKey = ""
+                    showToast(
+                        context,
+                        "基础资料已保存（运行时离线，运行时配置未同步）"
                     )
-                )
-                config = updated
-                apiKey = ""
-                showToast(context, "已保存并即时生效")
+                }
             } catch (error: Exception) {
                 saveError = runtimeErrorMessage(error)
             } finally {
@@ -412,7 +513,10 @@ fun AdminBotConfigScreen(
     }
 
     fun runLlmTest() {
-        if (testing || bot == null) return
+        val currentMatch = match
+        if (testing || currentMatch == null || currentMatch.runtimeBot == null) {
+            return
+        }
         testing = true
         testMessage = "正在测试连接…"
         testOk = null
@@ -424,7 +528,7 @@ fun AdminBotConfigScreen(
                         baseUrl = baseUrl.trim().takeIf { it.isNotBlank() },
                         apiKey = apiKey.takeIf { it.isNotBlank() },
                         model = model.trim().takeIf { it.isNotBlank() },
-                        fallbackBotId = bot.accountId
+                        fallbackBotId = currentMatch.accountId
                     )
                 )
                 testOk = response.ok
@@ -449,7 +553,7 @@ fun AdminBotConfigScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "编辑 Bot${bot?.displayName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}",
+                        text = "编辑 Bot${match?.serverBot?.displayName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}",
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
@@ -468,6 +572,7 @@ fun AdminBotConfigScreen(
             )
         }
     ) { innerPadding ->
+        val activeMatch = match
         when {
             currentUser?.role != "admin" -> {
                 Box(
@@ -479,7 +584,7 @@ fun AdminBotConfigScreen(
                     Text("仅管理员可访问 Bot 配置")
                 }
             }
-            loading && config == null -> {
+            loading && activeMatch == null -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -487,7 +592,7 @@ fun AdminBotConfigScreen(
                     contentAlignment = Alignment.Center
                 ) { CircularProgressIndicator() }
             }
-            loadError != null && config == null -> {
+            loadError != null && activeMatch == null -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -499,7 +604,7 @@ fun AdminBotConfigScreen(
                     )
                 }
             }
-            bot == null -> {
+            activeMatch == null -> {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -515,6 +620,11 @@ fun AdminBotConfigScreen(
                 }
             }
             else -> {
+                val runtimeUnavailable =
+                    activeMatch.runtimeBot == null ||
+                        runtimeOfflineMessage != null
+                val configBot = activeMatch.runtimeBot
+                    ?: RuntimeBotConfigView()
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -526,9 +636,9 @@ fun AdminBotConfigScreen(
                     ConfigSection(title = "基础资料") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             UserAvatar(
-                                url = botProfile?.avatarUrl,
+                                url = activeMatch.serverBot.avatarUrl,
                                 displayName = displayName.ifBlank {
-                                    bot.displayName
+                                    activeMatch.serverBot.displayName
                                 },
                                 size = 58.dp
                             )
@@ -573,6 +683,23 @@ fun AdminBotConfigScreen(
                         )
                     }
 
+                    if (runtimeUnavailable) {
+                        ConfigSection(title = "运行时配置") {
+                            Text(
+                                text = runtimeOfflineMessage
+                                    ?: "运行时离线，仅可编辑基础资料",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (!runtimeErrorDetail.isNullOrBlank()) {
+                                Text(
+                                    text = runtimeErrorDetail.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    } else {
                     ConfigSection(title = "社交驱动参数") {
                         LabeledSlider(
                             label = "群聊回复门槛",
@@ -715,9 +842,9 @@ fun AdminBotConfigScreen(
                         if (!useCustomLlm) {
                             Text(
                                 text = "当前跟随全局默认：${
-                                    bot.resolvedLlm.provider.ifBlank { "默认" }
+                                    configBot.resolvedLlm.provider.ifBlank { "默认" }
                                 } / ${
-                                    bot.resolvedLlm.model.ifBlank { "默认模型" }
+                                    configBot.resolvedLlm.model.ifBlank { "默认模型" }
                                 }",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -756,10 +883,11 @@ fun AdminBotConfigScreen(
                                 onValueChange = { apiKey = it },
                                 label = { Text("API Key（留空保留已存密钥）") },
                                 singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            val masked = bot.llmOverride.apiKeyMasked
-                                ?: bot.resolvedLlm.apiKeyMasked
+                            val masked = configBot.llmOverride.apiKeyMasked
+                                ?: configBot.resolvedLlm.apiKeyMasked
                             if (!masked.isNullOrBlank()) {
                                 Text(
                                     text = "当前已存密钥：$masked",
@@ -794,6 +922,7 @@ fun AdminBotConfigScreen(
                             }
                         }
                     }
+                    }
 
                     if (saveError != null) {
                         Text(
@@ -818,7 +947,13 @@ fun AdminBotConfigScreen(
                             Spacer(Modifier.width(8.dp))
                             Text("保存中…")
                         } else {
-                            Text("保存并热生效")
+                            Text(
+                                if (runtimeUnavailable) {
+                                    "保存基础资料"
+                                } else {
+                                    "保存并热生效"
+                                }
+                            )
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -860,6 +995,7 @@ fun AdminGlobalLlmScreen(
     var llmBaseUrl by remember { mutableStateOf("") }
     var llmModel by remember { mutableStateOf("") }
     var llmTriageModel by remember { mutableStateOf("") }
+    var llmContextWindowTokens by remember { mutableStateOf("") }
     var llmApiKey by remember { mutableStateOf("") }
 
     var newProviderName by remember { mutableStateOf("") }
@@ -883,6 +1019,8 @@ fun AdminGlobalLlmScreen(
             llmBaseUrl = loaded.defaultLlm.baseUrl
             llmModel = loaded.defaultLlm.model
             llmTriageModel = loaded.defaultLlm.triageModel
+            llmContextWindowTokens =
+                loaded.defaultLlm.contextWindowTokens?.toString().orEmpty()
             llmApiKey = ""
         }
     }
@@ -963,13 +1101,14 @@ fun AdminGlobalLlmScreen(
                 if (llmApiKey.isNotBlank()) {
                     llmPayload["apiKey"] = llmApiKey
                 }
+                llmContextWindowTokens.trim().toIntOrNull()?.let {
+                    llmPayload["contextWindowTokens"] = it
+                }
                 val payload = mutableMapOf<String, Any?>(
+                    "timezone" to timezone.trim(),
                     "providers" to providerPayload,
                     "defaultLlm" to llmPayload
                 )
-                if (timezone.isNotBlank()) {
-                    payload["timezone"] = timezone.trim()
-                }
                 val updated = container.apiClient.updateRuntimeGlobal(payload)
                 applyConfig(updated, force = true)
                 showToast(context, "全局配置已保存并热生效")
@@ -1163,6 +1302,7 @@ fun AdminGlobalLlmScreen(
                                         },
                                         label = { Text("API Key（留空保留已存密钥）") },
                                         singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
@@ -1200,6 +1340,7 @@ fun AdminGlobalLlmScreen(
                             onValueChange = { newProviderApiKey = it },
                             label = { Text("API Key（可选）") },
                             singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedButton(
@@ -1240,10 +1381,21 @@ fun AdminGlobalLlmScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
+                            value = llmContextWindowTokens,
+                            onValueChange = { llmContextWindowTokens = it },
+                            label = { Text("上下文窗口 Tokens（可选）") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
                             value = llmApiKey,
                             onValueChange = { llmApiKey = it },
                             label = { Text("API Key（留空保留已存密钥）") },
                             singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
                         )
                         val masked = config?.defaultLlm?.apiKeyMasked

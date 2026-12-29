@@ -88,6 +88,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.clawchat.v2.AppContainer
+import com.clawchat.v2.CatChatNotificationHelper
 import com.clawchat.v2.data.local.ConversationEntity
 import com.clawchat.v2.data.local.MessageEntity
 import com.clawchat.v2.data.remote.ApiException
@@ -250,6 +251,7 @@ fun ChatRoomScreen(
 
     LaunchedEffect(conversationId) {
         container.chatRepository.markConversationOpen(conversationId)
+        CatChatNotificationHelper.cancelForConversation(context, conversationId)
         runCatching { container.chatRepository.fetchNewMessages(conversationId) }
     }
 

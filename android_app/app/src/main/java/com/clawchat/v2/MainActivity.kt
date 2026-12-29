@@ -176,7 +176,9 @@ private fun MainShell(
     LaunchedEffect(pendingConversationId) {
         val conversationId = pendingConversationId
         if (!conversationId.isNullOrBlank()) {
-            navController.navigate(Routes.room(conversationId))
+            navController.navigate(Routes.room(conversationId)) {
+                launchSingleTop = true
+            }
             container.requestOpenConversation(null)
         }
     }

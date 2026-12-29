@@ -269,7 +269,7 @@ fun ChatSearchScreen(
                 .padding(innerPadding)
         ) {
             TabRow(selectedTabIndex = tab.ordinal) {
-                HistoryTab.values().forEach { item ->
+                HistoryTab.entries.forEach { item ->
                     Tab(
                         selected = tab == item,
                         onClick = { tab = item },
@@ -280,7 +280,6 @@ fun ChatSearchScreen(
             when (tab) {
                 HistoryTab.ALL -> {
                     SearchAllTab(
-                        conversationId = conversationId,
                         query = query,
                         onQueryChange = { query = it },
                         results = results,
@@ -378,7 +377,6 @@ fun ChatSearchScreen(
 
 @Composable
 private fun SearchAllTab(
-    conversationId: String,
     query: String,
     onQueryChange: (String) -> Unit,
     results: List<MessageEntity>,

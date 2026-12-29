@@ -15,7 +15,19 @@ object CatChatNotificationHelper {
     const val CHANNEL_MESSAGES = "catchat_messages"
     const val CHANNEL_KEEPALIVE = "catchat_keepalive"
     const val EXTRA_CONVERSATION_ID = "conversationId"
-    private const val KEEPALIVE_NOTIFICATION_ID = 1001
+    const val KEEPALIVE_NOTIFICATION_ID = 1001
+
+    fun notificationIdForConversation(conversationId: String): Int =
+        2000 + (conversationId.hashCode() and 0x0fffffff)
+
+    fun cancelForConversation(
+        context: Context,
+        conversationId: String
+    ) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+            ?: return
+        manager.cancel(notificationIdForConversation(conversationId))
+    }
 
     fun ensureChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -84,7 +96,7 @@ object CatChatNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = Notification.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_catchat)
             .setContentTitle(title)
             .setContentText(contentText)
             .setStyle(Notification.BigTextStyle().bigText(contentText))
@@ -93,8 +105,9 @@ object CatChatNotificationHelper {
             .build()
         val manager = context.getSystemService(NotificationManager::class.java)
             ?: return false
-        val notificationId = (message.id.ifBlank { message.conversationId })
-            .hashCode() and 0x7fffffff
+        val notificationId = notificationIdForConversation(
+            message.conversationId.ifBlank { message.id }
+        )
         manager.notify(notificationId, notification)
         return true
     }
@@ -111,7 +124,7 @@ object CatChatNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return Notification.Builder(context, CHANNEL_KEEPALIVE)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_catchat)
             .setContentTitle("CatChat 后台保持连接")
             .setContentText("保持与好友和 Bot 的实时消息连接")
             .setOngoing(true)
@@ -121,3 +134,6 @@ object CatChatNotificationHelper {
 
     fun keepaliveNotificationId(): Int = KEEPALIVE_NOTIFICATION_ID
 }
+
+fun notificationIdForConversation(conversationId: String): Int =
+    CatChatNotificationHelper.notificationIdForConversation(conversationId)

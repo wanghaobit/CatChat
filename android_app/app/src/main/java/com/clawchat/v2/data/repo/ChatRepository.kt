@@ -40,6 +40,16 @@ data class TypingActor(
     val displayName: String
 )
 
+fun shouldUpdateDirectTitleOnProfileEvent(
+    senderType: String,
+    profileId: String,
+    currentUserId: String?
+): Boolean = !(
+    senderType == "user" &&
+        !currentUserId.isNullOrBlank() &&
+        profileId == currentUserId
+)
+
 class ChatRepository(
     private val chatDao: ChatDao,
     private val apiClient: ApiClient,
@@ -51,6 +61,16 @@ class ChatRepository(
     private val isAppInForeground: () -> Boolean = { true }
 ) {
     companion object {
+        fun shouldUpdateDirectTitleOnProfileEvent(
+            senderType: String,
+            profileId: String,
+            currentUserId: String?
+        ): Boolean = !(
+            senderType == "user" &&
+                !currentUserId.isNullOrBlank() &&
+                profileId == currentUserId
+        )
+
         /** Pure preview policy for conversation-list `lastMessage` sync. */
         fun previewMessage(message: Message): String {
             if (message.deleted) return "[消息已撤回]"
@@ -207,6 +227,11 @@ class ChatRepository(
             displayName = displayName,
             avatarUrl = avatarUrl
         )
+        val updateDirectTitle = shouldUpdateDirectTitleOnProfileEvent(
+            senderType = senderType,
+            profileId = profileId,
+            currentUserId = currentUser()?.id
+        )
         val conversations = runCatching { chatDao.getAllConversations() }
             .getOrDefault(emptyList())
         for (conversation in conversations) {
@@ -239,8 +264,12 @@ class ChatRepository(
                 }
             }
             if (!matched) continue
-            val updatedTitle = displayName.takeIf { it.isNotBlank() }
-                ?: conversation.title
+            val updatedTitle = if (updateDirectTitle) {
+                displayName.takeIf { it.isNotBlank() }
+                    ?: conversation.title
+            } else {
+                conversation.title
+            }
             chatDao.upsertConversation(
                 conversation.copy(
                     title = updatedTitle,
