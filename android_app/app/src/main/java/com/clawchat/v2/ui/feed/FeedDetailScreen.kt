@@ -40,7 +40,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -66,6 +65,7 @@ import com.clawchat.v2.AppContainer
 import com.clawchat.v2.data.local.FeedPostEntity
 import com.clawchat.v2.data.local.FeedReplyEntity
 import com.clawchat.v2.data.remote.Attachment
+import com.clawchat.v2.ui.common.CompactInputField
 import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
 import com.clawchat.v2.ui.common.TagChip
 import com.clawchat.v2.ui.common.UserAvatar
@@ -234,24 +234,21 @@ fun FeedDetailScreen(
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.Bottom
                     ) {
-                        OutlinedTextField(
+                        CompactInputField(
                             value = commentText,
                             onValueChange = { commentText = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = if (replyTarget != null) {
-                                {
-                                    Text("回复 @${replyTargetDisplayName ?: "朋友"}")
-                                }
-                            } else {
-                                null
+                            placeholder = replyTarget?.let {
+                                "回复 @${replyTargetDisplayName ?: "朋友"}"
                             },
+                            singleLine = false,
                             minLines = 1,
-                            maxLines = 3,
-                            shape = RoundedCornerShape(20.dp)
+                            maxLines = 3
                         )
                         IconButton(
                             onClick = { sendReply() },
-                            enabled = commentText.isNotBlank() && !sendingReply
+                            enabled = commentText.isNotBlank() && !sendingReply,
+                            modifier = Modifier.size(40.dp)
                         ) {
                             if (sendingReply) {
                                 CircularProgressIndicator(
@@ -745,15 +742,7 @@ private fun FeedReplyRow(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                        } else {
-                            Spacer(Modifier.weight(1f))
                         }
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = formatChatTime(reply.createdAt),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                     Spacer(Modifier.size(4.dp))
                     Text(
@@ -766,6 +755,18 @@ private fun FeedReplyRow(
                         FeedImageGrid(
                             attachments = attachments,
                             onImageClick = onOpenImage
+                        )
+                    }
+                    Spacer(Modifier.size(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = formatChatTime(reply.createdAt),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                .copy(alpha = 0.75f)
                         )
                     }
                 }

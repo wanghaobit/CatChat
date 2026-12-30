@@ -38,7 +38,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -57,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -70,6 +70,7 @@ import com.clawchat.v2.AppContainer
 import com.clawchat.v2.data.local.FeedPostEntity
 import com.clawchat.v2.data.remote.Attachment
 import com.clawchat.v2.ui.common.AuthImage
+import com.clawchat.v2.ui.common.CompactInputField
 import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
 import com.clawchat.v2.ui.common.TagChip
 import com.clawchat.v2.ui.common.UserAvatar
@@ -207,25 +208,41 @@ fun FeedScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            OutlinedTextField(
+            CompactInputField(
                 value = searchText,
                 onValueChange = { searchText = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text("搜索动态或 #话题") },
+                placeholder = "搜索动态或 #话题",
                 leadingIcon = {
-                    Icon(Icons.Filled.Search, contentDescription = null)
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
                 },
                 trailingIcon = {
                     if (searchText.isNotEmpty()) {
-                        IconButton(onClick = { searchText = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清除筛选")
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(RoundedCornerShape(50))
+                                .clickable { searchText = "" },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "清除筛选",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(24.dp)
+                maxLines = 1
             )
             if (filter.tag.isNotBlank() || filter.query.isNotBlank()) {
                 Row(

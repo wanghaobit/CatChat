@@ -262,9 +262,6 @@ fun AdminBotConfigScreen(
     var displayName by remember(serverBot?.id) {
         mutableStateOf(serverBot?.displayName.orEmpty())
     }
-    var bio by remember(serverBot?.id) {
-        mutableStateOf(serverBot?.bio.orEmpty())
-    }
     var groupThreshold by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.social?.groupReplyThreshold ?: 55)
     }
@@ -303,6 +300,9 @@ fun AdminBotConfigScreen(
     }
     var enableShell by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.enableShell ?: false)
+    }
+    var enableWeb by remember(runtimeKey) {
+        mutableStateOf(runtimeBot?.enableWeb ?: true)
     }
     var useCustomLlm by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.useCustomLlm ?: false)
@@ -417,7 +417,7 @@ fun AdminBotConfigScreen(
             try {
                 val updatedProfile = container.apiClient.adminUpdateBot(
                     currentMatch.serverBotId,
-                    AdminUpdateBotRequest(displayName = name, bio = bio.trim())
+                    AdminUpdateBotRequest(displayName = name)
                 )
                 var updatedMatch = currentMatch.copy(serverBot = updatedProfile)
                 match = updatedMatch
@@ -465,7 +465,8 @@ fun AdminBotConfigScreen(
                                     maxDailyProactiveDms =
                                         maxDailyDms.toIntOrNull() ?: 1
                                 ),
-                                enableShell = enableShell
+                                enableShell = enableShell,
+                                enableWeb = enableWeb
                             )
                         )
                         val refreshedRuntime = updated.bots.firstOrNull {
@@ -673,14 +674,34 @@ fun AdminBotConfigScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
-                            value = bio,
-                            onValueChange = { bio = it },
-                            label = { Text("个性签名") },
-                            minLines = 2,
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth()
+                        Text(
+                            text = "个性签名（由 Bot 自主维护）",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            val botBio = activeMatch.serverBot.bio.trim()
+                            Text(
+                                text = botBio.ifEmpty {
+                                    "暂未设置，由 Bot 按心情自行维护"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (botBio.isEmpty()) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                modifier = Modifier.padding(
+                                    horizontal = 12.dp,
+                                    vertical = 10.dp
+                                )
+                            )
+                        }
                     }
 
                     if (runtimeUnavailable) {
@@ -821,6 +842,23 @@ fun AdminBotConfigScreen(
                             Switch(
                                 checked = enableShell,
                                 onCheckedChange = { enableShell = it }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("启用联网搜索与网页阅读")
+                                Text(
+                                    text = "关闭后将隐藏 web_search 与 fetch_url 工具",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = enableWeb,
+                                onCheckedChange = { enableWeb = it }
                             )
                         }
                     }

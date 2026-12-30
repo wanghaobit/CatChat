@@ -353,6 +353,35 @@ class V21UiAndProtocolTest {
     }
 
     @Test
+    fun runtimeBotConfigEnableWebDefaultsAndEncoding() {
+        val defaultBot = AppJson.decodeFromString<RuntimeBotConfigView>(
+            """{"id":"bot-1","accountId":"xiaohe","displayName":"小禾"}"""
+        )
+        assertTrue(defaultBot.enableWeb)
+        val disabledBot = AppJson.decodeFromString<RuntimeBotConfigView>(
+            """{"id":"bot-1","accountId":"xiaohe","displayName":"小禾","enableWeb":false}"""
+        )
+        assertFalse(disabledBot.enableWeb)
+        val enabledRequest = AppJson.encodeToString(
+            UpdateBotRuntimeRequest(enableWeb = true)
+        )
+        assertTrue(enabledRequest.contains("\"enableWeb\":true"))
+        val disabledRequest = AppJson.encodeToString(
+            UpdateBotRuntimeRequest(enableWeb = false)
+        )
+        assertTrue(disabledRequest.contains("\"enableWeb\":false"))
+    }
+
+    @Test
+    fun adminUpdateBotWithoutBioNeverEncodesBioField() {
+        val encoded = AppJson.encodeToString(
+            AdminUpdateBotRequest(displayName = "小颖")
+        )
+        assertTrue(encoded.contains("\"displayName\":\"小颖\""))
+        assertFalse(encoded.contains("\"bio\""))
+    }
+
+    @Test
     fun apiClientSupportsAdminBotSlashAndTypedMessages() = runBlocking {
         enqueueJson(
             """{"bot":{"id":"bot-1","accountId":"xiaohe","displayName":"新名字","bio":"新签名","enabled":true,"online":true,"avatarUrl":"/api/avatars/a1","profileSource":"admin"}}"""

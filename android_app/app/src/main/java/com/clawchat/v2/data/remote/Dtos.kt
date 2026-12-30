@@ -457,6 +457,7 @@ data class RuntimeBotConfigView(
     val accountId: String = "",
     val displayName: String = "",
     val enableShell: Boolean = false,
+    val enableWeb: Boolean = true,
     val useCustomLlm: Boolean = false,
     val resolvedLlm: LlmConfigView = LlmConfigView(),
     val llmOverride: LlmConfigView = LlmConfigView(),
@@ -514,6 +515,7 @@ data class UpdateBotRuntimeRequest(
     val social: SocialDriveView? = null,
     val heartbeat: HeartbeatConfigView? = null,
     val enableShell: Boolean? = null,
+    val enableWeb: Boolean? = null,
     val timezone: String? = null
 )
 

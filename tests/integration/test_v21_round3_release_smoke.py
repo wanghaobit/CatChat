@@ -377,7 +377,7 @@ async def test_v21_round3_release_smoke(
         health = await http.get("/health")
         assert health.status_code == 200
         health_body = health.json()
-        assert health_body["version"] == "2.1.0"
+        assert health_body["version"] == "2.2.0"
         assert health_body["service"] == "clawchat"
         assert health_body["ok"] is True
 

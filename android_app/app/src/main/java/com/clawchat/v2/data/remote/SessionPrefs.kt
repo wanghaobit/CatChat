@@ -2,6 +2,9 @@ package com.clawchat.v2.data.remote
 
 import android.content.Context
 import com.clawchat.v2.BuildConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 
 /** Pure URL helpers so JVM unit tests can exercise them without Android. */
@@ -71,6 +74,9 @@ class SessionPrefs(context: Context) : SessionStore {
         PREFS_NAME,
         Context.MODE_PRIVATE
     )
+    private val _currentUserFlow = MutableStateFlow(currentUser())
+    val currentUserFlow: StateFlow<UserProfile?> =
+        _currentUserFlow.asStateFlow()
 
     override var serverUrl: String
         get() = ServerUrls.normalize(
@@ -107,6 +113,7 @@ class SessionPrefs(context: Context) : SessionStore {
 
     override fun saveUser(user: UserProfile) {
         currentUserJson = AppJson.encodeToString(user)
+        _currentUserFlow.value = user
     }
 
     override fun saveLogin(serverUrl: String, accessToken: String, user: UserProfile) {
@@ -121,6 +128,7 @@ class SessionPrefs(context: Context) : SessionStore {
             .remove(KEY_CURRENT_USER)
             .apply()
         currentUserJson = null
+        _currentUserFlow.value = null
     }
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()

@@ -5,6 +5,7 @@ package com.clawchat.v2
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.clickable
@@ -30,19 +31,23 @@ import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,10 +70,12 @@ import com.clawchat.v2.ui.feed.ComposePostScreen
 import com.clawchat.v2.ui.feed.FeedDetailScreen
 import com.clawchat.v2.ui.feed.FeedScreen
 import com.clawchat.v2.ui.login.LoginScreen
+import com.clawchat.v2.ui.profile.UserSettingsDrawer
 import com.clawchat.v2.ui.room.ChatRoomScreen
 import com.clawchat.v2.ui.room.ChatSearchScreen
 import com.clawchat.v2.ui.room.GroupManageScreen
 import com.clawchat.v2.ui.theme.ClawChatTheme
+import kotlinx.coroutines.launch
 
 private object Routes {
     const val CHATS = "chats"
@@ -162,6 +169,11 @@ private fun MainShell(
     )
     val totalUnread = conversations.sumOf { it.unreadCount }
     val connectionState by container.realtimeClient.connectionState.collectAsState()
+    val currentUser by container.prefs.currentUserFlow.collectAsState(
+        initial = container.prefs.currentUser()
+    )
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val drawerScope = rememberCoroutineScope()
 
     val pendingConversationId by container.pendingConversationId.collectAsState()
 
@@ -171,6 +183,7 @@ private fun MainShell(
         container.feedRepository.start()
         runCatching { container.chatRepository.syncAll() }
         runCatching { container.feedRepository.refreshFeed() }
+        runCatching { container.authRepository.refreshMe() }
     }
 
     LaunchedEffect(pendingConversationId) {
@@ -190,6 +203,29 @@ private fun MainShell(
     }
     val bannerClickable = connectionState == ConnectionState.DISCONNECTED
 
+    BackHandler(enabled = drawerState.isOpen) {
+        drawerScope.launch { drawerState.close() }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = currentRoute == Routes.CHATS || drawerState.isOpen,
+        drawerContent = {
+            UserSettingsDrawer(
+                container = container,
+                currentUser = currentUser,
+                isOpen = drawerState.isOpen,
+                onClose = {
+                    drawerScope.launch { drawerState.close() }
+                },
+                onOpenGlobalLlm = {
+                    drawerScope.launch { drawerState.close() }
+                    navController.navigate(Routes.ADMIN_GLOBAL_LLM)
+                },
+                onLogout = { onLoggedOut() }
+            )
+        }
+    ) {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -228,21 +264,6 @@ private fun MainShell(
                         label = { Text("消息") }
                     )
                     NavigationBarItem(
-                        selected = currentRoute == Routes.FEED,
-                        onClick = { navigateTab(navController, Routes.FEED) },
-                        icon = {
-                            Icon(
-                                imageVector = if (currentRoute == Routes.FEED) {
-                                    Icons.Filled.Explore
-                                } else {
-                                    Icons.Outlined.Explore
-                                },
-                                contentDescription = "广场"
-                            )
-                        },
-                        label = { Text("广场") }
-                    )
-                    NavigationBarItem(
                         selected = currentRoute == Routes.CONTACTS,
                         onClick = { navigateTab(navController, Routes.CONTACTS) },
                         icon = {
@@ -256,6 +277,21 @@ private fun MainShell(
                             )
                         },
                         label = { Text("好友") }
+                    )
+                    NavigationBarItem(
+                        selected = currentRoute == Routes.FEED,
+                        onClick = { navigateTab(navController, Routes.FEED) },
+                        icon = {
+                            Icon(
+                                imageVector = if (currentRoute == Routes.FEED) {
+                                    Icons.Filled.Explore
+                                } else {
+                                    Icons.Outlined.Explore
+                                },
+                                contentDescription = "广场"
+                            )
+                        },
+                        label = { Text("广场") }
                     )
                 }
             }
@@ -286,6 +322,10 @@ private fun MainShell(
                 composable(Routes.CHATS) {
                     ChatsScreen(
                         container = container,
+                        currentUser = currentUser,
+                        onOpenSettings = {
+                            drawerScope.launch { drawerState.open() }
+                        },
                         onOpenChat = { conversationId, highlightMessageId ->
                             navController.navigate(Routes.room(conversationId))
                             if (!highlightMessageId.isNullOrBlank()) {
@@ -313,15 +353,12 @@ private fun MainShell(
                 composable(Routes.CONTACTS) {
                     ContactsScreen(
                         container = container,
+                        currentUser = currentUser,
                         onOpenChat = { conversationId ->
                             navController.navigate(Routes.room(conversationId))
                         },
-                        onLogout = { onLoggedOut() },
                         onOpenAdminBot = { botId ->
                             navController.navigate(Routes.adminBot(botId))
-                        },
-                        onOpenGlobalLlm = {
-                            navController.navigate(Routes.ADMIN_GLOBAL_LLM)
                         }
                     )
                 }
@@ -448,6 +485,7 @@ private fun MainShell(
                 }
             }
         }
+    }
     }
 }
 

@@ -54,7 +54,7 @@ def test_health_login_profile_and_admin_permissions(
     body = health.json()
     assert body["ok"] is True
     assert body["service"] == "clawchat"
-    assert body["version"] == "2.1.0"
+    assert body["version"] == "2.2.0"
     assert isinstance(body["time"], int)
 
     bad_login = client.post(

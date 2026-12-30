@@ -62,7 +62,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -95,6 +94,7 @@ import com.clawchat.v2.data.remote.ApiException
 import com.clawchat.v2.data.remote.SlashCommandReceipt
 import com.clawchat.v2.data.repo.OutboxState
 import com.clawchat.v2.ui.common.AuthImage
+import com.clawchat.v2.ui.common.CompactInputField
 import com.clawchat.v2.ui.common.FriendRow
 import com.clawchat.v2.ui.common.FriendItem
 import com.clawchat.v2.ui.common.FullscreenImageViewerDialog
@@ -1607,7 +1607,8 @@ private fun ChatInputBar(
             ) {
                 IconButton(
                     onClick = onToggleAttachmentPanel,
-                    enabled = !imageSending
+                    enabled = !imageSending,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     if (imageSending) {
                         CircularProgressIndicator(
@@ -1623,7 +1624,10 @@ private fun ChatInputBar(
                     }
                 }
                 if (isGroup) {
-                    IconButton(onClick = onMentionButtonClick) {
+                    IconButton(
+                        onClick = onMentionButtonClick,
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.AlternateEmail,
                             contentDescription = "提及成员",
@@ -1631,18 +1635,19 @@ private fun ChatInputBar(
                         )
                     }
                 }
-                OutlinedTextField(
+                CompactInputField(
                     value = inputText,
                     onValueChange = onInputChange,
                     modifier = Modifier.weight(1f),
                     placeholder = null,
+                    singleLine = false,
                     minLines = 1,
-                    maxLines = 4,
-                    shape = RoundedCornerShape(20.dp)
+                    maxLines = 4
                 )
                 IconButton(
                     onClick = onToggleVoice,
-                    enabled = !imageSending
+                    enabled = !imageSending,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Mic,
@@ -1652,7 +1657,8 @@ private fun ChatInputBar(
                 }
                 IconButton(
                     onClick = onSend,
-                    enabled = inputText.isNotBlank() && !isRecording
+                    enabled = inputText.isNotBlank() && !isRecording,
+                    modifier = Modifier.size(40.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,

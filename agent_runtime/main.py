@@ -311,7 +311,7 @@ class AgentRuntimeManager:
     def create_local_app(self) -> FastAPI:
         app = FastAPI(
             title="CatChat Agent Runtime Local Bus",
-            version="2.1.0",
+            version="2.2.0",
         )
 
         @app.get("/local/health")

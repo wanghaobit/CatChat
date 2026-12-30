@@ -6,6 +6,7 @@
 package com.clawchat.v2.ui.chats
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +67,8 @@ import com.clawchat.v2.data.local.BotEntity
 import com.clawchat.v2.data.local.ConversationEntity
 import com.clawchat.v2.data.local.MessageEntity
 import com.clawchat.v2.data.local.UserEntity
+import com.clawchat.v2.data.remote.UserProfile
+import com.clawchat.v2.ui.common.CompactInputField
 import com.clawchat.v2.ui.common.FriendItem
 import com.clawchat.v2.ui.common.GroupAvatar
 import com.clawchat.v2.ui.common.MultiFriendSelectionList
@@ -86,15 +89,18 @@ import kotlinx.coroutines.launch
 @Composable
 fun ChatsScreen(
     container: AppContainer,
-    onOpenChat: (String, String?) -> Unit
+    onOpenChat: (String, String?) -> Unit,
+    currentUser: UserProfile? = null,
+    onOpenSettings: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val conversations by container.chatRepository.conversations.collectAsState(initial = emptyList())
     val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
     val users by container.chatRepository.users.collectAsState(initial = emptyList())
-    val currentUser = remember { container.prefs.currentUser() }
-    val currentUserId = currentUser?.id
+    val fallbackUser = remember { container.prefs.currentUser() }
+    val me = currentUser ?: fallbackUser
+    val currentUserId = me?.id
     val botMap = remember(bots) { bots.associateBy { it.id } }
     val userMap = remember(users) { users.associateBy { it.id } }
     val friends = remember(bots, users, currentUserId) {
@@ -173,6 +179,16 @@ fun ChatsScreen(
                         fontWeight = FontWeight.Bold
                     )
                 },
+                navigationIcon = {
+                    IconButton(onClick = onOpenSettings) {
+                        UserAvatar(
+                            url = me?.avatarUrl,
+                            displayName = me?.displayName
+                                ?.ifBlank { "我" } ?: "我",
+                            size = 34.dp
+                        )
+                    }
+                },
                 actions = {
                     Box {
                         IconButton(onClick = { plusMenuExpanded = true }) {
@@ -219,25 +235,41 @@ fun ChatsScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            OutlinedTextField(
+            CompactInputField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = { Text("搜索聊天记录") },
+                placeholder = "搜索聊天记录",
                 leadingIcon = {
-                    Icon(Icons.Filled.Search, contentDescription = null)
+                    Icon(
+                        imageVector = Icons.Filled.Search,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
                 },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Filled.Close, contentDescription = "清除搜索")
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable { searchQuery = "" },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "清除搜索",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 },
                 singleLine = true,
-                shape = RoundedCornerShape(24.dp)
+                maxLines = 1
             )
 
             if (searchQuery.isNotBlank()) {
