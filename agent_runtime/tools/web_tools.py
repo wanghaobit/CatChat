@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import ipaddress
 import json
@@ -45,6 +46,7 @@ _BLOCKED_HOST_SUFFIXES = (
     ".localdomain",
 )
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_FAKE_IP_BENCHMARK_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _NAT64_PUBLIC_NETWORK = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
 _BINARY_MAGIC_PREFIXES = (
@@ -146,7 +148,9 @@ def _sanitize_url_for_display(url: str) -> str:
     )
 
 
-def _ip_block_reason(value: str) -> str | None:
+def _ip_block_reason(
+    value: str, *, allow_fake_ip: bool = False
+) -> str | None:
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
@@ -178,6 +182,11 @@ def _ip_block_reason(value: str) -> str | None:
                     if embedded_reason is not None:
                         return embedded_reason
                 return None
+    if (
+        isinstance(address, ipaddress.IPv4Address)
+        and address in _FAKE_IP_BENCHMARK_NETWORK
+    ):
+        return None if allow_fake_ip else "private"
     if isinstance(address, ipaddress.IPv4Address) and address in _CGNAT_NETWORK:
         return "cgnat"
     if address.is_private:
@@ -195,7 +204,9 @@ def _ip_block_reason(value: str) -> str | None:
     return None
 
 
-async def validate_public_url(url: str) -> dict[str, Any]:
+async def validate_public_url(
+    url: str, allow_fake_ip_dns: bool = True
+) -> dict[str, Any]:
     """Validate a URL and every resolved address against SSRF rules.
 
     Returns a structured result; blocked targets return
@@ -296,7 +307,10 @@ async def validate_public_url(url: str) -> dict[str, Any]:
                 url=text,
                 reason="dns_error",
             )
-        reason = _ip_block_reason(address_text)
+        reason = _ip_block_reason(
+            address_text,
+            allow_fake_ip=bool(allow_fake_ip_dns),
+        )
         if reason is not None:
             return _ssrf_blocked(
                 f"SSRF 防护：域名 {host} 解析到禁止访问的 IP {address_text}",
@@ -519,6 +533,160 @@ def _parse_duckduckgo_html(html_text: str, limit: int) -> list[dict[str, str]]:
     return results
 
 
+def _decode_bing_result_url(raw: str) -> str:
+    href = str(raw or "").strip()
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = "https:" + href
+    try:
+        parsed = urlsplit(href)
+    except ValueError:
+        return href
+    hostname = str(parsed.hostname or "").lower()
+    if hostname.endswith("bing.com") and parsed.path.startswith("/ck/a"):
+        params = parse_qs(parsed.query)
+        values = params.get("u") or []
+        if values:
+            token = str(values[0]).strip()
+            token = token.removeprefix("a1")
+            token = token.replace("-", "+").replace("_", "/")
+            token += "=" * (-len(token) % 4)
+            try:
+                decoded = base64.urlsafe_b64decode(
+                    token.encode("ascii")
+                ).decode("utf-8")
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+            except Exception:  # noqa: BLE001, S110
+                pass
+    return href
+
+
+class _BingHtmlParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._current: dict[str, str] | None = None
+        self._li_depth = 0
+        self._in_h2 = 0
+        self._capture_kind = ""
+        self._capture_depth = 0
+        self._buffer: list[str] = []
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        tag = tag.lower()
+        attr_map = {
+            str(key).lower(): "" if value is None else str(value)
+            for key, value in attrs
+        }
+        class_tokens = set(
+            attr_map.get("class", "").lower().split()
+        )
+        if self._current is None:
+            if tag == "li" and "b_algo" in class_tokens:
+                self._current = {"title": "", "url": "", "snippet": ""}
+                self.results.append(self._current)
+                self._li_depth = 1
+            return
+        if self._capture_kind:
+            if tag not in _VOID_HTML_TAGS:
+                self._capture_depth += 1
+            return
+        if tag == "li":
+            self._li_depth += 1
+            return
+        if tag == "h2":
+            self._in_h2 += 1
+            return
+        if tag == "a":
+            href = attr_map.get("href", "").strip()
+            if href and not self._current["url"]:
+                self._current["url"] = _decode_bing_result_url(href)
+                if not self._current["title"]:
+                    self._capture_kind = "title"
+                    self._capture_depth = 1
+                    self._buffer = []
+            return
+        if tag == "p" and not self._current["snippet"]:
+            self._capture_kind = "snippet"
+            self._capture_depth = 1
+            self._buffer = []
+            return
+        if (
+            not self._current["snippet"]
+            and any(
+                token in class_tokens
+                for token in ("b_snippet", "b_caption")
+            )
+        ):
+            self._capture_kind = "snippet"
+            self._capture_depth = 1
+            self._buffer = []
+
+    def handle_startendtag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        del attrs
+        if tag.lower() in _VOID_HTML_TAGS:
+            return
+        self.handle_starttag(tag, [])
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self._capture_kind:
+            if tag in _VOID_HTML_TAGS:
+                return
+            self._capture_depth -= 1
+            if self._capture_depth > 0:
+                return
+            if self._current is not None:
+                self._current[self._capture_kind] = _normalize_text(
+                    "".join(self._buffer)
+                )
+            self._capture_kind = ""
+            self._capture_depth = 0
+            self._buffer = []
+            return
+        if self._current is None:
+            return
+        if tag == "h2" and self._in_h2 > 0:
+            self._in_h2 -= 1
+        elif tag == "li":
+            self._li_depth -= 1
+            if self._li_depth <= 0:
+                self._current = None
+                self._li_depth = 0
+
+    def handle_data(self, data: str) -> None:
+        if self._capture_kind:
+            self._buffer.append(data)
+
+
+def _parse_bing_html(html_text: str, limit: int) -> list[dict[str, str]]:
+    parser = _BingHtmlParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:  # noqa: BLE001, S110 - malformed HTML best effort
+        pass
+    results: list[dict[str, str]] = []
+    for item in parser.results:
+        title = _normalize_text(item.get("title", ""))
+        url = str(item.get("url", "")).strip()
+        snippet = _normalize_text(item.get("snippet", ""))
+        if not title and not url:
+            continue
+        results.append(
+            {"title": title, "url": url, "snippet": snippet}
+        )
+        if len(results) >= limit:
+            break
+    return results
+
+
 def _coerce_web_config(value: Any) -> WebToolsConfig:
     if isinstance(value, WebToolsConfig):
         return value
@@ -537,6 +705,8 @@ def _coerce_web_config(value: Any) -> WebToolsConfig:
             "fetchTimeoutSeconds": "fetch_timeout_seconds",
             "fetch_max_chars": "fetch_max_chars",
             "fetchMaxChars": "fetch_max_chars",
+            "allow_fake_ip_dns": "allow_fake_ip_dns",
+            "allowFakeIpDns": "allow_fake_ip_dns",
         }
         data: dict[str, Any] = {}
         for key, item in value.items():
@@ -551,6 +721,7 @@ def _coerce_web_config(value: Any) -> WebToolsConfig:
         "brave_api_key",
         "fetch_timeout_seconds",
         "fetch_max_chars",
+        "allow_fake_ip_dns",
     )
     data = {
         name: getattr(value, name)
@@ -627,6 +798,7 @@ class WebTools:
         httpx_client: Any | None = None,
         transport: Any | None = None,
         client_factory: Any | None = None,
+        allow_fake_ip_dns: bool | None = None,
     ) -> None:
         raw_config = config if config is not None else web_config
         if raw_config is None and bot_config is not None:
@@ -644,6 +816,11 @@ class WebTools:
                 raw_config = getattr(bot_cfg, "web", None)
         self.config = _coerce_web_config(raw_config)
         self.web_config = self.config
+        if allow_fake_ip_dns is None:
+            allow_fake_ip_dns = getattr(
+                self.config, "allow_fake_ip_dns", True
+            )
+        self.allow_fake_ip_dns = bool(allow_fake_ip_dns)
         self.actor = actor
         self._store_override = store
         self._bot_config_override = bot_config
@@ -1172,6 +1349,49 @@ class WebTools:
             "results": results,
         }
 
+    async def _search_bing(
+        self, client: Any, query: str, limit: int, timeout: float
+    ) -> dict[str, Any]:
+        try:
+            response = await self._http_get(
+                client,
+                "https://www.bing.com/search",
+                timeout=timeout,
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml",
+                },
+                params={"q": query},
+            )
+        except Exception as exc:  # noqa: BLE001
+            return self._search_error(
+                "network_error", f"Bing 搜索请求失败：{exc}"
+            )
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status in {202, 429}:
+            return self._search_error(
+                "rate_limited",
+                f"Bing 搜索触发限流（HTTP {status}）",
+            )
+        failure = await self._check_search_response(response)
+        if failure is not None:
+            return failure
+        try:
+            html_text = getattr(response, "text", "")
+            if not isinstance(html_text, str):
+                html_text = str(html_text or "")
+            results = _parse_bing_html(html_text, limit)
+        except Exception:  # noqa: BLE001
+            return self._search_error(
+                "parse_error", "Bing 搜索结果解析失败"
+            )
+        return {
+            "ok": True,
+            "provider": "bing",
+            "query": query,
+            "results": results,
+        }
+
     async def web_search(
         self, query: str, limit: int = 5, ctx: Any = None
     ) -> dict[str, Any]:
@@ -1213,10 +1433,29 @@ class WebTools:
                     result = await self._search_brave(
                         client, clean_query, limit_value, timeout
                     )
+                elif provider == "bing":
+                    result = await self._search_bing(
+                        client, clean_query, limit_value, timeout
+                    )
                 else:
                     result = await self._search_duckduckgo(
                         client, clean_query, limit_value, timeout
                     )
+                    if (
+                        provider == "duckduckgo"
+                        and not result.get("ok")
+                        and result.get("error") == "rate_limited"
+                        and str(self.config.provider or "auto")
+                        .strip()
+                        .lower()
+                        == "auto"
+                    ):
+                        fallback = await self._search_bing(
+                            client, clean_query, limit_value, timeout
+                        )
+                        if fallback.get("ok"):
+                            result = fallback
+                            provider = "bing"
         except Exception as exc:  # noqa: BLE001 - never raise to caller
             result = self._search_error(
                 "network_error", f"联网搜索失败：{exc}"
@@ -1436,7 +1675,10 @@ class WebTools:
                 current_url = raw_url
                 redirects = 0
                 while True:
-                    validation = await validate_public_url(current_url)
+                    validation = await validate_public_url(
+                        current_url,
+                        allow_fake_ip_dns=self.allow_fake_ip_dns,
+                    )
                     if not validation.get("ok"):
                         safe_url = _sanitize_url_for_display(current_url)
                         result = _ssrf_blocked(

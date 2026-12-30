@@ -341,6 +341,10 @@ class SlashCommandEngine:
                 return await self._cmd_reset(
                     cleaned, args, bot_id, actor, context
                 )
+            if command_name == "/curate":
+                return await self._cmd_curate(
+                    cleaned, args, bot_id, actor, context
+                )
             return self._receipt(
                 ok=False,
                 command=cleaned,
@@ -381,6 +385,7 @@ class SlashCommandEngine:
             "/jobs [cancel <job_id>] — 查看/取消后台任务（取消需管理员或发起者）",
             "/reminders [cancel <id>] — 查看/取消定时提醒",
             "/reset — 重置对话上下文（仅管理员，需 60 秒确认码；绝不改动 SOUL/AGENT/MEMORY/USER/skills 文件）",
+            "/curate [YYYY-MM-DD] — 手动触发一次后台记忆整理（默认今天）",
         ]
         return self._receipt(
             ok=True,
@@ -1516,6 +1521,80 @@ class SlashCommandEngine:
             bot_id=bot_id,
             actor=actor,
             data={"reminders": reminders},
+        )
+
+    # ------------------------------------------------------------------
+    # /curate
+    # ------------------------------------------------------------------
+    async def _cmd_curate(
+        self,
+        command: str,
+        args: list[str],
+        bot_id: str | None,
+        actor: Any,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        date_arg: str | None = None
+        for token in args:
+            if not token.startswith("-"):
+                date_arg = token
+                break
+        curator = getattr(actor, "memory_curator", None)
+        if curator is None:
+            from .memory_curator import MemoryCurator
+
+            bot = self._find_bot_config(bot_id, actor)
+            curator = MemoryCurator(
+                actor=actor,
+                store=getattr(actor, "store", None),
+                workspace=getattr(actor, "workspace", None),
+                bot_config=bot,
+                runtime_config=self._manager_config(),
+                llm_client=getattr(actor, "llm_client", None),
+            )
+        try:
+            result = await curator.curate_date(
+                date=date_arg, force=True
+            )
+        except Exception as exc:  # noqa: BLE001 - receipts never throw
+            return self._receipt(
+                ok=False,
+                command=command,
+                title="记忆整理失败",
+                message=f"记忆整理失败：{exc}",
+                bot_id=bot_id,
+                actor=actor,
+                data={"error": str(exc)},
+            )
+        status = str(result.get("status") or "")
+        date_text = str(result.get("date") or date_arg or "")
+        if status == "curated":
+            message = (
+                f"已完成 {date_text} 记忆整理："
+                f"日记 {result.get('diaryBullets', 0)} 条、"
+                f"长期记忆 {result.get('memoryAdditions', 0)} 条、"
+                f"用户画像 {result.get('userProfileUpdates', 0)} 条"
+            )
+        elif status == "skipped_quiet_day":
+            message = (
+                f"{date_text} 有效对话不足 2 条，已跳过记忆整理（未调用 LLM）"
+            )
+        elif status == "skipped_already_curated":
+            message = f"{date_text} 今日已整理过（幂等跳过）"
+        else:
+            message = f"记忆整理：{status or '完成'}（{date_text}）"
+        return self._receipt(
+            ok=bool(result.get("ok", True)),
+            command=command,
+            title=(
+                "记忆整理完成"
+                if bool(result.get("ok", True))
+                else "记忆整理失败"
+            ),
+            message=message,
+            bot_id=bot_id,
+            actor=actor,
+            data=dict(result),
         )
 
     # ------------------------------------------------------------------

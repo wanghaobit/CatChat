@@ -19,6 +19,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
+from .text_search import build_fts_query, tokenize_for_fts
+
 
 class SessionLockError(RuntimeError):
     """Raised when a bot session is already owned by another process."""
@@ -227,6 +229,18 @@ CREATE INDEX IF NOT EXISTS idx_events_epoch_seq
     ON session_events(epoch_id, seq);
 """
 
+FTS_SCHEMA_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(
+    event_seq UNINDEXED,
+    channel_id UNINDEXED,
+    channel_type UNINDEXED,
+    sender_name UNINDEXED,
+    created_at UNINDEXED,
+    indexed_text,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+"""
+
 SCHEMA_SQL = (
     SESSION_EVENTS_TABLE_SQL
     + "\n"
@@ -371,7 +385,101 @@ class SessionStore:
                 self._conn.execute(
                     "ALTER TABLE compaction_epochs ADD COLUMN ended_at INTEGER"
                 )
+            self._init_fts_and_backfill()
             self._conn.commit()
+
+    @staticmethod
+    def _fts_indexable(
+        role: Any, visibility: Any, content: Any
+    ) -> bool:
+        role_text = str(role or "")
+        visibility_text = str(visibility or "")
+        if role_text not in {"user", "assistant"}:
+            return False
+        if visibility_text in {"internal", "internal_tool"}:
+            return False
+        return bool(str(content or "").strip())
+
+    def _fts_row_payload(
+        self,
+        seq: int,
+        channel_id: str,
+        channel_type: str,
+        sender_name: str,
+        created_at: int,
+        content: str,
+    ) -> tuple[Any, ...] | None:
+        indexed_text = tokenize_for_fts(content)
+        if not indexed_text:
+            return None
+        return (
+            int(seq),
+            str(channel_id or ""),
+            str(channel_type or ""),
+            str(sender_name or ""),
+            int(created_at),
+            indexed_text,
+        )
+
+    def _init_fts_and_backfill(self) -> None:
+        self._conn.execute(FTS_SCHEMA_SQL.strip().rstrip(";"))
+        row = self._conn.execute(
+            "SELECT MAX(event_seq) AS max_seq FROM session_events_fts"
+        ).fetchone()
+        max_seq = 0
+        if row is not None and row["max_seq"] is not None:
+            try:
+                max_seq = int(row["max_seq"])
+            except (TypeError, ValueError):
+                max_seq = 0
+        events = self._conn.execute(
+            """
+            SELECT seq, channel_id, channel_type, sender_name, ts, role,
+                   visibility, content
+            FROM session_events
+            WHERE seq > ?
+            ORDER BY seq ASC
+            """,
+            (max_seq,),
+        ).fetchall()
+        pending: list[tuple[Any, ...]] = []
+        for event in events:
+            if not self._fts_indexable(
+                event["role"], event["visibility"], event["content"]
+            ):
+                continue
+            payload = self._fts_row_payload(
+                int(event["seq"]),
+                str(event["channel_id"] or ""),
+                str(event["channel_type"] or ""),
+                str(event["sender_name"] or ""),
+                int(event["ts"] or 0),
+                str(event["content"] or ""),
+            )
+            if payload is not None:
+                pending.append(payload)
+        if pending:
+            with self._conn:
+                self._conn.executemany(
+                    "INSERT INTO session_events_fts("
+                    "event_seq, channel_id, channel_type, sender_name, "
+                    "created_at, indexed_text"
+                    ") VALUES (?, ?, ?, ?, ?, ?)",
+                    pending,
+                )
+
+    def _delete_fts_rows(self, seqs: set[int]) -> None:
+        if not seqs:
+            return
+        ordered = sorted(int(seq) for seq in seqs)
+        for start in range(0, len(ordered), 400):
+            chunk = ordered[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            self._conn.execute(
+                "DELETE FROM session_events_fts "
+                f"WHERE event_seq IN ({placeholders})",
+                chunk,
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -545,6 +653,25 @@ class SessionStore:
                         ),
                     )
                     seq = int(cursor.lastrowid)
+                    if self._fts_indexable(
+                        role, visibility, content_text
+                    ):
+                        payload = self._fts_row_payload(
+                            seq,
+                            channel_id,
+                            channel_type,
+                            sender_name,
+                            timestamp,
+                            content_text,
+                        )
+                        if payload is not None:
+                            self._conn.execute(
+                                "INSERT INTO session_events_fts("
+                                "event_seq, channel_id, channel_type, "
+                                "sender_name, created_at, indexed_text"
+                                ") VALUES (?, ?, ?, ?, ?, ?)",
+                                payload,
+                            )
                 except sqlite3.IntegrityError:
                     if external_msg_id is None:
                         raise
@@ -1272,6 +1399,176 @@ class SessionStore:
         return [self._make_event(row) for row in reversed(rows)]
 
     # ------------------------------------------------------------------
+    # Full-text history search (Layer 2)
+    # ------------------------------------------------------------------
+    def resolve_channel_id(self, alias: str) -> str:
+        key = str(alias or "").strip()
+        if not key:
+            return ""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT channel_id FROM session_events
+                WHERE channel_id = ? OR channel_label = ?
+                ORDER BY seq DESC LIMIT 1
+                """,
+                (key, key),
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    """
+                    SELECT channel_id FROM session_events
+                    WHERE channel_label LIKE ? ESCAPE '\\'
+                    ORDER BY seq DESC LIMIT 1
+                    """,
+                    (f"%{key}%",),
+                ).fetchone()
+        return str(row["channel_id"]) if row is not None else key
+
+    def _history_context(
+        self, row: Mapping[str, Any], direction: str
+    ) -> dict[str, Any] | None:
+        seq = int(row["seq"])
+        operator = "<" if direction == "before" else ">"
+        order = "DESC" if direction == "before" else "ASC"
+        with self._lock:
+            context = self._conn.execute(
+                "SELECT * FROM session_events "
+                "WHERE channel_type = ? AND channel_id = ? AND seq "
+                f"{operator} ? ORDER BY seq {order} LIMIT 1",
+                (
+                    str(row["channel_type"] or ""),
+                    str(row["channel_id"] or ""),
+                    seq,
+                ),
+            ).fetchone()
+        if context is None:
+            return None
+        content = str(context["content"] or "")
+        if len(content) > 240:
+            content = content[:239] + "…"
+        return {
+            "seq": int(context["seq"]),
+            "ts": int(context["ts"] or 0),
+            "role": str(context["role"] or ""),
+            "sender_name": str(context["sender_name"] or ""),
+            "content": content,
+        }
+
+    def search_history(
+        self,
+        query: str,
+        *,
+        channel_id: str | None = None,
+        days: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        fts_query = build_fts_query(query)
+        if not fts_query:
+            return []
+        try:
+            limit_value = int(limit)
+        except (TypeError, ValueError):
+            limit_value = 8
+        limit_value = max(1, min(15, limit_value))
+        now_ms = int(time.time() * 1000)
+        cutoff: int | None = None
+        if days is not None:
+            try:
+                days_value = int(days)
+            except (TypeError, ValueError):
+                days_value = 0
+            if days_value <= 0:
+                return []
+            cutoff = now_ms - days_value * 86_400_000
+        sql = """
+            SELECT e.*, f.rank AS bm25_rank
+            FROM (
+                SELECT event_seq, bm25(session_events_fts) AS rank
+                FROM session_events_fts
+                WHERE session_events_fts MATCH ?
+            ) AS f
+            JOIN session_events AS e ON e.seq = f.event_seq
+            WHERE 1 = 1
+        """
+        params: list[Any] = [fts_query]
+        if channel_id:
+            sql += " AND e.channel_id = ?"
+            params.append(str(channel_id))
+        if cutoff is not None:
+            sql += " AND e.ts >= ?"
+            params.append(cutoff)
+        sql += " ORDER BY f.rank ASC, e.ts DESC LIMIT ?"
+        params.append(max(64, limit_value * 8))
+        with self._lock:
+            try:
+                rows = self._conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        for row in rows:
+            item = dict(row)
+            raw_rank = item.get("bm25_rank")
+            try:
+                rank = float(raw_rank or 0.0)
+            except (TypeError, ValueError):
+                rank = 0.0
+            relevance = -rank if rank < 0 else rank
+            ts = int(item.get("ts") or 0)
+            age_days = max(0.0, (now_ms - ts) / 86_400_000.0)
+            recency = 1.0 / (1.0 + age_days / 30.0)
+            score = relevance + 0.05 * recency
+            scored.append((score, ts, item))
+        scored.sort(
+            key=lambda entry: (
+                -entry[0],
+                -entry[1],
+                int(entry[2].get("seq") or 0),
+            )
+        )
+        results: list[dict[str, Any]] = []
+        for score, ts, item in scored[:limit_value]:
+            content = str(item.get("content") or "")
+            excerpt = (
+                content if len(content) <= 240 else content[:239] + "…"
+            )
+            seq = int(item.get("seq") or 0)
+            channel_type = str(item.get("channel_type") or "")
+            channel_val = str(item.get("channel_id") or "")
+            context_before = self._history_context(item, "before")
+            context_after = self._history_context(item, "after")
+            results.append(
+                SessionEvent(
+                    {
+                        "seq": seq,
+                        "event_seq": seq,
+                        "ts": ts,
+                        "created_at": ts,
+                        "channel_type": channel_type,
+                        "channel_id": channel_val,
+                        "channel_label": str(
+                            item.get("channel_label") or channel_val
+                        ),
+                        "role": str(item.get("role") or ""),
+                        "sender_type": str(
+                            item.get("sender_type") or ""
+                        ),
+                        "sender_id": str(item.get("sender_id") or ""),
+                        "sender_name": str(
+                            item.get("sender_name") or ""
+                        ),
+                        "content": content,
+                        "text": content,
+                        "excerpt": excerpt,
+                        "score": round(score, 6),
+                        "context_before": context_before,
+                        "context_after": context_after,
+                    }
+                )
+            )
+        return results
+
+    # ------------------------------------------------------------------
     # Recalled message purging
     # ------------------------------------------------------------------
     @staticmethod
@@ -1537,6 +1834,7 @@ class SessionStore:
                         (int(seq),),
                     )
                     events_deleted += int(cur.rowcount or 0)
+                self._delete_fts_rows(delete_seqs)
             return {
                 "events_deleted": events_deleted,
                 "audits_deleted": audits_deleted,
@@ -1545,6 +1843,7 @@ class SessionStore:
 
 
 __all__ = [
+    "FTS_SCHEMA_SQL",
     "SCHEMA_SQL",
     "SESSION_EVENTS_INDEX_SQL",
     "SESSION_EVENTS_TABLE_SQL",

@@ -13,8 +13,13 @@ import os
 import re
 import shutil
 import threading
+from collections.abc import Iterable
+from datetime import date as date_cls
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from .timezone_utils import now_in_timezone
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .config import BotConfig
@@ -22,10 +27,38 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 MAX_MEMORY_CHARS = 12_000
 MAX_USER_CHARS = 6_000
+MAX_DIARY_CHARS = 3_000
 PLACEHOLDER_LINE = "- （暂无记录）"
 DEFAULT_BIO = "一个住在聊天软件里、认真过日子的普通朋友。"
 
 _SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+_DIARY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_diary_date(value: Any) -> str:
+    raw = "" if value is None else str(value)
+    if "\x00" in raw or "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError("invalid diary date: path traversal rejected")
+    text = raw.strip()
+    if not _DIARY_DATE_RE.fullmatch(text):
+        raise ValueError("invalid diary date: expected YYYY-MM-DD")
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"invalid diary date: {text}") from exc
+    return text
+
+
+def _diary_summary(text: str) -> str:
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith(("- ", "* ")):
+            stripped = stripped[2:].strip()
+        if stripped:
+            return stripped[:100]
+    return ""
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -60,6 +93,7 @@ class BotWorkspace:
         display_name: str | None = None,
         bio: str | None = None,
         initialize: bool = True,
+        timezone: str | None = None,
     ) -> None:
         if path is None:
             path = bot_dir if bot_dir is not None else bots_dir
@@ -75,8 +109,10 @@ class BotWorkspace:
         self.persona_template = persona_template or "tech_friend"
         self.display_name = display_name or self.bot_id
         self.bio = bio or DEFAULT_BIO
+        self.timezone = str(timezone or "")
         self.max_memory_chars = MAX_MEMORY_CHARS
         self.max_user_chars = MAX_USER_CHARS
+        self.max_diary_chars = MAX_DIARY_CHARS
         self._lock = threading.RLock()
         if initialize:
             self.initialize()
@@ -103,6 +139,10 @@ class BotWorkspace:
     @property
     def user_path(self) -> Path:
         return self.root / "USER.md"
+
+    @property
+    def memory_dir(self) -> Path:
+        return self.root / "memory"
 
     @property
     def skills_dir(self) -> Path:
@@ -141,6 +181,7 @@ class BotWorkspace:
             display_name=bot.display_name,
             bio=bot.bio,
             initialize=initialize,
+            timezone=getattr(bot, "timezone", "") or "",
         )
 
     # ------------------------------------------------------------------
@@ -149,6 +190,7 @@ class BotWorkspace:
     def initialize(self) -> None:
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
+            self.memory_dir.mkdir(parents=True, exist_ok=True)
             self.skills_dir.mkdir(parents=True, exist_ok=True)
             self.archive_dir.mkdir(parents=True, exist_ok=True)
             self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -216,6 +258,235 @@ class BotWorkspace:
 
     def read_user_md(self) -> str:
         return self._read(self.user_path)
+
+    # ------------------------------------------------------------------
+    # Daily diaries (Layer 3)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _diary_section_bounds(
+        lines: list[str], section: str
+    ) -> tuple[int, int] | None:
+        for index, line in enumerate(lines):
+            match = _SECTION_HEADING_RE.match(line)
+            if match and match.group(1).strip() == section:
+                end = len(lines)
+                for position in range(index + 1, len(lines)):
+                    if _SECTION_HEADING_RE.match(lines[position]):
+                        end = position
+                        break
+                return index, end
+        return None
+
+    def list_diaries(
+        self,
+        days: int = 14,
+        *,
+        today: Any | None = None,
+        timezone: str | None = None,
+    ) -> list[dict[str, Any]]:
+        try:
+            days_value = int(days)
+        except (TypeError, ValueError):
+            days_value = 14
+        days_value = max(1, min(90, days_value))
+        if today is None:
+            tz_name = (
+                timezone
+                if timezone is not None
+                else (self.timezone or None)
+            )
+            reference = now_in_timezone(tz_name).date()
+        elif isinstance(today, datetime):
+            reference = today.date()
+        elif isinstance(today, date_cls):
+            reference = today
+        else:
+            reference = datetime.strptime(
+                str(today), "%Y-%m-%d"
+            ).date()
+        cutoff = reference - timedelta(days=days_value - 1)
+        entries: list[dict[str, Any]] = []
+        if not self.memory_dir.is_dir():
+            return entries
+        for path in self.memory_dir.glob("*.md"):
+            if not _DIARY_DATE_RE.fullmatch(path.stem):
+                continue
+            try:
+                diary_date = datetime.strptime(
+                    path.stem, "%Y-%m-%d"
+                ).date()
+            except ValueError:
+                continue
+            if diary_date < cutoff or diary_date > reference:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            entries.append(
+                {
+                    "date": path.stem,
+                    "summary": _diary_summary(text),
+                    "path": f"memory/{path.name}",
+                    "size": len(text),
+                }
+            )
+        entries.sort(key=lambda item: str(item["date"]), reverse=True)
+        return entries
+
+    def read_diary(self, date: str) -> str:
+        date_text = _validate_diary_date(date)
+        path = self.memory_dir / f"{date_text}.md"
+        if not path.exists():
+            return ""
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+
+    def merge_diary_sections(
+        self,
+        date: str,
+        diary_bullets: Iterable[str] | None = None,
+        remembered_details: Iterable[str] | None = None,
+        *,
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        date_text = _validate_diary_date(date)
+        limit = (
+            self.max_diary_chars
+            if max_chars is None
+            else int(max_chars)
+        )
+        if limit <= 0:
+            raise ValueError("diary max_chars must be positive")
+        path = self.memory_dir / f"{date_text}.md"
+        with self._lock:
+            existed = path.exists()
+            try:
+                original = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                original = ""
+            lines = original.replace("\r\n", "\n").splitlines()
+            if not any(line.strip() for line in lines):
+                lines = [f"# {date_text} 日记"]
+            existing = {
+                line.strip() for line in lines if line.strip()
+            }
+            added = {"diaryBullets": 0, "rememberedDetails": 0}
+            truncated = False
+            sections = (
+                ("今日片段", diary_bullets or [], "diaryBullets"),
+                (
+                    "记住的细节与挂念",
+                    remembered_details or [],
+                    "rememberedDetails",
+                ),
+            )
+            for section_name, raw_entries, count_key in sections:
+                for raw_entry in raw_entries:
+                    cleaned = " ".join(str(raw_entry or "").split())
+                    if cleaned.startswith(("- ", "* ")):
+                        cleaned = cleaned[2:].strip()
+                    if not cleaned:
+                        continue
+                    bullet = f"- {cleaned}"
+                    if bullet in existing or cleaned in existing:
+                        continue
+                    bounds = self._diary_section_bounds(
+                        lines, section_name
+                    )
+                    if bounds is None:
+                        if lines and lines[-1].strip():
+                            lines.append("")
+                        lines.append(f"## {section_name}")
+                        insert_at = len(lines)
+                    else:
+                        start, end = bounds
+                        insert_at = end
+                        while (
+                            insert_at > start + 1
+                            and not lines[insert_at - 1].strip()
+                        ):
+                            insert_at -= 1
+                    candidate_lines = (
+                        lines[:insert_at] + [bullet] + lines[insert_at:]
+                    )
+                    candidate = (
+                        "\n".join(candidate_lines).rstrip() + "\n"
+                    )
+                    if len(candidate) > limit:
+                        truncated = True
+                        continue
+                    lines = candidate_lines
+                    existing.add(bullet)
+                    added[count_key] += 1
+            result = "\n".join(lines).rstrip() + "\n"
+            if len(result) > limit:
+                result = result[: max(0, limit - 1)].rstrip() + "\n"
+                truncated = True
+            added_total = (
+                added["diaryBullets"] + added["rememberedDetails"]
+            )
+            if added_total > 0 or existed:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write(path, result)
+        return {
+            "ok": True,
+            "date": date_text,
+            "path": f"memory/{date_text}.md",
+            "diaryBullets": added["diaryBullets"],
+            "rememberedDetails": added["rememberedDetails"],
+            "truncated": truncated,
+            "content": result,
+        }
+
+    def append_diary(
+        self,
+        entry: str,
+        date: str | None = None,
+        max_chars: int | None = MAX_DIARY_CHARS,
+        *,
+        timezone: str | None = None,
+    ) -> str:
+        raw = str(entry or "").strip()
+        if not raw:
+            raise ValueError("diary entry must not be empty")
+        if date is None:
+            tz_name = (
+                timezone
+                if timezone is not None
+                else (self.timezone or None)
+            )
+            date_text = now_in_timezone(tz_name).strftime("%Y-%m-%d")
+        else:
+            date_text = _validate_diary_date(date)
+        entries = [
+            line.strip()
+            for line in raw.splitlines()
+            if line.strip()
+        ]
+        result = self.merge_diary_sections(
+            date_text,
+            entries,
+            None,
+            max_chars=max_chars,
+        )
+        effective_limit = (
+            self.max_diary_chars
+            if max_chars is None
+            else int(max_chars)
+        )
+        if result["diaryBullets"] == 0:
+            if result["truncated"]:
+                raise ValueError(
+                    f"diary entry exceeds {effective_limit} character limit"
+                )
+            return f"日记 {date_text} 已存在相同内容"
+        suffix = "（已截断）" if result["truncated"] else ""
+        return (
+            f"日记 {date_text} 追加 {result['diaryBullets']} 条{suffix}"
+        )
 
     # ------------------------------------------------------------------
     # Memory editing
@@ -471,6 +742,7 @@ def create_bot_workspace(
 
 
 __all__ = [
+    "MAX_DIARY_CHARS",
     "MAX_MEMORY_CHARS",
     "MAX_USER_CHARS",
     "TEMPLATES_DIR",

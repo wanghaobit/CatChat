@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 from collections.abc import Callable, Mapping
@@ -17,6 +18,7 @@ from .tools.memory_tools import MemoryTools
 from .tools.reminder_tools import ReminderTools
 from .tools.shell import ShellTools
 from .tools.skill_tools import SkillTools
+from .tools.subagent_tools import SubagentTools
 from .tools.web_tools import WebTools, WebToolsConfig, _coerce_web_config
 
 
@@ -202,6 +204,72 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         "更新 USER.md 对用户的认知。",
         _schema_object({"content": _str_prop("USER.md 新正文")}, ["content"]),
     ),
+    "recall_history": (
+        (
+            "只读检索历史对话原文（跨全部 Epoch，包括已压缩旧 Epoch，"
+            "自动排除已撤回消息）。仅在确实需要回忆具体旧事时按需调用，"
+            "绝不污染当前上下文前缀。"
+        ),
+        _schema_object(
+            {
+                "query": _str_prop("要回忆的关键词或短语"),
+                "channel": _str_prop(
+                    "可选：current / 渠道别名 / channel_id"
+                ),
+                "days": _int_prop("可选：最近 N 天，默认不限"),
+                "limit": _int_prop("返回条数 1-15，默认 8", 8),
+            },
+            ["query"],
+        ),
+    ),
+    "list_diaries": (
+        "列出最近 N 天已有的按日轻量日记（默认 14 天，上限 90 天）。",
+        _schema_object(
+            {
+                "days": _int_prop("最近天数，默认 14，上限 90", 14),
+            }
+        ),
+    ),
+    "read_diary": (
+        "读取指定日期 YYYY-MM-DD 的日记正文。",
+        _schema_object(
+            {"date": _str_prop("日期，严格 YYYY-MM-DD")},
+            ["date"],
+        ),
+    ),
+    "append_diary": (
+        (
+            "向指定日期（默认当前时区今天）的轻量日记追加一条记录。"
+            "Default-No：只在极少数特别值得记下的当下时刻使用，"
+            "平时不要滥用；单日上限 3000 字，自动去重并原子写入。"
+        ),
+        _schema_object(
+            {
+                "entry": _str_prop("要记下的日记条目"),
+                "date": _str_prop("可选：YYYY-MM-DD，默认当前时区今天"),
+            },
+            ["entry"],
+        ),
+    ),
+    "spawn_helper": (
+        (
+            "拉起一个无状态、短命、只读的幕后研究助手处理重度信息检索或长文提炼。"
+            "它看不到主聊天上下文、不能发消息、不能写盘、不能执行 Shell、"
+            "不能修改记忆或技能，也不能递归创建助手；"
+            "你拿到精炼结论后请用自己的朋友口吻自然转述，不要暴露技术字眼。"
+        ),
+        _schema_object(
+            {
+                "task": _str_prop("交给只读助手的具体任务"),
+                "focus": _str_prop("可选：希望重点关注的方向"),
+                "allow_web": _bool_prop(
+                    "可选：是否允许联网检索（仍受 Bot enable_web 限制）",
+                    True,
+                ),
+            },
+            ["task"],
+        ),
+    ),
     "update_signature": (
         (
             "更新你自己的个性签名（10-40 字为宜，最多 120 字，"
@@ -294,14 +362,17 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "run_shell": (
         (
             "在 workspace/ 内执行受控命令（默认超时 30 秒，上限 120 秒，"
-            "8KB 输出截断）。当前工作目录已是你的 workspace/：查找文件请只在 . "
-            "内搜索，禁止全盘扫描根目录 /；耗时命令请改用 start_background_job "
-            "或显式传 timeout_sec。"
+            "8KB 输出截断）。当 enable_shell 开启时，你已获得主人授权，"
+            "可通过本工具受控操作服务端所在的宿主机电脑：默认工作目录为 workspace/，"
+            "可查看电脑状态、读写指定路径、运行脚本与本机命令；"
+            "仍禁止全盘扫描根目录 /（find / 一律拦截，请在当前工作目录 . 内查找文件），"
+            "并受超时限制；高风险或不可逆操作前先向主人确认。"
         ),
         _schema_object(
             {
                 "command": _str_prop(
-                    "要执行的 shell 命令（cwd 已是 workspace/，勿扫描根目录 /）"
+                    "要执行的 shell 命令（默认 cwd 为 workspace/，可受控操作宿主机；"
+                    "禁止全盘扫描根目录 /）"
                 ),
                 "timeout_sec": _int_prop(
                     "可选：超时秒数，默认 30，上限 120", 30
@@ -347,11 +418,20 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         ),
     ),
     "start_background_job": (
-        "在 workspace/ 内后台异步启动 shell 任务，立即返回 job_id，不阻塞当前对话；仅 enable_shell 开启时可用。",
+        (
+            "在 workspace/ 内后台异步启动 shell 任务，立即返回 job_id，不阻塞当前对话；"
+            "仅 enable_shell 开启时可用。当 enable_shell 开启时，你已获得主人授权，"
+            "可通过本工具在后台受控操作服务端所在的宿主机电脑：默认工作目录为 workspace/，"
+            "可查看电脑状态、读写指定路径、运行脚本与本机命令；"
+            "仍禁止全盘扫描根目录 /（find / 会被拦截），并受超时限制；"
+            "高风险或不可逆操作前先向主人确认。"
+        ),
         _schema_object(
             {
                 "title": _str_prop("简短中文任务名"),
-                "command": _str_prop("在 workspace/ 内执行的 shell 命令"),
+                "command": _str_prop(
+                    "在宿主机受控执行的后台 shell 命令（默认 cwd 为 workspace/）"
+                ),
                 "timeout_seconds": _int_prop(
                     "可选：超时秒数，默认 1800"
                 ),
@@ -409,6 +489,7 @@ class ToolRegistry:
         enable_web: bool | None = None,
         web_config: WebToolsConfig | Mapping[str, Any] | None = None,
         web_client: Any | None = None,
+        llm_client: Any | None = None,
         turn_context: TurnContext | None = None,
         workspace: Any | None = None,
         store: Any | None = None,
@@ -436,6 +517,12 @@ class ToolRegistry:
                 resolved_web_config = getattr(defaults, "web", None)
         self.web_config = _coerce_web_config(resolved_web_config)
         self.web_client = web_client
+        self.llm_client = (
+            llm_client
+            if llm_client is not None
+            else getattr(actor, "llm_client", None)
+        )
+        self._subagent_semaphore = asyncio.Semaphore(2)
         if enable_shell is None:
             enable_shell = bool(getattr(self.bot_config, "enable_shell", False))
         self.enable_shell = bool(enable_shell)
@@ -499,6 +586,11 @@ class ToolRegistry:
             "append_memory": self._tool_append_memory,
             "update_memory_section": self._tool_update_memory_section,
             "update_user_profile": self._tool_update_user_profile,
+            "recall_history": self._tool_recall_history,
+            "list_diaries": self._tool_list_diaries,
+            "read_diary": self._tool_read_diary,
+            "append_diary": self._tool_append_diary,
+            "spawn_helper": self._tool_spawn_helper,
             "update_signature": self._tool_update_signature,
             "list_skills": self._tool_list_skills,
             "read_skill": self._tool_read_skill,
@@ -693,7 +785,23 @@ class ToolRegistry:
         )
 
     def _memory_tools(self) -> MemoryTools:
-        return MemoryTools(self.workspace, self.store)
+        return MemoryTools(
+            self.workspace,
+            self.store,
+            actor=self.actor,
+        )
+
+    def _subagent_tools(self) -> SubagentTools:
+        return SubagentTools(
+            self.workspace,
+            self.store,
+            self.llm_client,
+            actor=self.actor,
+            bot_config=self.bot_config,
+            web_tools=self._web_tools(),
+            enable_web=self.enable_web,
+            semaphore=self._subagent_semaphore,
+        )
 
     def _skill_tools(self) -> SkillTools:
         return SkillTools(self.skill_manager, self.store)
@@ -867,6 +975,52 @@ class ToolRegistry:
     ) -> Any:
         del ctx
         return await self._memory_tools().update_user_profile(args.get("content", ""))
+
+    async def _tool_recall_history(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._memory_tools().recall_history(
+            args.get("query", ""),
+            channel=args.get("channel"),
+            days=args.get("days"),
+            limit=args.get("limit", 8),
+            ctx=ctx,
+        )
+
+    async def _tool_list_diaries(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().list_diaries(
+            days=args.get("days", 14)
+        )
+
+    async def _tool_read_diary(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().read_diary(
+            args.get("date", "")
+        )
+
+    async def _tool_append_diary(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        del ctx
+        return await self._memory_tools().append_diary(
+            args.get("entry", ""),
+            date=args.get("date"),
+        )
+
+    async def _tool_spawn_helper(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._subagent_tools().spawn_helper(
+            args.get("task", ""),
+            focus=args.get("focus"),
+            allow_web=bool(args.get("allow_web", True)),
+            ctx=ctx,
+        )
 
     async def _tool_update_signature(
         self, args: dict[str, Any], ctx: TurnContext

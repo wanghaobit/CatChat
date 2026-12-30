@@ -23,6 +23,7 @@ from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
 from .heartbeat import IdleHeartbeatEngine
 from .job_manager import BackgroundJobManager
 from .llm_client import LLMResponse, LLMUsage
+from .memory_curator import MemoryCurator
 from .prompt_builder import PromptBuilder, turn_continuation_instruction
 from .reminder_scheduler import ReminderScheduler
 from .think_scrubber import scrub_outbound_text
@@ -246,6 +247,21 @@ class BotActor:
                 self.heartbeat_engine = None
         else:
             self.heartbeat_engine = injected_heartbeat
+        injected_curator = kwargs.get("memory_curator")
+        if injected_curator is not None:
+            self.memory_curator: Any = injected_curator
+        else:
+            try:
+                self.memory_curator = MemoryCurator(
+                    actor=self,
+                    store=store,
+                    workspace=workspace,
+                    bot_config=bot_config,
+                    runtime_config=self.runtime_config,
+                    llm_client=llm_client,
+                )
+            except Exception:  # noqa: BLE001 - keep actor constructible
+                self.memory_curator = None
         self._turn_lock = asyncio.Lock()
         self._phase2_active = False
         try:
@@ -556,6 +572,7 @@ class BotActor:
         for engine in (
             getattr(self, "reminder_scheduler", None),
             getattr(self, "heartbeat_engine", None),
+            getattr(self, "memory_curator", None),
         ):
             starter = getattr(engine, "start", None)
             if callable(starter):
@@ -579,6 +596,7 @@ class BotActor:
             except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
                 pass
         for engine in (
+            getattr(self, "memory_curator", None),
             getattr(self, "heartbeat_engine", None),
             getattr(self, "reminder_scheduler", None),
             getattr(self, "job_manager", None),
@@ -2060,6 +2078,18 @@ class BotActor:
                 },
             )
             return result
+        if command in {"curate", "memory_curate"}:
+            curator = getattr(self, "memory_curator", None)
+            if curator is None:
+                return {
+                    "ok": False,
+                    "error": "curator_unavailable",
+                    "message": "记忆整理器不可用",
+                }
+            return await curator.curate_date(
+                date=arguments.get("date"),
+                force=bool(arguments.get("force", False)),
+            )
         if command == "compact":
             try:
                 compacted = await self.compressor.maybe_compact(

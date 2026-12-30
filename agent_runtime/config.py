@@ -43,7 +43,7 @@ DEFAULT_AUTO_CREATE_COOLDOWN_TURNS = 20
 DEFAULT_AUTO_CREATE_COOLDOWN_HOURS = 24
 DEFAULT_SIMILARITY_BLOCK_THRESHOLD = 0.45
 WEB_SEARCH_PROVIDERS = frozenset(
-    {"auto", "tavily", "serper", "brave", "duckduckgo"}
+    {"auto", "tavily", "serper", "brave", "duckduckgo", "bing"}
 )
 
 
@@ -110,6 +110,7 @@ class WebToolsConfig:
     fetch_max_chars: int = field(
         default_factory=lambda: _env_text("WEB_FETCH_MAX_CHARS", "8000")
     )
+    allow_fake_ip_dns: bool = True
 
     def __post_init__(self) -> None:
         provider = (
@@ -133,6 +134,17 @@ class WebToolsConfig:
         self.fetch_max_chars = _positive_int(
             self.fetch_max_chars, 8000
         )
+        raw_allow_fake = self.allow_fake_ip_dns
+        if isinstance(raw_allow_fake, str):
+            self.allow_fake_ip_dns = raw_allow_fake.strip().lower() not in {
+                "",
+                "0",
+                "false",
+                "no",
+                "off",
+            }
+        else:
+            self.allow_fake_ip_dns = bool(raw_allow_fake)
 
 
 def _clamp_drive(value: Any) -> int:
@@ -222,6 +234,22 @@ class HeartbeatConfig:
         self.quiet_hours_end = end
         self.max_daily_proactive_posts = daily_posts
         self.max_daily_proactive_dms = daily_dms
+
+
+@dataclass
+class MemoryCuratorConfig:
+    enabled: bool = True
+    poll_interval_seconds: float = 600.0
+    window_hours: float = 2.0
+
+    def __post_init__(self) -> None:
+        self.enabled = bool(self.enabled)
+        self.poll_interval_seconds = max(
+            0.01, _positive_float(self.poll_interval_seconds, 600.0)
+        )
+        self.window_hours = max(
+            0.25, _positive_float(self.window_hours, 2.0)
+        )
 
 
 def load_dotenv_if_present(path: Path | str | None = None) -> bool:
@@ -476,6 +504,9 @@ class BotConfig(BaseModel):
     feed_interest_threshold: int = Field(default=58, ge=0, le=100)
     social: SocialDriveConfig = Field(default_factory=SocialDriveConfig)
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    memory_curator: MemoryCuratorConfig = Field(
+        default_factory=MemoryCuratorConfig
+    )
     timezone: str = ""
     enable_shell: bool = False
     enable_web: bool = True
@@ -542,6 +573,19 @@ class BotConfig(BaseModel):
         else:
             raise ValueError("heartbeat must be a mapping")
         raw["heartbeat"] = heartbeat
+
+        curator_raw = raw.get("memory_curator")
+        if curator_raw is None:
+            curator_raw = raw.get("memoryCurator")
+        if isinstance(curator_raw, MemoryCuratorConfig):
+            curator = curator_raw
+        elif curator_raw is None:
+            curator = MemoryCuratorConfig()
+        elif isinstance(curator_raw, Mapping):
+            curator = MemoryCuratorConfig(**dict(curator_raw))
+        else:
+            raise ValueError("memory_curator must be a mapping")
+        raw["memory_curator"] = curator
         if raw.get("timezone") is None:
             raw["timezone"] = ""
         return raw
@@ -934,6 +978,7 @@ __all__ = [
     "DefaultsConfig",
     "HeartbeatConfig",
     "LlmConfig",
+    "MemoryCuratorConfig",
     "ProviderConfig",
     "RuntimeConfig",
     "RuntimeDefaults",

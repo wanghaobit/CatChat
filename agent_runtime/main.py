@@ -98,6 +98,7 @@ class AgentRuntimeManager:
         self.reminder_schedulers: dict[str, Any] = {}
         self.job_managers: dict[str, Any] = {}
         self.heartbeat_engines: dict[str, Any] = {}
+        self.memory_curators: dict[str, Any] = {}
         self.local_app: FastAPI = self.create_local_app()
         self.app = self.local_app
         self.control_port = int(self.config.control_port)
@@ -200,6 +201,7 @@ class AgentRuntimeManager:
                     ("reminder_scheduler", self.reminder_schedulers),
                     ("job_manager", self.job_managers),
                     ("heartbeat_engine", self.heartbeat_engines),
+                    ("memory_curator", self.memory_curators),
                 ):
                     engine = getattr(actor, attr, None)
                     if engine is not None:
@@ -430,6 +432,44 @@ class AgentRuntimeManager:
                     400, "VALIDATION_ERROR", "body must be an object"
                 )
             return payload, None
+
+        @app.post("/local/bots/{bot_id}/curate")
+        async def bot_curate(bot_id: str, request: Request) -> Any:
+            _registered_id, actor = _find_actor(bot_id)
+            if actor is None:
+                return _error_json(
+                    404,
+                    "NOT_FOUND",
+                    f"bot not found or not running: {bot_id}",
+                )
+            raw_body = await request.body()
+            payload: dict[str, Any] = {}
+            if raw_body.strip():
+                try:
+                    parsed = await request.json()
+                except Exception:  # noqa: BLE001
+                    return _error_json(
+                        400, "VALIDATION_ERROR", "invalid JSON body"
+                    )
+                if not isinstance(parsed, dict):
+                    return _error_json(
+                        400, "VALIDATION_ERROR", "body must be an object"
+                    )
+                payload = parsed
+            curator = getattr(actor, "memory_curator", None)
+            if curator is None:
+                from .memory_curator import MemoryCurator
+
+                curator = MemoryCurator(actor=actor)
+            try:
+                return await curator.curate_date(
+                    date=payload.get("date"),
+                    force=bool(payload.get("force", False)),
+                )
+            except (ValueError, TypeError) as exc:
+                return _error_json(
+                    400, "VALIDATION_ERROR", str(exc)
+                )
 
         @app.post("/local/bots/{bot_id}/slash")
         async def bot_slash(bot_id: str, request: Request) -> Any:

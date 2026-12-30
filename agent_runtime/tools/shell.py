@@ -1,4 +1,9 @@
-"""Controlled shell execution inside a bot's workspace."""
+"""Controlled shell execution for a bot with host-operation authorization.
+
+When ``enable_shell`` is enabled the bot has explicit owner authorization to
+operate the host computer through these tools (default working directory is
+``workspace/``, with root-directory full scans and timeouts still enforced).
+"""
 
 from __future__ import annotations
 
@@ -14,7 +19,11 @@ _ROOT_SCAN_RE = re.compile(
 
 
 class ShellTools:
-    """Run shell commands with cwd locked to ``workspace/`` and output caps."""
+    """Run owner-authorized shell commands (default cwd ``workspace/``).
+
+    Root-directory full scans (``find /``) and timeouts remain blocked, and
+    high-risk or irreversible operations should be confirmed with the owner.
+    """
 
     def __init__(
         self,

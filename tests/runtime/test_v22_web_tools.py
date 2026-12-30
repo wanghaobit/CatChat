@@ -1213,3 +1213,234 @@ async def test_tool_registry_execute_tool_tolerates_malformed_limit(
         result = json.loads(raw)
         assert result["ok"] is True, arguments
         assert captured[-1] == ("test", expected_limit), arguments
+
+
+async def test_validate_public_url_fake_ip_dns_allow_and_literal_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_fake_ip_dns(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[Any]:
+        del host, args, kwargs
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("198.18.0.43", int(port)),
+            )
+        ]
+
+    monkeypatch.setattr(web_tools.socket, "getaddrinfo", fake_fake_ip_dns)
+    allowed = await validate_public_url("https://github.com/cat")
+    assert allowed["ok"] is True
+    assert allowed["hostname"] == "github.com"
+    assert allowed["addresses"] == ["198.18.0.43"]
+
+    disallowed = await validate_public_url(
+        "https://github.com/cat", allow_fake_ip_dns=False
+    )
+    assert disallowed["ok"] is False
+    assert disallowed["error"] == "ssrf_blocked"
+
+    literal = await validate_public_url("http://198.18.0.43/")
+    assert literal["ok"] is False
+    assert literal["error"] == "ssrf_blocked"
+
+    # A mixed answer containing a real private address is still blocked.
+    def mixed_dns(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[Any]:
+        del host, args, kwargs
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("198.18.0.43", int(port)),
+            ),
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("10.0.0.8", int(port)),
+            ),
+        ]
+
+    monkeypatch.setattr(web_tools.socket, "getaddrinfo", mixed_dns)
+    mixed = await validate_public_url(
+        "https://github.com/mixed", allow_fake_ip_dns=True
+    )
+    assert mixed["ok"] is False
+    assert mixed["error"] == "ssrf_blocked"
+
+    # Real private DNS answers remain blocked for public hostnames.
+    for private_addr in (
+        "127.0.0.1",
+        "10.0.0.8",
+        "172.16.5.4",
+        "192.168.1.9",
+        "169.254.169.254",
+        "100.64.1.2",
+        "0.0.0.0",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+    ):
+
+        def private_dns(
+            host: str,
+            port: int,
+            *args: Any,
+            __addr: str = private_addr,
+            **kwargs: Any,
+        ) -> list[Any]:
+            del host, args, kwargs
+            family = socket.AF_INET6 if ":" in __addr else socket.AF_INET
+            return [
+                (
+                    family,
+                    socket.SOCK_STREAM,
+                    socket.IPPROTO_TCP,
+                    "",
+                    (__addr, int(port), 0, 0)
+                    if family == socket.AF_INET6
+                    else (__addr, int(port)),
+                )
+            ]
+
+        monkeypatch.setattr(web_tools.socket, "getaddrinfo", private_dns)
+        blocked = await validate_public_url(
+            "https://public.example/private", allow_fake_ip_dns=True
+        )
+        assert blocked["ok"] is False, private_addr
+        assert blocked["error"] == "ssrf_blocked", private_addr
+
+
+async def test_fetch_url_allows_public_domain_with_fake_ip_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_fake_ip_dns(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[Any]:
+        del host, args, kwargs
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("198.18.0.43", int(port)),
+            )
+        ]
+
+    monkeypatch.setattr(web_tools.socket, "getaddrinfo", fake_fake_ip_dns)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            text="<html><body><p>Fake-IP fetch works</p></body></html>",
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        result = await tools.fetch_url("https://github.com/page")
+        assert result["ok"] is True
+        assert "Fake-IP fetch works" in result["content"]
+        disabled = WebTools(
+            WebToolsConfig(allow_fake_ip_dns=False),
+            client=client,
+        )
+        blocked = await disabled.fetch_url("https://github.com/page")
+        assert blocked["ok"] is False
+        assert blocked["error"] == "ssrf_blocked"
+
+
+_BING_SAMPLE_HTML = """
+<html><body><ol id="b_results">
+<li class="b_algo extra"><h2><a href="https://example.org/a">Bing Title A</a></h2>
+<div class="b_caption"><p class="b_lineclamp">Bing snippet A</p></div></li>
+<li class="b_algo"><h2><a href="https://example.org/b">Bing Title B</a></h2>
+<p>Bing snippet B</p></li>
+<li class="not-a-result"><a href="https://ignored.example/">Ignore</a></li>
+</ol></body></html>
+"""
+
+
+async def test_bing_html_parser_explicit_provider_and_auto_fallback() -> None:
+    parsed = web_tools._parse_bing_html(_BING_SAMPLE_HTML, 5)
+    assert len(parsed) == 2
+    assert parsed[0] == {
+        "title": "Bing Title A",
+        "url": "https://example.org/a",
+        "snippet": "Bing snippet A",
+    }
+    assert parsed[1]["url"] == "https://example.org/b"
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.host == "html.duckduckgo.com":
+            return httpx.Response(
+                202,
+                headers={"Content-Type": "text/html"},
+                text="<html><body>challenge</body></html>",
+            )
+        if request.url.host == "www.bing.com":
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html; charset=utf-8"},
+                text=_BING_SAMPLE_HTML,
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        auto_tools = WebTools(
+            WebToolsConfig(provider="auto"), client=client
+        )
+        auto_result = await auto_tools.web_search("cat coffee", limit=2)
+        assert auto_result["ok"] is True
+        assert auto_result["provider"] == "bing"
+        assert [item["title"] for item in auto_result["results"]] == [
+            "Bing Title A",
+            "Bing Title B",
+        ]
+        assert [request.url.host for request in seen] == [
+            "html.duckduckgo.com",
+            "www.bing.com",
+        ]
+        assert seen[1].url.params.get("q") == "cat coffee"
+
+        seen.clear()
+        explicit_tools = WebTools(
+            WebToolsConfig(provider="bing"), client=client
+        )
+        explicit_result = await explicit_tools.web_search(
+            "explicit bing"
+        )
+        assert explicit_result["ok"] is True
+        assert explicit_result["provider"] == "bing"
+        assert [request.url.host for request in seen] == [
+            "www.bing.com"
+        ]
+        # Explicit duckduckgo keeps its own rate-limit error semantics.
+        seen.clear()
+        duck_tools = WebTools(
+            WebToolsConfig(provider="duckduckgo"), client=client
+        )
+        duck_result = await duck_tools.web_search("no fallback")
+        assert duck_result["ok"] is False
+        assert duck_result["error"] == "rate_limited"
+        assert [request.url.host for request in seen] == [
+            "html.duckduckgo.com"
+        ]
