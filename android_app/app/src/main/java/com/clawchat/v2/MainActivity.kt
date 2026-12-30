@@ -219,8 +219,12 @@ private fun MainShell(
                     drawerScope.launch { drawerState.close() }
                 },
                 onOpenGlobalLlm = {
-                    drawerScope.launch { drawerState.close() }
-                    navController.navigate(Routes.ADMIN_GLOBAL_LLM)
+                    drawerScope.launch {
+                        drawerState.close()
+                        navController.navigate(Routes.ADMIN_GLOBAL_LLM) {
+                            launchSingleTop = true
+                        }
+                    }
                 },
                 onLogout = { onLoggedOut() }
             )

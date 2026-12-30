@@ -216,10 +216,11 @@ def test_help_output_mentions_all_commands(
             "catchat bots",
             "catchat update",
             "catchat gateway start",
-            "clawchat 与 catchat 完全等价",
             "/switch <bot_id>",
         ):
             assert token in out
+        assert "兼容别名" not in out
+        assert "clawchat 与 catchat" not in out
 
 
 def test_chat_routing_variants(
@@ -773,6 +774,15 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
     tracked = [REPO_ROOT / ".env", REPO_ROOT / "bots.yaml", REPO_ROOT / "data"]
     existed_before = {path: path.exists() for path in tracked}
     bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    legacy_wrapper = bin_dir / "clawchat"
+    legacy_wrapper.write_text(
+        "#!/usr/bin/env bash\n"
+        f'export CLAWCHAT_HOME="{REPO_ROOT}"\n'
+        'exec "old" "$@"\n',
+        encoding="utf-8",
+    )
+    os.chmod(legacy_wrapper, 0o755)
     result = subprocess.run(
         [
             "bash",
@@ -790,25 +800,17 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     catchat_wrapper = bin_dir / "catchat"
-    clawchat_wrapper = bin_dir / "clawchat"
     assert catchat_wrapper.is_file()
-    assert clawchat_wrapper.is_file()
+    assert not legacy_wrapper.exists()
+    assert "已清理旧 clawchat" in result.stdout
     assert os.access(catchat_wrapper, os.X_OK)
-    assert os.access(clawchat_wrapper, os.X_OK)
     catchat_content = catchat_wrapper.read_text(encoding="utf-8")
-    clawchat_content = clawchat_wrapper.read_text(encoding="utf-8")
-    for content in (catchat_content, clawchat_content):
-        assert "unset PYTHONPATH" in content
-        assert "unset PYTHONHOME" in content
-        assert f'export CLAWCHAT_HOME="{REPO_ROOT}"' in content
+    assert "unset PYTHONPATH" in catchat_content
+    assert "unset PYTHONHOME" in catchat_content
+    assert f'export CLAWCHAT_HOME="{REPO_ROOT}"' in catchat_content
     catchat_entry = REPO_ROOT / ".venv" / "bin" / "catchat"
-    clawchat_entry = REPO_ROOT / ".venv" / "bin" / "clawchat"
-    if not catchat_entry.is_file():
-        catchat_entry = clawchat_entry
-    if not clawchat_entry.is_file():
-        clawchat_entry = catchat_entry
+    assert catchat_entry.is_file()
     assert f'exec "{catchat_entry}" "$@"' in catchat_content
-    assert f'exec "{clawchat_entry}" "$@"' in clawchat_content
     # --install-only must not initialize project-root .env / bots.yaml / data.
     for path, existed in existed_before.items():
         assert path.exists() == existed
@@ -825,7 +827,8 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
     assert "--bin-dir" in help_result.stdout
     assert "--install-only" in help_result.stdout
     assert "catchat update" in help_result.stdout
-    assert "clawchat" in help_result.stdout
+    assert "兼容别名" not in help_result.stdout
+    assert "clawchat" not in help_result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -1014,18 +1017,14 @@ def test_catchat_update_fast_forward_preserves_assets_and_wrappers(
         assert path.read_bytes() == content
 
     catchat_content = (bin_dir / "catchat").read_text(encoding="utf-8")
-    clawchat_content = (bin_dir / "clawchat").read_text(encoding="utf-8")
     assert f'CLAWCHAT_HOME="{home.resolve()}"' in catchat_content
     assert (
         f'exec "{home.resolve()}/.venv/bin/catchat" "$@"'
         in catchat_content
     )
-    assert (
-        f'exec "{home.resolve()}/.venv/bin/clawchat" "$@"'
-        in clawchat_content
-    )
     assert os.access(bin_dir / "catchat", os.X_OK)
-    assert os.access(bin_dir / "clawchat", os.X_OK)
+    assert not (bin_dir / "clawchat").exists()
+    assert "已清理旧 clawchat" in out
 
 
 def test_catchat_update_blocks_dirty_and_diverged_worktrees(

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# CatChat v2 一键部署脚本：同步依赖、安装全局 catchat（兼容 clawchat）命令、初始化配置/默认 Bot
+# CatChat v2 一键部署脚本：同步依赖、安装全局 catchat 命令、初始化配置/默认 Bot
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,13 +21,13 @@ CatChat v2 一键部署脚本
 选项：
   --bin-dir <DIR>    全局命令安装目录（默认：$HOME/.local/bin）
   --skip-sync        跳过 uv sync
-  --install-only     仅同步依赖并安装全局 catchat/clawchat 命令，不初始化 .env/bots.yaml/data
+  --install-only     仅同步依赖并安装全局 catchat 命令，不初始化 .env/bots.yaml/data
   --build-apk        部署完成后顺带调用 ./scripts/build_apk.sh 构建并验签 APK
   --start            部署完成后立即执行 catchat start
   -h, --help         显示本帮助
 
 说明：
-  主命令为 catchat，同时保留 clawchat 兼容别名；两者行为完全一致。
+  唯一全局命令为 catchat。
   常用：catchat start | stop | restart | status | logs
   自更新：catchat update [--check] [--no-restart]
 
@@ -87,22 +87,19 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 CATCHAT_ENTRY="$ROOT_DIR/.venv/bin/catchat"
-CLAWCHAT_ENTRY="$ROOT_DIR/.venv/bin/clawchat"
 if [[ "$SKIP_SYNC" -eq 0 ]]; then
   echo "[deploy] 同步 Python 依赖 (uv sync --extra dev)..."
   uv sync --extra dev
-  if [[ ! -x "$CATCHAT_ENTRY" && ! -x "$CLAWCHAT_ENTRY" ]]; then
-    echo "错误：uv sync 后未生成全局入口 ${CATCHAT_ENTRY}（或兼容入口 ${CLAWCHAT_ENTRY}）" >&2
+  if [[ ! -x "$CATCHAT_ENTRY" ]]; then
+    echo "错误：uv sync 后未生成全局入口 ${CATCHAT_ENTRY}" >&2
     exit 1
   fi
 else
   echo "[deploy] 已跳过 uv sync"
 fi
-if [[ ! -x "$CATCHAT_ENTRY" && -x "$CLAWCHAT_ENTRY" ]]; then
-  CATCHAT_ENTRY="$CLAWCHAT_ENTRY"
-fi
-if [[ ! -x "$CLAWCHAT_ENTRY" && -x "$CATCHAT_ENTRY" ]]; then
-  CLAWCHAT_ENTRY="$CATCHAT_ENTRY"
+if [[ ! -x "$CATCHAT_ENTRY" ]]; then
+  echo "错误：未找到全局入口 ${CATCHAT_ENTRY}，请先执行 uv sync --extra dev" >&2
+  exit 1
 fi
 
 PY="$ROOT_DIR/.venv/bin/python"
@@ -116,7 +113,7 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 安装全局 catchat（主命令）与 clawchat（兼容别名）启动脚本
+# 安装唯一全局 catchat 启动脚本；清理指向当前项目的旧别名脚本
 # ---------------------------------------------------------------------------
 mkdir -p "$BIN_DIR"
 install_wrapper() {
@@ -135,11 +132,12 @@ install_wrapper() {
 }
 CATCHAT_WRAPPER="$BIN_DIR/catchat"
 CLAWCHAT_WRAPPER="$BIN_DIR/clawchat"
-WRAPPER="$CATCHAT_WRAPPER"
 install_wrapper catchat "$CATCHAT_ENTRY"
-install_wrapper clawchat "$CLAWCHAT_ENTRY"
-echo "[deploy] 已安装全局命令：${CATCHAT_WRAPPER}（主命令）"
-echo "[deploy] 已安装兼容命令：${CLAWCHAT_WRAPPER}（clawchat 别名）"
+if [[ -f "$CLAWCHAT_WRAPPER" ]] && grep -Fq "CLAWCHAT_HOME=\"$ROOT_DIR\"" "$CLAWCHAT_WRAPPER"; then
+  rm -f "$CLAWCHAT_WRAPPER"
+  echo "[deploy] 已清理旧 clawchat 兼容别名脚本：${CLAWCHAT_WRAPPER}"
+fi
+echo "[deploy] 已安装全局命令：${CATCHAT_WRAPPER}"
 
 IN_PATH=0
 case ":$PATH:" in
@@ -156,8 +154,8 @@ if [[ "$IN_PATH" -eq 0 ]]; then
 fi
 
 if [[ "$INSTALL_ONLY" -eq 1 ]]; then
-  echo "[deploy] --install-only：已仅同步依赖并安装 catchat（及 clawchat 兼容）命令，未初始化 .env / bots.yaml / data。"
-  echo "完成。可在任意目录执行：catchat --help（兼容 clawchat --help）"
+  echo "[deploy] --install-only：已仅同步依赖并安装 catchat 命令，未初始化 .env / bots.yaml / data。"
+  echo "完成。可在任意目录执行：catchat --help"
   exit 0
 fi
 
@@ -388,8 +386,7 @@ echo ""
 echo "=============================================================="
 echo " CatChat v2 部署完成"
 echo " 项目目录 : $ROOT_DIR"
-echo " 全局命令 : ${CATCHAT_WRAPPER}（主命令）"
-echo " 兼容别名 : ${CLAWCHAT_WRAPPER}（clawchat）"
+echo " 全局命令 : ${CATCHAT_WRAPPER}"
 echo " 环境配置 : $ROOT_DIR/.env"
 echo " Bot 配置 : $ROOT_DIR/bots.yaml"
 echo " 后台数据 : $ROOT_DIR/data（由 .env 的 CLAWCHAT_DATA_DIR 决定）"
@@ -430,7 +427,6 @@ cat <<EOF
   catchat update [--check] [--no-restart]
                                         无损自更新代码（保护 .env / bots.yaml / data / bots）
   catchat bots                          查看配置的 Bot 与运行态
-  clawchat                              兼容别名（等价于 catchat，旧脚本可继续使用）
   uv run python -m chat_server.admin_cli create-user --username <name> --display-name <昵称> --password <密码>
                                         创建登录用户
 EOF

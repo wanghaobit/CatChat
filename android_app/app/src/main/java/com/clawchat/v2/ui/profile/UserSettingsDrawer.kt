@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -143,6 +142,20 @@ fun UserSettingsDrawer(
     LaunchedEffect(isOpen) {
         if (isOpen) {
             refreshCacheSize()
+            keepaliveEnabled = container.prefs.keepaliveEnabled
+            val permissionGranted =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.checkSelfPermission(
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    true
+                }
+            if (!permissionGranted && container.prefs.notificationsEnabled) {
+                container.prefs.notificationsEnabled = false
+            }
+            notificationsEnabled =
+                container.prefs.notificationsEnabled && permissionGranted
         }
     }
 
@@ -288,7 +301,6 @@ fun UserSettingsDrawer(
                 modifier = Modifier
                     .fillMaxHeight()
                     .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {

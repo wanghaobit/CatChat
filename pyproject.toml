@@ -22,7 +22,6 @@ dev = [
 
 [project.scripts]
 catchat = "agent_runtime.launcher:main"
-clawchat = "agent_runtime.launcher:main"
 clawchat-server = "chat_server.__main__:main"
 clawchat-runtime = "agent_runtime.main:cli_entry"
 clawchat-cli = "agent_runtime.channels.cli_client:main"

@@ -13,12 +13,27 @@ android {
 
     defaultConfig {
         applicationId = "com.catchat.app"
+        val appIdSuffix = (project.findProperty("catchat.appIdSuffix") as String?)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (appIdSuffix != null) {
+            applicationIdSuffix = appIdSuffix
+        }
+        val appName = (project.findProperty("catchat.appName") as String?)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "CatChat"
+        manifestPlaceholders["appName"] = appName
+
         minSdk = 26
         targetSdk = 35
         versionCode = 3
         versionName = "2.2.0"
 
-        val defaultServerUrl = (project.findProperty("clawchat.defaultServerUrl") as String?)
+        val defaultServerUrl = (
+            (project.findProperty("catchat.defaultServerUrl") as String?)
+                ?: (project.findProperty("clawchat.defaultServerUrl") as String?)
+            )
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: "http://10.0.2.2:8787"

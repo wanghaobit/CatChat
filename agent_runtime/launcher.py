@@ -1,4 +1,4 @@
-"""Unified ``clawchat`` launcher: terminal wake-up and background gateway."""
+"""Unified CatChat launcher: terminal wake-up and background gateway."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ RESERVED_COMMANDS = {
 }
 
 HELP_TEXT = (
-    "CatChat v2 统一命令行工具（主命令 catchat，兼容别名 clawchat）\n"
+    "CatChat v2 统一命令行工具（唯一命令 catchat）\n"
     "\n"
     "用法：\n"
     "  catchat                                 唤醒终端版（默认选择 Bot）\n"
@@ -57,11 +57,6 @@ HELP_TEXT = (
     "                                          兼容旧网关子命令（等价于顶层命令）\n"
     "  catchat --help | -h | help              显示本帮助\n"
     "\n"
-    "兼容别名（clawchat）：\n"
-    "  clawchat 与 catchat 完全等价；旧脚本可继续使用："
-    "clawchat gateway start、clawchat gateway stop、clawchat gateway restart、"
-    "clawchat gateway status、clawchat gateway logs、clawchat bots。\n"
-    "\n"
     "环境变量：\n"
     "  CLAWCHAT_HOME            项目根目录（默认自动推断）\n"
     "  CLAWCHAT_DATA_DIR        数据目录（相对路径基于项目根目录）\n"
@@ -80,8 +75,7 @@ GATEWAY_HELP_TEXT = (
     "  catchat restart [--config|-c <path>]  （= catchat gateway restart）\n"
     "  catchat status [--config|-c <path>]   （= catchat gateway status）\n"
     "  catchat logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
-    "  catchat gateway start|stop|restart|status|logs 同样可用\n"
-    "  clawchat 为兼容别名，行为完全一致"
+    "  catchat gateway start|stop|restart|status|logs 同样可用"
 )
 
 UPDATE_HELP_TEXT = (
@@ -1297,67 +1291,74 @@ def _wrapper_script(home: Path, entry: Path | str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _refresh_update_wrappers(home: Path) -> list[str]:
+def _wrapper_points_to_home(content: str, home_text: str) -> bool:
+    return any(
+        marker in content
+        for marker in (
+            f'export CLAWCHAT_HOME="{home_text}"',
+            f"export CLAWCHAT_HOME='{home_text}'",
+            f"export CLAWCHAT_HOME={home_text}",
+            f'CLAWCHAT_HOME="{home_text}"',
+        )
+    )
+
+
+def _refresh_bin_wrappers(home: Path) -> list[str]:
     raw_bin_dir = os.environ.get("CATCHAT_BIN_DIR", "").strip()
     bin_dir = (
         Path(raw_bin_dir).expanduser()
         if raw_bin_dir
         else Path.home() / ".local" / "bin"
     )
-    catchat_entry = home.resolve() / ".venv" / "bin" / "catchat"
-    clawchat_entry = home.resolve() / ".venv" / "bin" / "clawchat"
-    if not catchat_entry.is_file() and clawchat_entry.is_file():
-        catchat_entry = clawchat_entry
-    if not clawchat_entry.is_file() and catchat_entry.is_file():
-        clawchat_entry = catchat_entry
-    entries = {
-        "catchat": catchat_entry,
-        "clawchat": clawchat_entry,
-    }
-    home_text = str(home.resolve())
-    matched: set[str] = set()
-    for name in ("catchat", "clawchat"):
-        wrapper = bin_dir / name
-        if not wrapper.is_file():
-            continue
+    home_path = home.resolve()
+    home_text = str(home_path)
+    legacy_wrapper = bin_dir / "clawchat"
+    if legacy_wrapper.is_file():
         try:
-            existing = wrapper.read_text(encoding="utf-8")
+            legacy_content = legacy_wrapper.read_text(encoding="utf-8")
         except OSError:
-            continue
-        if home_text in existing or str(home) in existing:
-            matched.add(name)
-    if not matched:
-        return []
-    refreshed: list[str] = []
-    for name in ("catchat", "clawchat"):
-        wrapper = bin_dir / name
-        if wrapper.is_file():
+            legacy_content = None
+        if legacy_content is not None and _wrapper_points_to_home(
+            legacy_content, home_text
+        ):
             try:
-                existing = wrapper.read_text(encoding="utf-8")
+                legacy_wrapper.unlink()
+                print(
+                    "[update] 已清理旧 clawchat 兼容别名包装脚本："
+                    f"{legacy_wrapper}"
+                )
             except OSError:
-                continue
-            if (
-                name not in matched
-                and home_text not in existing
-                and str(home) not in existing
-            ):
-                continue
-        try:
-            bin_dir.mkdir(parents=True, exist_ok=True)
-            mode = (
-                wrapper.stat().st_mode | 0o111
-                if wrapper.exists()
-                else 0o755
-            )
-            wrapper.write_text(
-                _wrapper_script(home, entries[name]),
-                encoding="utf-8",
-            )
-            os.chmod(wrapper, mode)
-        except OSError:
-            continue
-        refreshed.append(str(wrapper))
-    return refreshed
+                pass
+
+    catchat_wrapper = bin_dir / "catchat"
+    if not catchat_wrapper.is_file():
+        return []
+    try:
+        existing = catchat_wrapper.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    if not _wrapper_points_to_home(existing, home_text):
+        return []
+    catchat_entry = home_path / ".venv" / "bin" / "catchat"
+    if not catchat_entry.is_file():
+        legacy_entry = home_path / ".venv" / "bin" / "clawchat"
+        if legacy_entry.is_file():
+            catchat_entry = legacy_entry
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        mode = catchat_wrapper.stat().st_mode | 0o111
+        catchat_wrapper.write_text(
+            _wrapper_script(home, catchat_entry),
+            encoding="utf-8",
+        )
+        os.chmod(catchat_wrapper, mode)
+    except OSError:
+        return []
+    return [str(catchat_wrapper)]
+
+
+# Backwards-compatible private alias for older callers.
+_refresh_update_wrappers = _refresh_bin_wrappers
 
 
 def _sync_update_dependencies(home: Path) -> None:
@@ -1578,7 +1579,7 @@ def _handle_update(home: Path, args: Sequence[str]) -> int:
     )
 
     _sync_update_dependencies(home)
-    refreshed = _refresh_update_wrappers(home)
+    refreshed = _refresh_bin_wrappers(home)
     if refreshed:
         print("[update] 已刷新包装脚本：" + "、".join(refreshed))
 
