@@ -446,6 +446,8 @@ async def admin_update_bot(
             updates["avatar_upload_id"] = upload_id
     if "display_name" in fields or "bio" in fields:
         updates["profile_source"] = "admin"
+    if "bio" in fields:
+        updates["bio_source"] = "admin"
     updated = bot
     if updates:
         updated_row = await db.write_transaction(

@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 
@@ -1217,6 +1218,263 @@ class SessionStore:
                 (channel_type, channel_id, int(limit)),
             ).fetchall()
         return [self._make_event(row) for row in reversed(rows)]
+
+    # ------------------------------------------------------------------
+    # Recalled message purging
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _tool_calls_of_row(row: dict[str, Any]) -> list[dict[str, Any]]:
+        raw = row.get("tool_calls")
+        if raw is None:
+            raw = _json_loads(row.get("tool_calls_json"), None)
+        if isinstance(raw, str):
+            raw = _json_loads(raw, None)
+        if not isinstance(raw, list):
+            return []
+        return [dict(item) for item in raw if isinstance(item, Mapping)]
+
+    def purge_message(self, message_id: str) -> dict[str, int]:
+        target_id = str(message_id or "").strip()
+        if not target_id:
+            return {
+                "events_deleted": 0,
+                "audits_deleted": 0,
+                "jobs_deleted": 0,
+            }
+        with self._lock:
+            rows: list[dict[str, Any]] = [
+                dict(row)
+                for row in self._conn.execute(
+                    "SELECT * FROM session_events ORDER BY seq ASC"
+                ).fetchall()
+            ]
+            for row in rows:
+                row["meta"] = _json_loads(row.get("meta_json"), {}) or {}
+                row["tool_calls"] = _json_loads(
+                    row.get("tool_calls_json"), None
+                )
+            by_seq = {int(row["seq"]): row for row in rows}
+            delete_seqs: set[int] = set()
+
+            def mark(seq: int) -> None:
+                delete_seqs.add(int(seq))
+
+            # 1) Recalled user message: remove it plus all following
+            # assistant/tool turns in the same channel until the next user.
+            for target in rows:
+                if (
+                    str(target.get("role") or "") != "user"
+                    or str(target.get("external_msg_id") or "") != target_id
+                ):
+                    continue
+                mark(int(target["seq"]))
+                channel = (
+                    str(target.get("channel_type") or ""),
+                    str(target.get("channel_id") or ""),
+                )
+                for row in rows:
+                    if int(row["seq"]) <= int(target["seq"]):
+                        continue
+                    if (
+                        str(row.get("channel_type") or ""),
+                        str(row.get("channel_id") or ""),
+                    ) != channel:
+                        continue
+                    role = str(row.get("role") or "")
+                    if role == "user":
+                        break
+                    if role in {"assistant", "tool"}:
+                        mark(int(row["seq"]))
+
+            # 2) Recalled Bot self_sent message: remove the self_sent event
+            # and its generating send_reply assistant(tool_calls)/tool rows.
+            self_sent_targets: list[dict[str, Any]] = []
+            for row in rows:
+                if str(row.get("role") or "") != "assistant":
+                    continue
+                meta = row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
+                meta_sent = (
+                    str(meta.get("sent_message_id") or "") == target_id
+                )
+                external_match = (
+                    str(row.get("external_msg_id") or "") == target_id
+                )
+                visibility = str(row.get("visibility") or "")
+                if (
+                    (visibility == "self_sent" and external_match)
+                    or meta_sent
+                ):
+                    self_sent_targets.append(row)
+            for target in self_sent_targets:
+                target_seq = int(target["seq"])
+                mark(target_seq)
+                channel = (
+                    str(target.get("channel_type") or ""),
+                    str(target.get("channel_id") or ""),
+                )
+                send_call_ids: list[str] = []
+                for row in reversed(rows):
+                    seq = int(row["seq"])
+                    if seq >= target_seq:
+                        continue
+                    if (
+                        str(row.get("channel_type") or ""),
+                        str(row.get("channel_id") or ""),
+                    ) != channel:
+                        continue
+                    if str(row.get("role") or "") != "assistant":
+                        continue
+                    calls = self._tool_calls_of_row(row)
+                    if not calls:
+                        continue
+                    for call in calls:
+                        function = call.get("function")
+                        name = (
+                            function.get("name")
+                            if isinstance(function, Mapping)
+                            else call.get("name")
+                        )
+                        if str(name or "") == "send_reply":
+                            call_id = call.get("id")
+                            if call_id:
+                                send_call_ids.append(str(call_id))
+                    if send_call_ids:
+                        mark(seq)
+                        break
+                if send_call_ids:
+                    wanted = set(send_call_ids)
+                    for row in rows:
+                        if (
+                            str(row.get("role") or "") == "tool"
+                            and (
+                                str(row.get("channel_type") or ""),
+                                str(row.get("channel_id") or ""),
+                            )
+                            == channel
+                            and str(row.get("tool_call_id") or "") in wanted
+                        ):
+                            mark(int(row["seq"]))
+
+            # 3) Remove historical placeholder markers for the same message.
+            for row in rows:
+                if int(row["seq"]) in delete_seqs:
+                    continue
+                if str(row.get("content") or "").strip() != "[消息已撤回]":
+                    continue
+                meta = row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
+                external = str(row.get("external_msg_id") or "")
+                if (
+                    external in {target_id, f"deleted:{target_id}"}
+                    or str(meta.get("message_id") or "") == target_id
+                ):
+                    mark(int(row["seq"]))
+
+            # 4) Clean orphan tool_calls / tool rows remaining after deletion.
+            changed = True
+            while changed:
+                changed = False
+                remaining = [
+                    row
+                    for row in rows
+                    if int(row["seq"]) not in delete_seqs
+                ]
+                by_channel: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                for row in remaining:
+                    key = (
+                        str(row.get("channel_type") or ""),
+                        str(row.get("channel_id") or ""),
+                    )
+                    by_channel.setdefault(key, []).append(row)
+                orphan_seqs: set[int] = set()
+                for events in by_channel.values():
+                    pending_assistant: int | None = None
+                    pending_ids: set[str] = set()
+                    matched_tools: dict[str, int] = {}
+                    for row in events:
+                        seq = int(row["seq"])
+                        role = str(row.get("role") or "")
+                        calls = self._tool_calls_of_row(row)
+                        if role == "assistant" and calls:
+                            if pending_assistant is not None and pending_ids:
+                                orphan_seqs.add(pending_assistant)
+                                orphan_seqs.update(matched_tools.values())
+                            pending_ids = {
+                                str(call.get("id"))
+                                for call in calls
+                                if call.get("id")
+                            }
+                            pending_assistant = seq
+                            matched_tools = {}
+                        elif role == "tool":
+                            tid = str(row.get("tool_call_id") or "")
+                            if (
+                                pending_assistant is not None
+                                and tid in pending_ids
+                            ):
+                                pending_ids.remove(tid)
+                                matched_tools[tid] = seq
+                            else:
+                                orphan_seqs.add(seq)
+                    if pending_assistant is not None and pending_ids:
+                        orphan_seqs.add(pending_assistant)
+                        orphan_seqs.update(matched_tools.values())
+                if orphan_seqs:
+                    delete_seqs.update(orphan_seqs)
+                    changed = True
+
+            # Compute channel time windows from all actually deleted events.
+            windows: dict[tuple[str, str], list[int]] = {}
+            for seq in delete_seqs:
+                row = by_seq.get(int(seq))
+                if row is None:
+                    continue
+                key = (
+                    str(row.get("channel_type") or ""),
+                    str(row.get("channel_id") or ""),
+                )
+                windows.setdefault(key, []).append(int(row.get("ts") or 0))
+
+            audits_deleted = 0
+            jobs_deleted = 0
+            events_deleted = 0
+            with self._conn:
+                for channel, timestamps in windows.items():
+                    if not timestamps:
+                        continue
+                    lower = min(timestamps) - 1000
+                    upper = max(timestamps)
+                    cur = self._conn.execute(
+                        "DELETE FROM audit_logs WHERE channel_type = ? "
+                        "AND channel_id = ? AND ts >= ? AND ts <= ?",
+                        (channel[0], channel[1], lower, upper),
+                    )
+                    audits_deleted += int(cur.rowcount or 0)
+                    cur = self._conn.execute(
+                        "DELETE FROM background_jobs WHERE channel = ? "
+                        "AND channel_id = ? AND status != 'running' AND "
+                        "((started_at BETWEEN ? AND ?) OR "
+                        "(finished_at BETWEEN ? AND ?))",
+                        (
+                            channel[0],
+                            channel[1],
+                            lower,
+                            upper,
+                            lower,
+                            upper,
+                        ),
+                    )
+                    jobs_deleted += int(cur.rowcount or 0)
+                for seq in sorted(delete_seqs):
+                    cur = self._conn.execute(
+                        "DELETE FROM session_events WHERE seq = ?",
+                        (int(seq),),
+                    )
+                    events_deleted += int(cur.rowcount or 0)
+            return {
+                "events_deleted": events_deleted,
+                "audits_deleted": audits_deleted,
+                "jobs_deleted": jobs_deleted,
+            }
 
 
 __all__ = [

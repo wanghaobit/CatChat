@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import Any
 
 MAX_OUTPUT_BYTES = 8 * 1024
+_ROOT_SCAN_RE = re.compile(r"(?:^|[;&|]\s*)find\s+/(?:\s|$)")
 
 
 class ShellTools:
@@ -41,7 +43,7 @@ class ShellTools:
     async def run_shell(
         self,
         command: str,
-        timeout_sec: float = 15,
+        timeout_sec: float = 30,
         ctx: Any = None,
     ) -> dict[str, Any]:
         del ctx
@@ -49,13 +51,26 @@ class ShellTools:
             raise PermissionError("run_shell is disabled for this bot")
         if not isinstance(command, str) or not command.strip():
             raise ValueError("command must not be empty")
+        if _ROOT_SCAN_RE.search(command):
+            message = (
+                "禁止全盘扫描根目录 /，请在当前工作目录 .（workspace）内查找文件"
+            )
+            return {
+                "ok": False,
+                "error": "root_scan_forbidden",
+                "message": message,
+                "returncode": None,
+                "stdout": "",
+                "stderr": message,
+                "truncated": False,
+            }
         try:
             timeout = float(timeout_sec)
         except (TypeError, ValueError):
-            timeout = 15.0
+            timeout = 30.0
         if timeout <= 0:
             raise ValueError("timeout_sec must be positive")
-        timeout = min(timeout, 300.0)
+        timeout = min(timeout, 120.0)
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(self.root),

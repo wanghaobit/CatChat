@@ -29,7 +29,7 @@ defaults:
     context_window_tokens: 64000
     high_watermark_ratio: 0.80
     low_watermark_ratio: 0.35
-    max_tool_iterations: 8
+    max_tool_iterations: 16
   skills:
     max_active_skills: 30
     auto_create_cooldown_turns: 20

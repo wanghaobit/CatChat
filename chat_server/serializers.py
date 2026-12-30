@@ -37,6 +37,7 @@ def bot_profile(bot: Mapping[str, Any], online: bool = False) -> dict[str, Any]:
         "online": bool(online),
         "avatarUrl": avatar_url(bot.get("avatar_upload_id")),
         "profileSource": bot.get("profile_source") or "config",
+        "bioSource": bot.get("bio_source") or "config",
     }
 
 

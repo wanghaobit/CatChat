@@ -54,6 +54,7 @@ class BotProfile(CamelModel):
     online: bool = False
     avatar_url: str | None = None
     profile_source: str = "config"
+    bio_source: str = "config"
 
 
 class ActorRef(CamelModel):
@@ -363,6 +364,11 @@ class BotProfileUpdateRequest(CamelModel):
     display_name: str | None = None
     bio: str | None = None
     sync_mode: Literal["seed", "force"] = "seed"
+
+
+class BotSignatureUpdateRequest(CamelModel):
+    signature: str | None = None
+    bio: str | None = None
 
 
 class AdminUpdateBotRequest(CamelModel):

@@ -94,13 +94,15 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         _schema_object({"reason": _str_prop("内部不发言理由，仅写审计日志")}, ["reason"]),
     ),
     "send_to_channel": (
-        "按群名或好友名等可读别名向其他渠道主动发消息。",
+        "按群名或好友名等可读别名向其他渠道主动发消息，可选附带 workspace 内图片或普通文件。",
         _schema_object(
             {
                 "channel_alias": _str_prop("群名或好友名等可读别名"),
-                "text": _str_prop("要发送的正文"),
+                "text": _str_prop("要发送的正文（仅发图/文件时可留空）"),
+                "image_path": _str_prop("可选：workspace 内图片路径，与 file_path 互斥"),
+                "file_path": _str_prop("可选：workspace 内文件路径，与 image_path 互斥"),
             },
-            ["channel_alias", "text"],
+            ["channel_alias"],
         ),
     ),
     "list_feed_posts": (
@@ -128,12 +130,16 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         ),
     ),
     "reply_feed_post": (
-        "评论或楼中楼回复某条动态。",
+        "评论或楼中楼回复某条动态；由他人评论触发时默认自动挂在对应评论楼下。",
         _schema_object(
             {
                 "post_id": _str_prop("动态 ID"),
                 "content": _str_prop("评论正文"),
                 "parent_reply_id": _str_prop("可选：上级评论 ID"),
+                "as_top_level": _bool_prop(
+                    "可选：true 强制作为原动态的一级评论；默认 false 自动楼中楼",
+                    False,
+                ),
             },
             ["post_id", "content"],
         ),
@@ -163,6 +169,17 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "update_user_profile": (
         "更新 USER.md 对用户的认知。",
         _schema_object({"content": _str_prop("USER.md 新正文")}, ["content"]),
+    ),
+    "update_signature": (
+        (
+            "更新你自己的个性签名（10-40 字为宜，最多 120 字，"
+            "像真人微信/QQ 个签）；仅在心情或近期状态真的有变化时偶尔更新，"
+            "绝不每轮都改。"
+        ),
+        _schema_object(
+            {"signature": _str_prop("新的简短个性签名（<=120 字）")},
+            ["signature"],
+        ),
     ),
     "list_skills": (
         "从 skills/registry.json 列举所有活跃技能与使用次数。",
@@ -243,11 +260,20 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         ),
     ),
     "run_shell": (
-        "在 workspace/ 内执行受控命令（带超时与 8KB 输出截断）。",
+        (
+            "在 workspace/ 内执行受控命令（默认超时 30 秒，上限 120 秒，"
+            "8KB 输出截断）。当前工作目录已是你的 workspace/：查找文件请只在 . "
+            "内搜索，禁止全盘扫描根目录 /；耗时命令请改用 start_background_job "
+            "或显式传 timeout_sec。"
+        ),
         _schema_object(
             {
-                "command": _str_prop("要执行的 shell 命令"),
-                "timeout_sec": _int_prop("超时秒数，默认 15", 15),
+                "command": _str_prop(
+                    "要执行的 shell 命令（cwd 已是 workspace/，勿扫描根目录 /）"
+                ),
+                "timeout_sec": _int_prop(
+                    "可选：超时秒数，默认 30，上限 120", 30
+                ),
             },
             ["command"],
         ),
@@ -419,6 +445,7 @@ class ToolRegistry:
             "append_memory": self._tool_append_memory,
             "update_memory_section": self._tool_update_memory_section,
             "update_user_profile": self._tool_update_user_profile,
+            "update_signature": self._tool_update_signature,
             "list_skills": self._tool_list_skills,
             "read_skill": self._tool_read_skill,
             "upsert_skill": self._tool_upsert_skill,
@@ -631,7 +658,11 @@ class ToolRegistry:
         self, args: dict[str, Any], ctx: TurnContext
     ) -> Any:
         return await self._chat_tools().send_to_channel(
-            args.get("channel_alias", ""), args.get("text", ""), ctx
+            args.get("channel_alias", ""),
+            args.get("text", ""),
+            ctx,
+            image_path=args.get("image_path"),
+            file_path=args.get("file_path"),
         )
 
     async def _tool_list_feed_posts(
@@ -665,6 +696,7 @@ class ToolRegistry:
             args.get("post_id", ""),
             args.get("content", ""),
             parent_reply_id=args.get("parent_reply_id"),
+            as_top_level=bool(args.get("as_top_level", False)),
             ctx=ctx,
         )
 
@@ -696,6 +728,13 @@ class ToolRegistry:
     ) -> Any:
         del ctx
         return await self._memory_tools().update_user_profile(args.get("content", ""))
+
+    async def _tool_update_signature(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._chat_tools().update_signature(
+            args.get("signature", ""), ctx
+        )
 
     async def _tool_list_skills(self, args: dict[str, Any], ctx: TurnContext) -> Any:
         del args, ctx
@@ -755,7 +794,7 @@ class ToolRegistry:
             raise PermissionError("run_shell is disabled for this bot")
         return await self._shell_tools().run_shell(
             args.get("command", ""),
-            timeout_sec=args.get("timeout_sec", 15),
+            timeout_sec=args.get("timeout_sec", 30),
             ctx=ctx,
         )
 

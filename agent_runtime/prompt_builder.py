@@ -180,6 +180,100 @@ def _normalize_tool_calls(
     return normalized
 
 
+def _repair_tool_call_pairing(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deterministically enforce strict tool_call / tool pairing.
+
+    - Non-tool messages interleaved between ``assistant(tool_calls)`` and
+      matching ``tool`` results are moved after the tool results while keeping
+      their relative order.
+    - Missing tool responses get deterministic ``interrupted`` placeholders.
+    - Orphan ``tool`` messages without a preceding matching assistant call are
+      dropped.
+    """
+
+    repaired: list[dict[str, Any]] = []
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        if not isinstance(message, Mapping):
+            index += 1
+            continue
+        message_dict = dict(message)
+        role = str(message_dict.get("role") or "")
+        raw_calls = message_dict.get("tool_calls")
+        if role == "assistant" and isinstance(raw_calls, list) and raw_calls:
+            normalized_calls: list[Any] = []
+            expected_ids: list[str] = []
+            calls_changed = False
+            for call_pos, raw_call in enumerate(raw_calls):
+                if not isinstance(raw_call, Mapping):
+                    normalized_calls.append(raw_call)
+                    continue
+                call_copy = dict(raw_call)
+                call_id = str(call_copy.get("id") or "").strip()
+                if not call_id:
+                    call_id = f"call_missing_{index}_{call_pos + 1}"
+                    call_copy["id"] = call_id
+                    calls_changed = True
+                expected_ids.append(call_id)
+                normalized_calls.append(call_copy)
+            if calls_changed:
+                message_dict["tool_calls"] = normalized_calls
+            repaired.append(message_dict)
+            matched_tools: dict[str, dict[str, Any]] = {}
+            deferred: list[dict[str, Any]] = []
+            cursor = index + 1
+            while cursor < total:
+                candidate = messages[cursor]
+                if not isinstance(candidate, Mapping):
+                    cursor += 1
+                    continue
+                candidate_dict = dict(candidate)
+                candidate_role = str(candidate_dict.get("role") or "")
+                candidate_calls = candidate_dict.get("tool_calls")
+                if (
+                    candidate_role == "assistant"
+                    and isinstance(candidate_calls, list)
+                    and candidate_calls
+                ):
+                    break
+                if candidate_role == "tool":
+                    tid = str(candidate_dict.get("tool_call_id") or "")
+                    if (
+                        tid in expected_ids
+                        and tid not in matched_tools
+                    ):
+                        matched_tools[tid] = candidate_dict
+                    # Unmatched/duplicate tool messages are orphans and dropped.
+                else:
+                    deferred.append(candidate_dict)
+                cursor += 1
+            for tid in expected_ids:
+                if tid in matched_tools:
+                    repaired.append(matched_tools[tid])
+                else:
+                    repaired.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tid,
+                            "content": '{"ok":false,"error":"interrupted"}',
+                        }
+                    )
+            repaired.extend(deferred)
+            index = cursor
+            continue
+        if role == "tool":
+            # Orphan tool message (no preceding assistant tool_calls).
+            index += 1
+            continue
+        repaired.append(message_dict)
+        index += 1
+    return repaired
+
+
 def render_event_message(
     event: Any, *, timezone: str = ""
 ) -> dict[str, Any]:
@@ -541,7 +635,20 @@ class PromptBuilder:
                         continue
                 except (TypeError, ValueError):
                     pass
-            messages.append(render_event_message(event, timezone=timezone))
+            rendered = render_event_message(event, timezone=timezone)
+            if (
+                str(_field(event, "visibility") or "") == "self_sent"
+                and rendered.get("role") == "assistant"
+                and messages
+                and messages[-1].get("role") == "assistant"
+                and messages[-1].get("tool_calls")
+            ):
+                # assistant(tool_calls) → assistant(self_sent) → tool would
+                # violate strict OpenAI/DeepSeek tool pairing; skip the echo.
+                continue
+            messages.append(rendered)
+
+        messages = _repair_tool_call_pairing(messages)
 
         # Zone C: wall-clock time + mid-epoch deltas + numbered batch +
         # optional running jobs + images + recency anchor turn directive.
@@ -596,6 +703,7 @@ build_messages = PromptBuilder.build_messages
 __all__ = [
     "CORE_RULES",
     "PromptBuilder",
+    "_repair_tool_call_pairing",
     "build_messages",
     "build_zone_a",
     "format_event_line",

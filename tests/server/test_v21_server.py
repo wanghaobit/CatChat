@@ -342,6 +342,7 @@ def test_old_database_incremental_migration(tmp_path: Path) -> None:
         }
         assert "timezone" in user_columns
         assert "profile_source" in bot_columns
+        assert "bio_source" in bot_columns
 
         old_user = db.get_user("u-old")
         assert old_user is not None
@@ -353,6 +354,7 @@ def test_old_database_incremental_migration(tmp_path: Path) -> None:
         assert old_bot["display_name"] == "旧Bot"
         assert old_bot["bio"] == "旧简介"
         assert old_bot["profile_source"] == "config"
+        assert old_bot["bio_source"] == "config"
         assert db.get_user_by_username("mig-admin") is not None
 
         updated_user = db.update_user("u-old", timezone="Asia/Shanghai")

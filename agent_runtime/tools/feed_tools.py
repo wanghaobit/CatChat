@@ -279,11 +279,49 @@ class FeedTools:
         content: str,
         parent_reply_id: str | None = None,
         ctx: Any = None,
+        as_top_level: bool = False,
     ) -> dict[str, Any]:
         scrub = scrub_outbound_text("" if content is None else str(content))
         if scrub.clean_text is None:
             return self._audit_leak(scrub, "reply_feed_post")
         clean_text = scrub.clean_text
+        if as_top_level:
+            resolved_parent_id: str | None = None
+        else:
+            raw_parent = (
+                str(parent_reply_id).strip()
+                if parent_reply_id is not None
+                else ""
+            )
+            resolved_parent_id = raw_parent or None
+            if resolved_parent_id is None and ctx is not None:
+                social_context = getattr(ctx, "social_context", None)
+                if isinstance(social_context, Mapping):
+                    social_event = str(
+                        social_context.get("event_type")
+                        or social_context.get("event")
+                        or ""
+                    )
+                    social_reply = social_context.get("reply")
+                    social_reply_id = social_context.get("reply_id")
+                    if not social_reply_id and isinstance(
+                        social_reply, Mapping
+                    ):
+                        social_reply_id = social_reply.get("id")
+                    social_post_id = social_context.get("post_id")
+                    if not social_post_id:
+                        social_post = social_context.get("post")
+                        if isinstance(social_post, Mapping):
+                            social_post_id = social_post.get("id")
+                    if (
+                        social_event == "feed.reply.created"
+                        and social_reply_id
+                        and (
+                            not social_post_id
+                            or str(social_post_id) == str(post_id)
+                        )
+                    ):
+                        resolved_parent_id = str(social_reply_id)
         adapter = self._adapter()
         if adapter is None:
             return {"ok": False, "error": "adapter_not_found"}
@@ -292,7 +330,7 @@ class FeedTools:
             "reply_feed_post",
             post_id,
             clean_text,
-            parent_reply_id=parent_reply_id,
+            parent_reply_id=resolved_parent_id,
         )
         if self._result_failed(result):
             if isinstance(result, Mapping):
@@ -309,7 +347,7 @@ class FeedTools:
             meta={
                 "action": "reply_feed_post",
                 "post_id": post_id,
-                "parent_reply_id": parent_reply_id,
+                "parent_reply_id": resolved_parent_id,
             },
         )
         self._record_sent(ctx, clean_text)

@@ -19,6 +19,7 @@ from .job_manager import BackgroundJobManager
 from .llm_client import LLMResponse, LLMUsage
 from .prompt_builder import PromptBuilder, turn_continuation_instruction
 from .reminder_scheduler import ReminderScheduler
+from .think_scrubber import scrub_outbound_text
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
 
@@ -602,6 +603,32 @@ class BotActor:
     def ingest_event(self, envelope: InboundEnvelope | Mapping[str, Any]) -> tuple[int, bool]:
         if not isinstance(envelope, InboundEnvelope):
             envelope = InboundEnvelope.model_validate(envelope)
+        raw_meta = dict(envelope.meta or {})
+        event_name = str(
+            raw_meta.get("event") or raw_meta.get("event_type") or ""
+        )
+        external_id = str(envelope.external_msg_id or "")
+        if (
+            event_name == "message.deleted"
+            or external_id.startswith("deleted:")
+        ):
+            target_msg_id = str(
+                raw_meta.get("message_id")
+                or raw_meta.get("target_msg_id")
+                or ""
+            ).strip()
+            if not target_msg_id and external_id.startswith("deleted:"):
+                target_msg_id = external_id[len("deleted:") :].strip()
+            if not target_msg_id:
+                return (0, False)
+            stats = self.store.purge_message(target_msg_id)
+            self.store.record_audit(
+                "message_purged",
+                channel_type=envelope.channel_type,
+                channel_id=envelope.channel_id,
+                detail={"message_id": target_msg_id, **stats},
+            )
+            return (0, False)
         visibility = (
             "direct"
             if envelope.is_mandatory_reply
@@ -942,7 +969,9 @@ class BotActor:
                 "post_id",
                 "post",
                 "reply",
+                "reply_id",
                 "parent_reply_id",
+                "author_name",
                 "event",
                 "author_id",
                 "author_type",
@@ -977,6 +1006,8 @@ class BotActor:
                     if str(_event_attr(event, "channel_type", "")) == channel_type
                     and str(_event_attr(event, "channel_id", "")) == channel_id
                     and int(_event_attr(event, "seq", 0)) not in batch_seqs
+                    and str(_event_attr(event, "sender_type", "")).lower()
+                    == "user"
                 ]
                 if newcomers:
                     return False
@@ -1398,6 +1429,11 @@ class BotActor:
             f"bots_since_user={bots_since}",
             f"turn_continuation_drive={turn_drive}",
         ]
+        event_type = str(
+            latest_meta.get("event_type")
+            or latest_meta.get("event")
+            or ""
+        )
         if channel_type == "feed":
             post_id = latest_meta.get("post_id")
             if not post_id:
@@ -1407,13 +1443,48 @@ class BotActor:
             if post_id:
                 parts.append(f"post_id={post_id}")
             reply = latest_meta.get("reply")
-            if isinstance(reply, Mapping) and reply.get("id"):
-                parts.append(f"reply_id={reply['id']}")
+            reply_map = reply if isinstance(reply, Mapping) else {}
+            reply_id = str(
+                latest_meta.get("reply_id")
+                or reply_map.get("id")
+                or social_context.get("reply_id")
+                or ""
+            ).strip()
+            if reply_id:
+                parts.append(f"reply_id={reply_id}")
+            reply_author = ""
+            reply_author_obj = reply_map.get("author")
+            if isinstance(reply_author_obj, Mapping):
+                reply_author = str(
+                    reply_author_obj.get("displayName")
+                    or reply_author_obj.get("name")
+                    or ""
+                ).strip()
+            elif isinstance(reply_author_obj, str):
+                reply_author = reply_author_obj.strip()
+            if not reply_author:
+                reply_author = str(
+                    latest_meta.get("author_name")
+                    or reply_map.get("authorName")
+                    or social_context.get("author_name")
+                    or ""
+                ).strip()
+            if reply_id and reply_author:
+                parts.append(f"reply_author={reply_author}")
             action = (
                 "action: 在动态广场互动请调用 reply_feed_post/like_feed_post/"
                 "create_feed_post；不需要互动请调用 stay_silent(reason)。"
                 "禁止输出内部思考过程。"
             )
+            if event_type == "feed.reply.created" and reply_id:
+                author_label = reply_author or "评论者"
+                action += (
+                    f"\n当前看到的是 `{author_label}` 在该动态下的评论"
+                    f"（`reply_id={reply_id}`）。如果你是在回应这条评论，"
+                    f'请务必传入 `parent_reply_id="{reply_id}"` 挂在对方楼下'
+                    "（楼中楼），不要另起新的一级评论；仅在专门评论原动态本身时"
+                    "才传 `as_top_level=true`。"
+                )
         else:
             action = (
                 "action: 发言请调用 send_reply(text, reply_to_index?)；"
@@ -1426,11 +1497,6 @@ class BotActor:
                 + "\n"
                 + turn_continuation_instruction(turn_drive)
             )
-        event_type = str(
-            latest_meta.get("event_type")
-            or latest_meta.get("event")
-            or ""
-        )
         heartbeat_action = latest_meta.get("heartbeat_action")
         if not heartbeat_action and event_type.startswith("heartbeat."):
             heartbeat_action = event_type.split(".", 1)[1]
@@ -1518,7 +1584,11 @@ class BotActor:
         self._ensure_initial_epoch()
         self.store.increment_turns()
         typing_attempted = False
-        if adapter is not None and ctx.channel_type != "feed":
+        if (
+            adapter is not None
+            and ctx.channel_type != "feed"
+            and bool(ctx.mandatory_reply)
+        ):
             setter = getattr(adapter, "set_typing", None)
             if callable(setter):
                 typing_attempted = True
@@ -1725,19 +1795,61 @@ class BotActor:
                 else:
                     reply_text = ""
             else:
-                # Autonomous chat/feed bare text is NEVER sent outbound.
-                preview = final_text[:160]
-                self.store.record_audit(
-                    "triage",
-                    channel_type=ctx.channel_type,
-                    channel_id=ctx.channel_id,
-                    detail={
-                        "decision": "autonomous_bare_text_ignored",
-                        "preview": preview,
-                        "trigger": trigger,
-                    },
-                )
-                reply_text = ""
+                stripped_final = str(final_text or "").strip()
+                if (
+                    stripped_final
+                    and ctx.channel_type == "clawchat_group"
+                    and not str(trigger or "").startswith("heartbeat.")
+                ):
+                    scrub = scrub_outbound_text(final_text)
+                    if scrub.clean_text is None:
+                        self.store.record_audit(
+                            "leak_suppressed",
+                            channel_type=ctx.channel_type,
+                            channel_id=ctx.channel_id,
+                            detail={
+                                "reason": scrub.suppressed_reason,
+                                "stripped_think": scrub.stripped_think,
+                                "trigger": trigger,
+                                "tool": "group_bare_text_guard",
+                            },
+                        )
+                        self.store.record_audit(
+                            "triage",
+                            channel_type=ctx.channel_type,
+                            channel_id=ctx.channel_id,
+                            detail={
+                                "decision": "autonomous_bare_text_ignored",
+                                "preview": stripped_final[:160],
+                                "trigger": trigger,
+                                "reason": "leak_suppressed",
+                            },
+                        )
+                        reply_text = ""
+                    else:
+                        fallback = await self.chat_tools.send_reply(
+                            scrub.clean_text, ctx
+                        )
+                        if isinstance(fallback, Mapping) and fallback.get(
+                            "ok"
+                        ):
+                            reply_text = ctx.last_sent_text or ""
+                        else:
+                            reply_text = ""
+                else:
+                    # Autonomous feed/other bare text is NEVER sent outbound.
+                    preview = final_text[:160]
+                    self.store.record_audit(
+                        "triage",
+                        channel_type=ctx.channel_type,
+                        channel_id=ctx.channel_id,
+                        detail={
+                            "decision": "autonomous_bare_text_ignored",
+                            "preview": preview,
+                            "trigger": trigger,
+                        },
+                    )
+                    reply_text = ""
             return {
                 "status": "spoke" if (ctx.sent_count > 0 or reply_text) else (
                     "silent" if ctx.declined or not reply_text else "spoke"

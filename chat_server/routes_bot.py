@@ -40,6 +40,7 @@ from .routes_feed import (
 from .schemas import (
     BotProfileUpdateRequest,
     BotSendMessageRequest,
+    BotSignatureUpdateRequest,
     CreateFeedPostRequest,
     CreateFeedReplyRequest,
     TypingRequest,
@@ -97,19 +98,20 @@ async def update_bot_profile(
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
-    if (
-        payload.sync_mode == "seed"
-        and (bot.get("profile_source") or "config") == "admin"
-    ):
-        # Admin-edited profile wins over config seeding; return authoritative bot.
-        return {"bot": bot_profile(bot, hub.is_bot_online(bot["id"]))}
+    fields = payload.model_fields_set
+    seed_mode = payload.sync_mode == "seed"
     updates: dict[str, Any] = {}
-    if "display_name" in payload.model_fields_set:
+    if "display_name" in fields and not (
+        seed_mode and (bot.get("profile_source") or "config") == "admin"
+    ):
         value = payload.display_name
         if value is None or not str(value).strip():
             raise validation_error("昵称不能为空")
         updates["display_name"] = str(value).strip()
-    if "bio" in payload.model_fields_set:
+    if "bio" in fields and not (
+        seed_mode
+        and (bot.get("bio_source") or "config") in {"bot", "admin"}
+    ):
         value = payload.bio
         updates["bio"] = "" if value is None else str(value)
     if updates:
@@ -123,6 +125,31 @@ async def update_bot_profile(
         if changed:
             await broadcast_bot_updated(hub, bot)
     return {"bot": bot_profile(bot, hub.is_bot_online(bot["id"]))}
+
+
+@router.put("/internal/bots/signature")
+async def update_bot_signature(
+    payload: BotSignatureUpdateRequest,
+    bot: dict[str, Any] = Depends(get_current_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    raw = payload.signature if payload.signature is not None else payload.bio
+    if raw is None:
+        raise validation_error("个性签名不能为空")
+    signature = str(raw).strip()[:120]
+    if not signature:
+        raise validation_error("个性签名不能为空")
+    updated = await db.write_transaction(
+        db.update_bot_profile,
+        bot["id"],
+        bio=signature,
+        bio_source="bot",
+    )
+    if updated is None:
+        raise not_found("Bot 不存在")
+    await broadcast_bot_updated(hub, updated)
+    return {"bot": bot_profile(updated, hub.is_bot_online(updated["id"]))}
 
 
 @router.get("/internal/conversations")

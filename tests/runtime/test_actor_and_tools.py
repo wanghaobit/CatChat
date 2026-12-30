@@ -413,8 +413,8 @@ async def test_interest_relevance_and_soft_anti_collision(tmp_path: Path) -> Non
         assert "队友刚说完的新观点" in phase2_prompts[0]
         assert len(adapter.sent) == 1
         assert adapter.sent[0]["text"] == "顺着接一句"
-        assert adapter.typing[0] == ("g1", True)
-        assert adapter.typing[-1] == ("g1", False)
+        # v2.2: autonomous group turns never pre-light the typing ghost.
+        assert ("g1", True) not in adapter.typing
 
         # Feed like_only: direct like without entering Phase 2.
         phase2_before = phase2_count
@@ -742,7 +742,8 @@ async def test_filesystem_blocks_skills_directory(tmp_path: Path) -> None:
         names = actor.tool_registry.list_names()
         assert "run_shell" not in names
         assert "start_background_job" not in names
-        assert len(names) == 26
+        assert "update_signature" in names
+        assert len(names) == 27
         created = json.loads(
             await actor.tool_registry.execute(
                 "write_file",
@@ -1117,7 +1118,7 @@ async def test_actor_increments_turns_for_skill_write_quota(
         store.close()
 
 
-async def test_message_deleted_is_passive_only_and_never_triggers_reply(
+async def test_message_deleted_purges_context_and_never_triggers_reply(
     tmp_path: Path,
 ) -> None:
     class CountingLLM:
@@ -1130,30 +1131,52 @@ async def test_message_deleted_is_passive_only_and_never_triggers_reply(
 
     llm = CountingLLM()
     actor, adapter, store = _make_actor(tmp_path, llm)
-    await actor.start()
     publisher = ClawChatAdapter(
         bot_config=actor.bot_config,
         chat_server_url="http://unused.invalid",
         actor=actor,
     )
     try:
+        store.create_epoch("TEST ZONE A", "", 0)
+        now_ms = 1_800_000_000_000
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-1",
+            channel_label="私聊「王同学」",
+            role="user",
+            sender_type="user",
+            sender_id="u1",
+            sender_name="王同学",
+            content="这条消息后来撤回了",
+            external_msg_id="msg-del-1",
+            ts=now_ms,
+        )
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-1",
+            channel_label="私聊「王同学」",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="准备回复的内容",
+            ts=now_ms + 20,
+        )
         publisher._conversation_types["dm-1"] = "clawchat_dm"
         publisher._conversation_labels["dm-1"] = "私聊「王同学」"
         await publisher._handle_message_deleted(
             {"conversationId": "dm-1", "messageId": "msg-del-1"}
         )
         events = store.fetch_unprocessed(0)
-        deleted_events = [
-            event for event in events if event.content == "[消息已撤回]"
-        ]
-        assert len(deleted_events) == 1
-        deleted = deleted_events[0]
-        assert deleted.channel_type == "clawchat_dm"
-        assert deleted.meta.get("passive_only") is True
-        await _wait_until(
-            lambda: store.get_last_processed_seq() >= int(deleted.seq)
+        assert events == []
+        assert not any(
+            event.content == "[消息已撤回]" for event in events
         )
-        await asyncio.sleep(0.1)
+        purged_logs = store.list_audit_logs(event_type="message_purged")
+        assert purged_logs
+        detail = purged_logs[-1]["detail"]
+        assert detail["message_id"] == "msg-del-1"
+        assert detail["events_deleted"] >= 2
         assert llm.calls == []
         assert adapter.sent == []
         assert not any(

@@ -543,7 +543,9 @@ class IdleHeartbeatEngine:
             f"[SOUL 摘要]\n{soul_excerpt or '（无）'}\n\n"
             f"[MEMORY 近期挂念]\n{memory_excerpt or '（无）'}\n\n"
             f"[近期动态广场摘要]\n{feed_text}\n\n"
-            "请判断此刻是保持 do_nothing，还是执行上述某个自主生活动作。"
+            "请判断此刻是保持 do_nothing，还是执行上述某个自主生活动作。\n"
+            "如果最近心情或状态真的有变化，之后在自然互动中也可以偶尔用 "
+            "update_signature 更新一句 10–40 字的个性签名；不要为了更新而更新。"
         )
         return [
             {"role": "system", "content": _HEARTBEAT_SYSTEM_PROMPT},

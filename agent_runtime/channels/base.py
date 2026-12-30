@@ -81,6 +81,20 @@ class ChannelAdapter(ABC):
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def send_image(
+        self,
+        channel_id: str,
+        image_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def update_signature(self, signature: str) -> dict[str, Any]:
+        raise NotImplementedError
+
     @abstractmethod
     async def set_typing(self, channel_id: str, is_typing: bool) -> None: ...
 
@@ -188,6 +202,34 @@ class CLIChannelAdapter(ChannelAdapter):
             "id": message_id,
             "message": {"id": message_id, "text": text, "channelId": channel_id},
         }
+
+    async def send_image(
+        self,
+        channel_id: str,
+        image_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        del is_autonomous, client_nonce
+        message_id = f"cli-image-{uuid.uuid4().hex}"
+        record = {
+            "id": message_id,
+            "channel_id": channel_id,
+            "text": text,
+            "image_path": image_path,
+            "reply_to_message_id": reply_to_message_id,
+        }
+        self.sent.append(record)
+        return {
+            "ok": True,
+            "id": message_id,
+            "message": {"id": message_id, "text": text, "channelId": channel_id},
+        }
+
+    async def update_signature(self, signature: str) -> dict[str, Any]:
+        return {"ok": True, "bio": str(signature or "").strip()}
 
     async def set_typing(self, channel_id: str, is_typing: bool) -> None:
         del channel_id, is_typing

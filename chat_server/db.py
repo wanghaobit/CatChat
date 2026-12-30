@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS bots (
     enabled INTEGER NOT NULL DEFAULT 1,
     avatar_upload_id TEXT,
     profile_source TEXT NOT NULL DEFAULT 'config',
+    bio_source TEXT NOT NULL DEFAULT 'config',
     created_at INTEGER NOT NULL
 );
 
@@ -250,6 +251,11 @@ class ChatDatabase:
         if "profile_source" not in bot_columns:
             self.conn.execute(
                 "ALTER TABLE bots ADD COLUMN profile_source "
+                "TEXT NOT NULL DEFAULT 'config'"
+            )
+        if "bio_source" not in bot_columns:
+            self.conn.execute(
+                "ALTER TABLE bots ADD COLUMN bio_source "
                 "TEXT NOT NULL DEFAULT 'config'"
             )
 
@@ -501,6 +507,7 @@ class ChatDatabase:
         bio: Any = UNSET,
         avatar_upload_id: Any = UNSET,
         profile_source: Any = UNSET,
+        bio_source: Any = UNSET,
     ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
@@ -516,6 +523,9 @@ class ChatDatabase:
         if profile_source is not UNSET:
             fields.append("profile_source = ?")
             values.append(profile_source)
+        if bio_source is not UNSET:
+            fields.append("bio_source = ?")
+            values.append(bio_source)
         if not fields:
             return self.get_bot(bot_id)
         values.append(bot_id)

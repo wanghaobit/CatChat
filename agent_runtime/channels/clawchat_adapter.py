@@ -719,6 +719,12 @@ class ClawChatAdapter(ChannelAdapter):
                 "parent_reply_id": reply.get("parentReplyId"),
                 "author_id": author_id,
                 "author_type": author_type,
+                "author_name": str(
+                    author.get("displayName")
+                    or author.get("name")
+                    or author_id
+                    or "评论者"
+                ),
             },
         )
         await self._emit(envelope)
@@ -951,6 +957,57 @@ class ClawChatAdapter(ChannelAdapter):
             return {
                 "ok": False,
                 "error": "send_failed",
+                "message": str(exc),
+            }
+
+    async def send_image(
+        self,
+        channel_id: str,
+        image_path: str,
+        text: str = "",
+        reply_to_message_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        return await self.send_text(
+            channel_id,
+            text,
+            reply_to_id=reply_to_message_id,
+            image_path=image_path,
+            client_nonce=client_nonce,
+            is_autonomous=is_autonomous,
+        )
+
+    async def update_signature(self, signature: str) -> dict[str, Any]:
+        text = str(signature or "").strip()
+        try:
+            data = await self._request(
+                "PUT",
+                "/internal/bots/signature",
+                json_body={"signature": text},
+                retries=1,
+            )
+            bot = data.get("bot") if isinstance(data, Mapping) else None
+            bio = text
+            if isinstance(bot, Mapping) and bot.get("bio") is not None:
+                bio = str(bot.get("bio"))
+            self._apply_profile(bio=bio, record_delta=False)
+            return {
+                "ok": True,
+                "bio": bio,
+                "bot": dict(bot) if isinstance(bot, Mapping) else {},
+            }
+        except AdapterError as exc:
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error": "signature_update_failed",
                 "message": str(exc),
             }
 
