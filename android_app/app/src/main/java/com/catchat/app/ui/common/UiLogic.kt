@@ -7,8 +7,12 @@ import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.local.UserEntity
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.Attachment
+import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.CardPayload
 import com.catchat.app.data.remote.ConversationMember
 import com.catchat.app.data.remote.ConversationSettings
+import com.catchat.app.data.remote.FeedNotification
+import com.catchat.app.data.remote.SlashCommandDescriptor
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -30,8 +34,307 @@ data class FriendItem(
     val displayName: String,
     val avatarUrl: String? = null,
     val online: Boolean = false,
-    val bio: String = ""
+    val bio: String = "",
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
 )
+
+fun formatBotStatusLabel(emoji: String, text: String): String {
+    val cleanText = text.trim()
+    if (cleanText.isEmpty()) return ""
+    val cleanEmoji = emoji.trim()
+    return if (cleanEmoji.isEmpty()) cleanText else "$cleanEmoji $cleanText"
+}
+
+fun formatDraftPreview(draftText: String): String = "[草稿] $draftText"
+
+fun parseCardPayload(json: String?): CardPayload? {
+    if (json.isNullOrBlank()) return null
+    return runCatching {
+        AppJson.decodeFromString<CardPayload>(json)
+    }.getOrNull()
+}
+
+fun cardActionForPollOption(optionId: String): CardActionRequest =
+    CardActionRequest(action = "vote", optionId = optionId)
+
+fun cardActionForChecklistItem(itemId: String): CardActionRequest =
+    CardActionRequest(action = "toggle", itemId = itemId)
+
+fun cardPollFraction(count: Int, totalVoters: Int): Float {
+    if (totalVoters <= 0) return 0f
+    return (count.toFloat() / totalVoters.toFloat()).coerceIn(0f, 1f)
+}
+
+fun feedNotificationActionText(
+    kind: String,
+    actorName: String,
+    preview: String = ""
+): String {
+    val name = actorName.trim().ifEmpty { "有人" }
+    val snippet = preview.trim()
+    return when (kind) {
+        "like" -> "$name 赞了你的动态"
+        "reply" -> if (snippet.isNotEmpty()) {
+            "$name 回复了你：$snippet"
+        } else {
+            "$name 回复了你"
+        }
+        "mention" -> if (snippet.isNotEmpty()) {
+            "$name 在动态中提到了你：$snippet"
+        } else {
+            "$name 在动态中提到了你"
+        }
+        else -> "$name 与你互动"
+    }
+}
+
+data class MentionResolution(
+    val botIds: List<String>,
+    val userIds: List<String>
+) {
+    val first: List<String> get() = botIds
+    val second: List<String> get() = userIds
+}
+
+fun textMentionsDisplayName(text: String, displayName: String): Boolean {
+    val name = displayName.trim()
+    if (name.isEmpty()) return false
+    var cursor = 0
+    while (cursor < text.length) {
+        val at = text.indexOf('@', cursor)
+        if (at < 0) return false
+        val start = at + 1
+        if (text.startsWith(name, start)) {
+            val next = text.getOrNull(start + name.length)
+            val boundary = next == null ||
+                !(next.isLetterOrDigit() || next == '_')
+            if (boundary) return true
+        }
+        cursor = at + 1
+    }
+    return false
+}
+
+fun resolveMentionedIds(
+    text: String,
+    candidates: List<FriendItem>,
+    pickedBotIds: Set<String> = emptySet(),
+    pickedUserIds: Set<String> = emptySet()
+): MentionResolution {
+    val valid = candidates.filter {
+        it.id.isNotBlank() && it.type in setOf("bot", "user")
+    }
+    if (valid.isEmpty()) return MentionResolution(emptyList(), emptyList())
+    val names = valid
+        .map { it.displayName.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .sortedByDescending { it.length }
+    if (names.isEmpty()) return MentionResolution(emptyList(), emptyList())
+
+    val matchedNames = LinkedHashSet<String>()
+    var cursor = 0
+    while (cursor < text.length) {
+        val at = text.indexOf('@', cursor)
+        if (at < 0) break
+        var matchedName: String? = null
+        for (name in names) {
+            val start = at + 1
+            if (!text.startsWith(name, start)) continue
+            val next = text.getOrNull(start + name.length)
+            val boundary = next == null ||
+                !(next.isLetterOrDigit() || next == '_')
+            if (boundary) {
+                matchedName = name
+                break
+            }
+        }
+        if (matchedName != null) {
+            matchedNames.add(matchedName)
+            cursor = at + 1 + matchedName.length
+        } else {
+            cursor = at + 1
+        }
+    }
+
+    val botIds = LinkedHashSet<String>()
+    val userIds = LinkedHashSet<String>()
+    for (name in matchedNames) {
+        val matching = valid.filter { it.displayName.trim() == name }
+        val bots = matching.filter { it.type == "bot" }
+        val users = matching.filter { it.type == "user" }
+        val pickedBots = bots.filter { it.id in pickedBotIds }
+        val pickedUsers = users.filter { it.id in pickedUserIds }
+        val chosenBots = if (pickedBots.isNotEmpty()) pickedBots else bots
+        val chosenUsers = if (pickedUsers.isNotEmpty()) pickedUsers else users
+        chosenBots.forEach { botIds.add(it.id) }
+        chosenUsers.forEach { userIds.add(it.id) }
+    }
+    for (candidate in valid) {
+        val name = candidate.displayName.trim()
+        if (name.isEmpty() || name !in matchedNames) continue
+        if (candidate.type == "bot" && candidate.id in pickedBotIds) {
+            botIds.add(candidate.id)
+        }
+        if (candidate.type == "user" && candidate.id in pickedUserIds) {
+            userIds.add(candidate.id)
+        }
+    }
+    return MentionResolution(
+        botIds = botIds.toList(),
+        userIds = userIds.toList()
+    )
+}
+
+fun resolveMentionedIds(
+    text: String,
+    bots: List<BotEntity>,
+    users: List<UserEntity>,
+    pickedBotIds: Set<String> = emptySet(),
+    pickedUserIds: Set<String> = emptySet()
+): MentionResolution = resolveMentionedIds(
+    text = text,
+    candidates = buildFriendItems(bots, users, currentUserId = null),
+    pickedBotIds = pickedBotIds,
+    pickedUserIds = pickedUserIds
+)
+
+data class UnreadJumpState(
+    val initialUnreadCount: Int,
+    val firstUnreadMessageId: String?,
+    val unreadMentionMessageIds: List<String>
+) {
+    val hasMention: Boolean get() = unreadMentionMessageIds.isNotEmpty()
+    val showMentionCapsule: Boolean get() = hasMention
+    val showCountCapsule: Boolean
+        get() = !hasMention &&
+            initialUnreadCount >= 8 &&
+            firstUnreadMessageId != null
+    val visible: Boolean get() = showMentionCapsule || showCountCapsule
+}
+
+fun computeUnreadJumpState(
+    messages: List<MessageEntity>,
+    initialUnreadCount: Int,
+    currentUserId: String?,
+    currentUserDisplayName: String?
+): UnreadJumpState {
+    if (initialUnreadCount <= 0 || messages.isEmpty()) {
+        return UnreadJumpState(
+            initialUnreadCount = initialUnreadCount.coerceAtLeast(0),
+            firstUnreadMessageId = null,
+            unreadMentionMessageIds = emptyList()
+        )
+    }
+    val slice = messages.takeLast(
+        initialUnreadCount.coerceAtMost(messages.size)
+    )
+    val firstUnread = slice.firstOrNull { !isOwnMessage(it, currentUserId) }
+        ?: slice.firstOrNull()
+    val name = currentUserDisplayName?.trim().orEmpty()
+    val mentionIds = if (name.isEmpty()) {
+        emptyList()
+    } else {
+        slice
+            .filter { !isOwnMessage(it, currentUserId) }
+            .filter { textMentionsDisplayName(it.text.orEmpty(), name) }
+            .map { it.id }
+            .distinct()
+    }
+    return UnreadJumpState(
+        initialUnreadCount = initialUnreadCount.coerceAtLeast(0),
+        firstUnreadMessageId = firstUnread?.id,
+        unreadMentionMessageIds = mentionIds
+    )
+}
+
+val BUILTIN_SLASH_COMMAND_DESCRIPTORS: List<SlashCommandDescriptor> = listOf(
+    SlashCommandDescriptor(
+        command = "/status",
+        title = "查看状态",
+        description = "查看当前会话、模型与缓存命中率",
+        usage = "/status",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/model",
+        title = "切换模型",
+        description = "查看或切换当前 Bot 使用的模型",
+        usage = "/model [default|<provider>/<model>]",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/skills",
+        title = "技能列表",
+        description = "查看当前 Bot 的活跃技能",
+        usage = "/skills [list|show <slug>]",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/reminders",
+        title = "定时提醒",
+        description = "查看或取消定时提醒",
+        usage = "/reminders [cancel <id>]",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/jobs",
+        title = "后台任务",
+        description = "查看或取消后台任务",
+        usage = "/jobs [cancel <job_id>]",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/curate",
+        title = "整理记忆",
+        description = "手动触发一次今日记忆整理",
+        usage = "/curate [YYYY-MM-DD]",
+        source = "builtin"
+    ),
+    SlashCommandDescriptor(
+        command = "/reset",
+        title = "重置上下文",
+        description = "重置当前会话上下文（需确认）",
+        usage = "/reset [confirm <code>]",
+        source = "builtin",
+        adminOnly = true,
+        requiresConfirm = true
+    )
+)
+
+fun filterSlashCommands(
+    commands: List<SlashCommandDescriptor>,
+    input: String
+): List<SlashCommandDescriptor> {
+    val trimmed = input.trimStart()
+    if (!trimmed.startsWith("/")) return emptyList()
+    if (trimmed.any { it.isWhitespace() }) return emptyList()
+    return commands.filter {
+        it.command.startsWith(trimmed, ignoreCase = true)
+    }
+}
+
+fun builtinSlashCommands(
+    commands: List<SlashCommandDescriptor>
+): List<SlashCommandDescriptor> =
+    commands.filter { it.source == "builtin" }
+
+fun skillSlashCommands(
+    commands: List<SlashCommandDescriptor>
+): List<SlashCommandDescriptor> =
+    commands.filter { it.source == "skill" }
+
+fun slashCommandFillText(command: String): String =
+    when {
+        command.startsWith("/skill:") -> "$command "
+        command == "/model" || command == "/skills" -> "$command "
+        else -> command
+    }
+
+fun feedNotificationActorName(notification: FeedNotification): String =
+    notification.actor.displayName.trim().ifEmpty { "有人" }
 
 private val HASHTAG_REGEX = Regex("#([^\\s#，。！？,!?;；:：、]+)")
 
@@ -99,7 +402,10 @@ fun buildFriendItems(
             displayName = it.displayName.ifBlank { it.accountId.ifBlank { "伙伴" } },
             avatarUrl = it.avatarUrl,
             online = it.online,
-            bio = it.bio
+            bio = it.bio,
+            statusEmoji = it.statusEmoji,
+            statusText = it.statusText,
+            statusUpdatedAt = it.statusUpdatedAt
         )
     }
     val userItems = users.filter { it.id != currentUserId }.map {
@@ -129,6 +435,7 @@ fun messagePreviewText(message: MessageEntity?): String {
         "image" -> "[图片]"
         "audio" -> "[语音]"
         "file" -> "[文件]"
+        "card" -> "[卡片]"
         else -> "[消息]"
     }
 }

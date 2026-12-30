@@ -3,20 +3,23 @@ package com.catchat.app.data.repo
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.ChatDao
 import com.catchat.app.data.local.ConversationEntity
+import com.catchat.app.data.local.MessageCursor
 import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.local.UserEntity
 import com.catchat.app.data.remote.ApiClient
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.data.remote.BotProfile
-import com.catchat.app.data.remote.ConnectionState
+import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.CardPayload
 import com.catchat.app.data.remote.Conversation
 import com.catchat.app.data.remote.ConversationMember
 import com.catchat.app.data.remote.ConversationSettings
 import com.catchat.app.data.remote.CreateConversationRequest
 import com.catchat.app.data.remote.Message
 import com.catchat.app.data.remote.SendMessageRequest
-import com.catchat.app.data.remote.SessionPrefs
+import com.catchat.app.data.remote.SessionStore
+import com.catchat.app.data.remote.SlashCommandDescriptor
 import com.catchat.app.data.remote.UserProfile
 import com.catchat.app.data.remote.WsEvent
 import com.catchat.app.data.remote.guessMimeType
@@ -53,7 +56,7 @@ fun shouldUpdateDirectTitleOnProfileEvent(
 class ChatRepository(
     private val chatDao: ChatDao,
     private val apiClient: ApiClient,
-    private val prefs: SessionPrefs,
+    private val prefs: SessionStore,
     private val realtimeClient: RealtimeClient,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val cacheDir: File? = null,
@@ -61,6 +64,9 @@ class ChatRepository(
     private val isAppInForeground: () -> Boolean = { true }
 ) {
     companion object {
+        const val MAX_MESSAGE_FETCH_PAGES = 10
+        const val AUTO_HISTORY_MIN_SYNCED = 50
+
         fun shouldUpdateDirectTitleOnProfileEvent(
             senderType: String,
             profileId: String,
@@ -97,6 +103,7 @@ class ChatRepository(
         _typingActors.asStateFlow()
 
     private val activeConversations = mutableSetOf<String>()
+    private val slashCommandCache = mutableMapOf<String, List<SlashCommandDescriptor>>()
     private var started = false
 
     fun observeConversation(conversationId: String): Flow<ConversationEntity?> =
@@ -146,8 +153,71 @@ class ChatRepository(
     /** Clears account-scoped in-memory state when logging out or switching accounts. */
     fun resetInMemoryState() {
         activeConversations.clear()
+        slashCommandCache.clear()
         _typingActors.value = emptyMap()
     }
+
+    suspend fun cachedConversation(conversationId: String): ConversationEntity? =
+        chatDao.getConversation(conversationId)
+
+    suspend fun cachedMessages(conversationId: String): List<MessageEntity> =
+        chatDao.getMessages(conversationId)
+
+    suspend fun saveDraft(
+        conversationId: String,
+        draftText: String,
+        updatedAt: Long = System.currentTimeMillis()
+    ) {
+        val timestamp = if (draftText.isBlank()) 0L else updatedAt
+        chatDao.updateDraft(conversationId, draftText, timestamp)
+    }
+
+    fun cachedSlashCommands(conversationId: String): List<SlashCommandDescriptor> =
+        slashCommandCache[conversationId].orEmpty()
+
+    suspend fun loadSlashCommands(
+        conversationId: String,
+        targetBotId: String? = null
+    ): List<SlashCommandDescriptor> = runCatching {
+        val commands = apiClient.getSlashCommands(
+            conversationId = conversationId,
+            botId = targetBotId
+        ).commands
+        slashCommandCache[conversationId] = commands
+        commands
+    }.getOrDefault(emptyList())
+
+    suspend fun submitCardAction(
+        messageId: String,
+        request: CardActionRequest
+    ): CardPayload? = submitCardAction(
+        messageId = messageId,
+        action = request.action,
+        optionId = request.optionId,
+        itemId = request.itemId
+    )
+
+    suspend fun submitCardAction(
+        messageId: String,
+        action: String? = null,
+        optionId: String? = null,
+        itemId: String? = null
+    ): CardPayload? = runCatching {
+        val response = apiClient.postCardAction(
+            messageId = messageId,
+            request = CardActionRequest(
+                action = action,
+                optionId = optionId,
+                itemId = itemId
+            )
+        )
+        val card = response.card ?: return@runCatching null
+        chatDao.updateMessageCardJson(
+            messageId,
+            AppJson.encodeToString(CardPayload.serializer(), card)
+        )
+        card
+    }.getOrNull()
 
     suspend fun pendingOutgoingMediaPaths(): Set<String> =
         chatDao.getPendingLocalMediaPaths().toSet()
@@ -181,6 +251,19 @@ class ChatRepository(
             "bot.updated" -> event.bot?.let { handleBotUpdated(it) }
             "user.updated" -> event.user?.let { handleUserUpdated(it) }
             "message.updated" -> event.message?.let { mergeIncomingMessage(it, true) }
+            "message.card.updated" -> {
+                val messageId = event.messageId
+                val card = event.card
+                if (!messageId.isNullOrBlank() && card != null) {
+                    chatDao.updateMessageCardJson(
+                        serverId = messageId,
+                        cardJson = AppJson.encodeToString(
+                            CardPayload.serializer(),
+                            card
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -193,7 +276,10 @@ class ChatRepository(
             displayName = bot.displayName,
             bio = bot.bio,
             avatarUrl = bot.avatarUrl,
-            online = bot.online
+            online = bot.online,
+            statusEmoji = bot.statusEmoji,
+            statusText = bot.statusText,
+            statusUpdatedAt = bot.statusUpdatedAt
         )
     }
 
@@ -219,7 +305,10 @@ class ChatRepository(
         displayName: String,
         bio: String,
         avatarUrl: String?,
-        online: Boolean
+        online: Boolean,
+        statusEmoji: String = "",
+        statusText: String = "",
+        statusUpdatedAt: Long? = null
     ) {
         chatDao.updateMessageSender(
             senderType = senderType,
@@ -256,7 +345,22 @@ class ChatRepository(
                             },
                             bio = bio,
                             avatarUrl = avatarUrl,
-                            online = online
+                            online = online,
+                            statusEmoji = if (senderType == "bot") {
+                                statusEmoji
+                            } else {
+                                member.profile.statusEmoji
+                            },
+                            statusText = if (senderType == "bot") {
+                                statusText
+                            } else {
+                                member.profile.statusText
+                            },
+                            statusUpdatedAt = if (senderType == "bot") {
+                                statusUpdatedAt
+                            } else {
+                                member.profile.statusUpdatedAt
+                            }
                         )
                     )
                 } else {
@@ -315,13 +419,18 @@ class ChatRepository(
             lastMessageAt = conversation.lastMessage?.createdAt ?: existing?.lastMessageAt,
             membersJson = AppJson.encodeToString(conversation.members),
             settingsJson = AppJson.encodeToString(conversation.settings),
-            updatedAt = conversation.updatedAt
+            updatedAt = conversation.updatedAt,
+            draftText = existing?.draftText ?: "",
+            draftUpdatedAt = existing?.draftUpdatedAt ?: 0L
         )
     }
 
     private fun messageToEntity(message: Message): MessageEntity {
         val attachmentJson = message.attachment?.let {
             AppJson.encodeToString(Attachment.serializer(), it)
+        }
+        val cardJson = message.card?.let {
+            AppJson.encodeToString(CardPayload.serializer(), it)
         }
         return MessageEntity(
             id = message.id.ifBlank { message.clientNonce ?: "" },
@@ -341,7 +450,8 @@ class ChatRepository(
             sendStatus = OutboxState.SENT,
             hiddenLocally = false,
             deletedOnServer = message.deleted,
-            createdAt = message.createdAt
+            createdAt = message.createdAt,
+            cardJson = cardJson
         )
     }
 
@@ -370,7 +480,10 @@ class ChatRepository(
         bio = bot.bio,
         enabled = bot.enabled,
         online = bot.online,
-        avatarUrl = bot.avatarUrl
+        avatarUrl = bot.avatarUrl,
+        statusEmoji = bot.statusEmoji,
+        statusText = bot.statusText,
+        statusUpdatedAt = bot.statusUpdatedAt
     )
 
     private fun userToEntity(user: UserProfile): UserEntity = UserEntity(
@@ -385,10 +498,13 @@ class ChatRepository(
 
     suspend fun upsertConversationDto(conversation: Conversation) {
         val existing = chatDao.getConversation(conversation.id)
-        chatDao.upsertConversation(conversationToEntity(conversation, existing))
-        conversation.lastMessage?.let {
-            mergeIncomingMessage(it, incrementUnreadIfNew = false)
-        }
+        chatDao.upsertConversation(
+            conversationToEntity(conversation, existing)
+        )
+        // IMPORTANT: never merge conversation.lastMessage into `messages`.
+        // The preview/time already live on the conversation row; merging the
+        // isolated latest message would poison getMaxMessageCursor and cause
+        // older history to be skipped after a long offline period.
     }
 
     suspend fun mergeIncomingMessage(
@@ -416,7 +532,8 @@ class ChatRepository(
                 hiddenLocally = existing.hiddenLocally,
                 deletedOnServer = incoming.deletedOnServer,
                 createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
-                localMediaPath = existing.localMediaPath
+                localMediaPath = existing.localMediaPath,
+                cardJson = incoming.cardJson ?: existing.cardJson
             )
         } else {
             incoming
@@ -575,16 +692,61 @@ class ChatRepository(
         limit: Int = 200,
         incrementUnreadIfNew: Boolean = true
     ) {
-        val cursor = chatDao.getMaxMessageCursor(conversationId)
+        var cursor = chatDao.getMaxMessageCursor(conversationId)
+        var pages = 0
+        while (pages < MAX_MESSAGE_FETCH_PAGES) {
+            val response = apiClient.getMessages(
+                conversationId = conversationId,
+                after = cursor?.createdAt,
+                afterId = cursor?.id,
+                limit = limit
+            )
+            val messages = response.messages
+            if (messages.isEmpty()) break
+            for (message in messages) {
+                mergeIncomingMessage(message, incrementUnreadIfNew)
+            }
+            pages += 1
+            if (!response.hasMore) break
+            val last = messages.lastOrNull() ?: break
+            val nextCursor = MessageCursor(
+                createdAt = last.createdAt,
+                id = last.id
+            )
+            if (
+                cursor != null &&
+                nextCursor.createdAt == cursor.createdAt &&
+                nextCursor.id == cursor.id
+            ) {
+                break
+            }
+            cursor = nextCursor
+        }
+    }
+
+    suspend fun countSyncedMessages(conversationId: String): Int =
+        chatDao.countSyncedMessages(conversationId)
+
+    /**
+     * Pulls one page of older history using the oldest synced local cursor.
+     * Returns the server's `hasMore` so the room can decide whether to keep
+     * offering「加载更早消息」.
+     */
+    suspend fun fetchOlderMessages(
+        conversationId: String,
+        limit: Int = 100
+    ): Boolean {
+        val cursor = chatDao.getMinMessageCursor(conversationId) ?: return false
         val response = apiClient.getMessages(
             conversationId = conversationId,
-            after = cursor?.createdAt,
-            afterId = cursor?.id,
+            before = cursor.createdAt,
+            beforeId = cursor.id,
             limit = limit
         )
         for (message in response.messages) {
-            mergeIncomingMessage(message, incrementUnreadIfNew)
+            mergeIncomingMessage(message, incrementUnreadIfNew = false)
         }
+        return response.hasMore
     }
 
     suspend fun syncAll() {

@@ -67,6 +67,9 @@ interface SessionStore {
     fun saveLogin(serverUrl: String, accessToken: String, user: UserProfile)
     fun clearToken()
     fun isLoggedIn(): Boolean
+    var notificationsEnabled: Boolean
+        get() = true
+        set(_) {}
 }
 
 class SessionPrefs(context: Context) : SessionStore {
@@ -165,7 +168,7 @@ class SessionPrefs(context: Context) : SessionStore {
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
 
-    var notificationsEnabled: Boolean
+    override var notificationsEnabled: Boolean
         get() = prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
         set(value) {
             prefs.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, value).apply()

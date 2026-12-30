@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -25,11 +26,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Comment
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
@@ -66,14 +69,21 @@ import com.catchat.app.data.local.FeedPostEntity
 import com.catchat.app.data.local.FeedReplyEntity
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.ui.common.CompactInputField
+import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.applyMentionSelection
+import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.formatChatTime
+import com.catchat.app.ui.common.friendKey
 import com.catchat.app.ui.common.orderThreadedReplies
 import com.catchat.app.ui.common.parseAttachments
 import com.catchat.app.ui.common.parseTags
+import com.catchat.app.ui.common.resolveMentionedIds
+import com.catchat.app.ui.common.shouldOpenMentionPicker
 import com.catchat.app.ui.common.showToast
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private fun feedAuthorDisplayName(
@@ -96,10 +106,13 @@ private fun feedAuthorDisplayName(
 fun FeedDetailScreen(
     container: AppContainer,
     postId: String,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    highlightReplyId: String? = null,
+    onOpenProfile: (String, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val post by remember(postId) {
         container.feedRepository.observePost(postId)
     }.collectAsState(initial = null)
@@ -115,11 +128,18 @@ fun FeedDetailScreen(
     val isAdmin = currentUser?.role == "admin"
     val repliesById = remember(replies) { replies.associateBy { it.id } }
     val orderedReplies = remember(replies) { orderThreadedReplies(replies) }
+    val mentionCandidates = remember(bots, users, currentUserId) {
+        buildFriendItems(bots, users, currentUserId)
+    }
 
     var loaded by remember(postId) { mutableStateOf(false) }
     var commentText by remember(postId) { mutableStateOf("") }
     var replyTarget by remember(postId) { mutableStateOf<FeedReplyEntity?>(null) }
     var sendingReply by remember { mutableStateOf(false) }
+    var showMentionPicker by remember(postId) { mutableStateOf(false) }
+    var mentionedBotIds by remember(postId) { mutableStateOf(setOf<String>()) }
+    var mentionedUserIds by remember(postId) { mutableStateOf(setOf<String>()) }
+    var highlightedReply by remember(postId) { mutableStateOf<String?>(null) }
     var showDeletePostConfirm by remember { mutableStateOf(false) }
     var deletingPost by remember { mutableStateOf(false) }
     var deleteReplyTarget by remember { mutableStateOf<FeedReplyEntity?>(null) }
@@ -147,20 +167,45 @@ fun FeedDetailScreen(
         }
     }
 
+    LaunchedEffect(highlightReplyId, orderedReplies) {
+        val targetId = highlightReplyId
+        if (targetId.isNullOrBlank()) return@LaunchedEffect
+        val index = orderedReplies.indexOfFirst { it.id == targetId }
+        if (index >= 0) {
+            highlightedReply = targetId
+            listState.animateScrollToItem(index + 2)
+            delay(1_800L)
+            if (highlightedReply == targetId) {
+                highlightedReply = null
+            }
+        }
+    }
+
     fun sendReply() {
         val content = commentText.trim()
         if (content.isEmpty() || sendingReply) return
         val parentId = replyTarget?.id
+        val mentions = resolveMentionedIds(
+            text = content,
+            candidates = mentionCandidates,
+            pickedBotIds = mentionedBotIds,
+            pickedUserIds = mentionedUserIds
+        )
         sendingReply = true
         scope.launch {
             val result = container.feedRepository.addReply(
                 postId = postId,
                 content = content,
-                parentReplyId = parentId
+                parentReplyId = parentId,
+                mentionedBotIds = mentions.botIds,
+                mentionedUserIds = mentions.userIds
             )
             if (result != null) {
                 commentText = ""
                 replyTarget = null
+                mentionedBotIds = emptySet()
+                mentionedUserIds = emptySet()
+                showMentionPicker = false
                 showToast(context, "评论已发布")
             } else {
                 showToast(context, "评论失败，请检查网络后重试")
@@ -228,15 +273,98 @@ fun FeedDetailScreen(
                             }
                         }
                     }
+                    if (showMentionPicker) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.45f)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp)
+                            ) {
+                                Text(
+                                    text = "选择要 @ 的好友或 Bot",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(
+                                        vertical = 6.dp
+                                    )
+                                )
+                                if (mentionCandidates.isEmpty()) {
+                                    Text(
+                                        text = "还没有可提及的好友",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(
+                                            vertical = 6.dp
+                                        )
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 190.dp)
+                                    ) {
+                                        items(
+                                            items = mentionCandidates,
+                                            key = { friendKey(it) }
+                                        ) { friend ->
+                                            FriendRow(
+                                                friend = friend,
+                                                onClick = {
+                                                    commentText =
+                                                        applyMentionSelection(
+                                                            commentText,
+                                                            friend.displayName
+                                                        )
+                                                    if (friend.type == "bot") {
+                                                        mentionedBotIds =
+                                                            mentionedBotIds + friend.id
+                                                    } else {
+                                                        mentionedUserIds =
+                                                            mentionedUserIds + friend.id
+                                                    }
+                                                    showMentionPicker = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.Bottom
                     ) {
+                        IconButton(
+                            onClick = {
+                                showMentionPicker = !showMentionPicker
+                            },
+                            enabled = !sendingReply,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AlternateEmail,
+                                contentDescription = "提及好友或 Bot",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         CompactInputField(
                             value = commentText,
-                            onValueChange = { commentText = it },
+                            onValueChange = { newValue ->
+                                val opensMention = shouldOpenMentionPicker(
+                                    commentText,
+                                    newValue
+                                )
+                                commentText = newValue
+                                if (opensMention) {
+                                    showMentionPicker = true
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                             placeholder = replyTarget?.let {
                                 "回复 @${replyTargetDisplayName ?: "朋友"}"
@@ -321,6 +449,7 @@ fun FeedDetailScreen(
             val authorOnline = liveBot?.online ?: liveUser?.online ?: false
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
@@ -341,7 +470,13 @@ fun FeedDetailScreen(
                             }
                         },
                         onDeletePost = { showDeletePostConfirm = true },
-                        onOpenImage = { attachment -> viewerImage = attachment }
+                        onOpenImage = { attachment -> viewerImage = attachment },
+                        onOpenAuthorProfile = {
+                            onOpenProfile(
+                                currentPost.authorType,
+                                currentPost.authorId
+                            )
+                        }
                     )
                 }
 
@@ -421,10 +556,16 @@ fun FeedDetailScreen(
                             online = replyLiveBot?.online ?: replyLiveUser?.online ?: false,
                             parentDisplayName = parentDisplayName,
                             canDelete = canDeleteReply,
-                            selected = selected,
+                            selected = selected || highlightedReply == reply.id,
                             onClick = { replyTarget = reply },
                             onDelete = { deleteReplyTarget = reply },
-                            onOpenImage = { attachment -> viewerImage = attachment }
+                            onOpenImage = { attachment -> viewerImage = attachment },
+                            onOpenProfile = {
+                                onOpenProfile(
+                                    reply.authorType,
+                                    reply.authorId
+                                )
+                            }
                         )
                     }
                 }
@@ -544,7 +685,8 @@ private fun PostDetailCard(
     canDeletePost: Boolean,
     onToggleLike: () -> Unit,
     onDeletePost: () -> Unit,
-    onOpenImage: (Attachment) -> Unit
+    onOpenImage: (Attachment) -> Unit,
+    onOpenAuthorProfile: () -> Unit
 ) {
     val attachments = remember(post.attachmentsJson) {
         parseAttachments(post.attachmentsJson).filter { it.url.isNotBlank() }
@@ -557,12 +699,16 @@ private fun PostDetailCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                UserAvatar(
-                    url = authorAvatar,
-                    displayName = authorName,
-                    size = 46.dp,
-                    online = authorOnline
-                )
+                Box(
+                    modifier = Modifier.clickable { onOpenAuthorProfile() }
+                ) {
+                    UserAvatar(
+                        url = authorAvatar,
+                        displayName = authorName,
+                        size = 46.dp,
+                        online = authorOnline
+                    )
+                }
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -570,7 +716,10 @@ private fun PostDetailCard(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                            onOpenAuthorProfile()
+                        }
                     )
                     Spacer(Modifier.size(2.dp))
                     Text(
@@ -695,7 +844,8 @@ private fun FeedReplyRow(
     selected: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
-    onOpenImage: (Attachment) -> Unit
+    onOpenImage: (Attachment) -> Unit,
+    onOpenProfile: () -> Unit
 ) {
     val isChild = reply.parentReplyId != null
     val attachments = remember(reply.attachmentsJson) {
@@ -718,12 +868,16 @@ private fun FeedReplyRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.Top
             ) {
-                UserAvatar(
-                    url = avatarUrl,
-                    displayName = displayName,
-                    size = if (isChild) 30.dp else 34.dp,
-                    online = online
-                )
+                Box(
+                    modifier = Modifier.clickable { onOpenProfile() }
+                ) {
+                    UserAvatar(
+                        url = avatarUrl,
+                        displayName = displayName,
+                        size = if (isChild) 30.dp else 34.dp,
+                        online = online
+                    )
+                }
                 Spacer(Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Row(

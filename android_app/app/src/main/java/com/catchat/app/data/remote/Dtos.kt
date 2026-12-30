@@ -64,7 +64,10 @@ data class BotProfile(
     val enabled: Boolean = true,
     val online: Boolean = false,
     val avatarUrl: String? = null,
-    val profileSource: String = "config"
+    val profileSource: String = "config",
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
 )
 
 @Serializable
@@ -74,7 +77,10 @@ data class ActorRef(
     val displayName: String = "",
     val avatarUrl: String? = null,
     val online: Boolean = false,
-    val bio: String = ""
+    val bio: String = "",
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
 )
 
 @Serializable
@@ -100,10 +106,69 @@ data class Message(
     val attachment: Attachment? = null,
     val replyToId: String? = null,
     val mentionedBotIds: List<String> = emptyList(),
+    val card: CardPayload? = null,
     val clientNonce: String? = null,
     val deleted: Boolean = false,
     val deletedAt: Long? = null,
     val createdAt: Long = 0L
+)
+
+@Serializable
+data class CardOption(
+    val id: String = "",
+    val label: String = ""
+)
+
+@Serializable
+data class CardChecklistItem(
+    val id: String = "",
+    val text: String = "",
+    val checked: Boolean = false
+)
+
+@Serializable
+data class CardComparisonColumn(
+    val name: String = "",
+    val badge: String = "",
+    val highlights: List<String> = emptyList(),
+    val pros: String = "",
+    val cons: String = "",
+    val note: String = ""
+)
+
+@Serializable
+data class CardState(
+    val totalVoters: Int = 0,
+    val counts: Map<String, Int> = emptyMap(),
+    val mySelections: List<String> = emptyList(),
+    val checkedIds: List<String> = emptyList()
+)
+
+@Serializable
+data class CardPayload(
+    val cardType: String = "",
+    val title: String = "",
+    val description: String = "",
+    val subtitle: String = "",
+    val multiSelect: Boolean = false,
+    val options: List<CardOption> = emptyList(),
+    val items: List<CardChecklistItem> = emptyList(),
+    val columns: List<CardComparisonColumn> = emptyList(),
+    val state: CardState? = null
+)
+
+@Serializable
+data class CardActionRequest(
+    val action: String? = null,
+    val optionId: String? = null,
+    val itemId: String? = null
+)
+
+@Serializable
+data class CardActionResponse(
+    val messageId: String = "",
+    val conversationId: String = "",
+    val card: CardPayload? = null
 )
 
 @Serializable
@@ -123,7 +188,10 @@ data class MemberProfile(
     val accountId: String? = null,
     val enabled: Boolean? = null,
     val online: Boolean = false,
-    val avatarUrl: String? = null
+    val avatarUrl: String? = null,
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
 )
 
 @Serializable
@@ -154,6 +222,8 @@ data class FeedPost(
     val content: String = "",
     val tags: List<String> = emptyList(),
     val attachments: List<Attachment> = emptyList(),
+    val mentionedBotIds: List<String> = emptyList(),
+    val mentionedUserIds: List<String> = emptyList(),
     val likeCount: Int = 0,
     val likedByMe: Boolean = false,
     val replyCount: Int = 0,
@@ -170,7 +240,99 @@ data class FeedReply(
     val parentReplyId: String? = null,
     val content: String = "",
     val attachments: List<Attachment> = emptyList(),
+    val mentionedBotIds: List<String> = emptyList(),
+    val mentionedUserIds: List<String> = emptyList(),
     val createdAt: Long = 0L
+)
+
+@Serializable
+data class FeedNotification(
+    val id: String = "",
+    val kind: String = "",
+    val actor: ActorRef = ActorRef(),
+    val postId: String = "",
+    val replyId: String? = null,
+    val preview: String = "",
+    val read: Boolean = false,
+    val readAt: Long? = null,
+    val createdAt: Long = 0L
+)
+
+@Serializable
+data class FeedNotificationsResponse(
+    val notifications: List<FeedNotification> = emptyList(),
+    val unreadCount: Int = 0,
+    val hasMore: Boolean = false
+)
+
+@Serializable
+data class UnreadCountResponse(
+    val unreadCount: Int = 0
+)
+
+@Serializable
+data class MarkReadRequest(
+    val all: Boolean = false,
+    val ids: List<String> = emptyList()
+)
+
+@Serializable
+data class MarkReadResponse(
+    val ok: Boolean = false,
+    val unreadCount: Int = 0
+)
+
+@Serializable
+data class ProfileStats(
+    val feedPostCount: Int = 0
+)
+
+@Serializable
+data class ProfileDetail(
+    val id: String = "",
+    val type: String = "user",
+    val username: String? = null,
+    val accountId: String? = null,
+    val displayName: String = "",
+    val bio: String = "",
+    val role: String? = null,
+    val enabled: Boolean? = null,
+    val online: Boolean = false,
+    val avatarUrl: String? = null,
+    val timezone: String = "",
+    val profileSource: String = "config",
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
+)
+
+@Serializable
+data class ProfileResponse(
+    val profile: ProfileDetail = ProfileDetail(),
+    val stats: ProfileStats = ProfileStats(),
+    val canEditProfile: Boolean = false,
+    val canAdminConfigureBot: Boolean = false,
+    val directConversationId: String? = null
+)
+
+@Serializable
+data class SlashCommandDescriptor(
+    val command: String = "",
+    val title: String = "",
+    val description: String = "",
+    val usage: String = "",
+    val source: String = "builtin",
+    val adminOnly: Boolean = false,
+    val requiresConfirm: Boolean = false,
+    val skillSlug: String? = null
+)
+
+@Serializable
+data class SlashCommandsResponse(
+    val botId: String = "",
+    val botDisplayName: String = "",
+    val fallback: Boolean = false,
+    val commands: List<SlashCommandDescriptor> = emptyList()
 )
 
 // ---------------------------------------------------------------------------
@@ -367,7 +529,9 @@ data class FeedPostDetailEnvelope(
 data class CreateFeedPostRequest(
     val content: String = "",
     val tags: List<String> = emptyList(),
-    val uploadIds: List<String> = emptyList()
+    val uploadIds: List<String> = emptyList(),
+    val mentionedBotIds: List<String> = emptyList(),
+    val mentionedUserIds: List<String> = emptyList()
 )
 
 @Serializable
@@ -387,7 +551,9 @@ data class LikeResponse(
 data class CreateFeedReplyRequest(
     val content: String = "",
     val parentReplyId: String? = null,
-    val uploadIds: List<String> = emptyList()
+    val uploadIds: List<String> = emptyList(),
+    val mentionedBotIds: List<String> = emptyList(),
+    val mentionedUserIds: List<String> = emptyList()
 )
 
 @Serializable
@@ -567,7 +733,12 @@ data class WsEvent(
     val likeCount: Int? = null,
     val liked: Boolean? = null,
     val itemType: String? = null,
-    val replyId: String? = null
+    val replyId: String? = null,
+    val card: CardPayload? = null,
+    val actor: ActorRef? = null,
+    val notification: FeedNotification? = null,
+    val unreadCount: Int? = null,
+    val statusSource: String? = null
 )
 
 @Serializable

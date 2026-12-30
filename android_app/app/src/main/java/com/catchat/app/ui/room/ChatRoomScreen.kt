@@ -16,8 +16,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,7 +39,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -77,6 +76,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,29 +91,40 @@ import com.catchat.app.CatChatNotificationHelper
 import com.catchat.app.data.local.ConversationEntity
 import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.remote.ApiException
+import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.SlashCommandDescriptor
 import com.catchat.app.data.remote.SlashCommandReceipt
+import com.catchat.app.data.repo.ChatRepository
 import com.catchat.app.data.repo.OutboxState
 import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.BUILTIN_SLASH_COMMAND_DESCRIPTORS
 import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FriendItem
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
-import com.catchat.app.ui.common.SLASH_COMMAND_SUGGESTIONS
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.UnreadJumpState
 import com.catchat.app.ui.common.applyMentionSelection
+import com.catchat.app.ui.common.builtinSlashCommands
 import com.catchat.app.ui.common.computeImageThumbnailDp
+import com.catchat.app.ui.common.computeUnreadJumpState
 import com.catchat.app.ui.common.copyUriToOutgoingFile
 import com.catchat.app.ui.common.copyUriToTempImageFile
+import com.catchat.app.ui.common.filterSlashCommands
+import com.catchat.app.ui.common.formatBotStatusLabel
 import com.catchat.app.ui.common.formatChatTime
 import com.catchat.app.ui.common.isOwnMessage
 import com.catchat.app.ui.common.messagePreviewText
 import com.catchat.app.ui.common.otherDirectMember
+import com.catchat.app.ui.common.parseCardPayload
 import com.catchat.app.ui.common.parseMembers
 import com.catchat.app.ui.common.parseSingleAttachment
 import com.catchat.app.ui.common.resolveMentionedBotIds
 import com.catchat.app.ui.common.shouldOpenMentionPicker
 import com.catchat.app.ui.common.shouldShowTimeDivider
 import com.catchat.app.ui.common.showToast
+import com.catchat.app.ui.common.skillSlashCommands
+import com.catchat.app.ui.common.slashCommandFillText
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -141,7 +152,8 @@ fun ChatRoomScreen(
     onOpenSearch: () -> Unit,
     onOpenGroupManage: () -> Unit,
     highlightMessageId: String? = null,
-    onHighlightConsumed: () -> Unit = {}
+    onHighlightConsumed: () -> Unit = {},
+    onOpenProfile: (String, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -185,6 +197,13 @@ fun ChatRoomScreen(
     } else {
         liveBot?.online ?: liveUser?.online ?: other?.profile?.online ?: false
     }
+    val botStatusLabel = if (!isGroup) {
+        liveBot?.let {
+            formatBotStatusLabel(it.statusEmoji, it.statusText)
+        }.orEmpty()
+    } else {
+        ""
+    }
     val subtitle = when {
         typingActors.isNotEmpty() -> {
             val names = typingActors.joinToString("、") {
@@ -192,10 +211,14 @@ fun ChatRoomScreen(
             }
             "$names 正在输入..."
         }
+        !isGroup && botStatusLabel.isNotBlank() -> botStatusLabel
         !isGroup -> if (otherOnline) "在线" else "离线"
         members.isNotEmpty() -> "${members.size} 位成员"
         else -> ""
     }
+    val directProfileType = other?.type
+    val directProfileId = other?.profile?.id
+    val canOpenDirectProfile = !isGroup && !directProfileId.isNullOrBlank()
 
     val listState = rememberLazyListState()
     var firstScrollDone by remember(conversationId) { mutableStateOf(false) }
@@ -218,6 +241,23 @@ fun ChatRoomScreen(
     var receiptSeed by remember(conversationId) { mutableStateOf(0L) }
     var pendingSlashCommand by remember { mutableStateOf<String?>(null) }
     var showTargetBotPicker by remember { mutableStateOf(false) }
+    var draftRestored by remember(conversationId) { mutableStateOf(false) }
+    var loadingOlder by remember(conversationId) { mutableStateOf(false) }
+    var hasMoreOlder by remember(conversationId) { mutableStateOf(true) }
+    var slashCommands by remember(conversationId) {
+        mutableStateOf<List<SlashCommandDescriptor>>(
+            BUILTIN_SLASH_COMMAND_DESCRIPTORS.filter {
+                isAdmin || !it.adminOnly
+            }
+        )
+    }
+    var unreadJumpState by remember(conversationId) {
+        mutableStateOf<UnreadJumpState?>(null)
+    }
+    var unreadCapsuleVisible by remember(conversationId) {
+        mutableStateOf(false)
+    }
+    val latestInputText by rememberUpdatedState(inputText)
 
     val mentionCandidates = remember(members, currentUserId, isGroup) {
         if (!isGroup) {
@@ -249,14 +289,75 @@ fun ChatRoomScreen(
         }
     }
 
+    LaunchedEffect(conversationId, conversation?.id) {
+        if (!draftRestored && conversation != null) {
+            inputText = conversation?.draftText.orEmpty()
+            draftRestored = true
+        }
+    }
+
+    LaunchedEffect(conversationId, inputText, draftRestored) {
+        if (!draftRestored) return@LaunchedEffect
+        if (inputText == conversation?.draftText.orEmpty()) return@LaunchedEffect
+        delay(300L)
+        runCatching {
+            container.chatRepository.saveDraft(conversationId, inputText)
+        }
+    }
+
     LaunchedEffect(conversationId) {
+        val initialConversation = runCatching {
+            container.chatRepository.cachedConversation(conversationId)
+        }.getOrNull()
+        val initialMessages = runCatching {
+            container.chatRepository.cachedMessages(conversationId)
+        }.getOrDefault(emptyList())
+        if (
+            initialConversation?.type == "group" &&
+            initialConversation.unreadCount > 0
+        ) {
+            val state = computeUnreadJumpState(
+                messages = initialMessages,
+                initialUnreadCount = initialConversation.unreadCount,
+                currentUserId = currentUserId,
+                currentUserDisplayName = currentUser?.displayName
+            )
+            unreadJumpState = state
+            unreadCapsuleVisible = state.visible
+        }
         container.chatRepository.markConversationOpen(conversationId)
         CatChatNotificationHelper.cancelForConversation(context, conversationId)
-        runCatching { container.chatRepository.fetchNewMessages(conversationId) }
+        runCatching {
+            container.chatRepository.fetchNewMessages(conversationId)
+            if (
+                container.chatRepository.countSyncedMessages(conversationId) <
+                ChatRepository.AUTO_HISTORY_MIN_SYNCED
+            ) {
+                hasMoreOlder = container.chatRepository.fetchOlderMessages(
+                    conversationId
+                )
+            }
+        }
+        runCatching {
+            val commands = container.chatRepository.loadSlashCommands(
+                conversationId
+            )
+            if (commands.isNotEmpty()) {
+                slashCommands = commands
+            }
+        }
     }
 
     DisposableEffect(conversationId) {
         onDispose {
+            container.applicationScope.launch {
+                runCatching {
+                    container.chatRepository.saveDraft(
+                        conversationId,
+                        latestInputText
+                    )
+                }
+            }
             container.chatRepository.markConversationClosed(conversationId)
             container.chatRepository.clearTyping(conversationId)
             voiceRecorder.cancel()
@@ -298,23 +399,23 @@ fun ChatRoomScreen(
     }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
+        contract = ActivityResultContracts.PickMultipleVisualMedia(9)
+    ) { uris ->
+        if (uris.isNotEmpty()) {
             imageSending = true
             scope.launch {
-                val file = withContext(Dispatchers.IO) {
-                    copyUriToTempImageFile(context, uri)
-                }
-                if (file == null) {
-                    showToast(context, "读取图片失败")
-                } else {
-                    val replyId = replyTarget?.let { it.serverId ?: it.id }
-                    val mentions = resolveMentionedBotIds(
-                        text = inputText,
-                        members = members,
-                        pickedBotIds = mentionedBotIds
-                    )
+                val replyId = replyTarget?.let { it.serverId ?: it.id }
+                val mentions = resolveMentionedBotIds(
+                    text = inputText,
+                    members = members,
+                    pickedBotIds = mentionedBotIds
+                )
+                var queued = 0
+                for (uri in uris.take(9)) {
+                    val file = withContext(Dispatchers.IO) {
+                        copyUriToTempImageFile(context, uri)
+                    }
+                    if (file == null) continue
                     val result = runCatching {
                         container.chatRepository.sendImageMessage(
                             conversationId = conversationId,
@@ -323,13 +424,20 @@ fun ChatRoomScreen(
                             mentionedBotIds = mentions
                         )
                     }
-                    if (result.isFailure) {
-                        showToast(context, "发送图片失败")
+                    if (result.isSuccess) {
+                        queued += 1
+                    } else {
+                        runCatching { file.delete() }
                     }
-                    replyTarget = null
-                    mentionedBotIds = emptySet()
-                    showMentionPicker = false
                 }
+                if (queued == 0) {
+                    showToast(context, "读取图片失败")
+                } else if (queued < uris.size) {
+                    showToast(context, "已发送 $queued 张图片，其余读取失败")
+                }
+                replyTarget = null
+                mentionedBotIds = emptySet()
+                showMentionPicker = false
                 imageSending = false
             }
         }
@@ -511,6 +619,11 @@ fun ChatRoomScreen(
             mentionedBotIds = emptySet()
             showMentionPicker = false
             showAttachmentPanel = false
+            scope.launch {
+                runCatching {
+                    container.chatRepository.saveDraft(conversationId, "")
+                }
+            }
             runSlashCommand(text, null)
             return
         }
@@ -527,6 +640,7 @@ fun ChatRoomScreen(
         showAttachmentPanel = false
         scope.launch {
             runCatching {
+                container.chatRepository.saveDraft(conversationId, "")
                 container.chatRepository.sendTextMessage(
                     conversationId = conversationId,
                     text = text,
@@ -539,6 +653,55 @@ fun ChatRoomScreen(
         }
     }
 
+    fun loadOlderMessages() {
+        if (loadingOlder) return
+        loadingOlder = true
+        scope.launch {
+            hasMoreOlder = runCatching {
+                container.chatRepository.fetchOlderMessages(conversationId)
+            }.getOrDefault(false)
+            loadingOlder = false
+        }
+    }
+
+    fun consumeUnreadCapsule() {
+        val state = unreadJumpState ?: return
+        val mentionTarget = state.unreadMentionMessageIds.firstOrNull()
+        val targetId = mentionTarget ?: state.firstUnreadMessageId
+        if (!targetId.isNullOrBlank()) {
+            scope.launch {
+                val index = messages.indexOfFirst {
+                    it.id == targetId ||
+                        it.serverId == targetId ||
+                        it.clientNonce == targetId
+                }
+                if (index >= 0) {
+                    val target = messages[index]
+                    highlightedMessageKey = target.clientNonce ?: target.id
+                    listState.animateScrollToItem(index)
+                    delay(1_800L)
+                    if (
+                        highlightedMessageKey ==
+                        (target.clientNonce ?: target.id)
+                    ) {
+                        highlightedMessageKey = null
+                    }
+                }
+            }
+        }
+        if (mentionTarget != null) {
+            val remaining = state.unreadMentionMessageIds.drop(1)
+            val nextState = state.copy(
+                unreadMentionMessageIds = remaining
+            )
+            unreadJumpState = nextState
+            unreadCapsuleVisible = nextState.visible
+        } else {
+            unreadCapsuleVisible = false
+            unreadJumpState = state.copy(initialUnreadCount = 0)
+        }
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
@@ -546,26 +709,55 @@ fun ChatRoomScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = title,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (subtitle.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.then(
+                            if (canOpenDirectProfile) {
+                                Modifier.clickable {
+                                    onOpenProfile(
+                                        directProfileType ?: "bot",
+                                        directProfileId.orEmpty()
+                                    )
+                                }
+                            } else {
+                                Modifier
+                            }
+                        ),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (canOpenDirectProfile) {
+                            UserAvatar(
+                                url = liveBot?.avatarUrl
+                                    ?: liveUser?.avatarUrl
+                                    ?: other?.profile?.avatarUrl,
+                                displayName = title,
+                                size = 34.dp,
+                                online = otherOnline
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Column {
                             Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (typingActors.isNotEmpty()) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
+                                text = title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (subtitle.isNotBlank()) {
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (typingActors.isNotEmpty()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else if (!isGroup && botStatusLabel.isNotBlank()) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 },
@@ -649,11 +841,9 @@ fun ChatRoomScreen(
                 slashSuggestionsVisible = inputText.startsWith("/") &&
                     !inputText.contains(' ') &&
                     !inputText.contains('\n'),
+                slashCommands = slashCommands,
                 onSlashSelected = { command ->
-                    inputText = when (command) {
-                        "/model", "/skills" -> "$command "
-                        else -> command
-                    }
+                    inputText = slashCommandFillText(command)
                     showMentionPicker = false
                     showAttachmentPanel = false
                 },
@@ -724,6 +914,31 @@ fun ChatRoomScreen(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        item(key = "load_older") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    loadingOlder -> CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    hasMoreOlder -> TextButton(
+                                        onClick = { loadOlderMessages() }
+                                    ) {
+                                        Text("加载更早消息")
+                                    }
+                                    else -> Text(
+                                        text = "没有更早消息",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                         itemsIndexed(
                             items = messages,
                             key = { _, message -> message.clientNonce ?: message.id }
@@ -760,10 +975,63 @@ fun ChatRoomScreen(
                                         scope.launch {
                                             container.chatRepository.retryFailedMessage(message.id)
                                         }
+                                    },
+                                    onOpenProfile = onOpenProfile,
+                                    onCardAction = { target, action ->
+                                        scope.launch {
+                                            val updated = container.chatRepository
+                                                .submitCardAction(
+                                                    target.serverId ?: target.id,
+                                                    action
+                                                )
+                                            if (updated == null) {
+                                                showToast(
+                                                    context,
+                                                    "卡片操作失败，请稍后重试"
+                                                )
+                                            }
+                                        }
                                     }
                                 )
                             }
                         }
+                    }
+                }
+                val currentUnreadState = unreadJumpState
+                if (unreadCapsuleVisible && currentUnreadState != null) {
+                    val mentionCapsule = currentUnreadState.showMentionCapsule
+                    val capsuleText = if (mentionCapsule) {
+                        "有人 @你"
+                    } else {
+                        "↑ ${currentUnreadState.initialUnreadCount} 条新消息"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (mentionCapsule) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 8.dp, end = 10.dp)
+                            .clip(RoundedCornerShape(50))
+                            .clickable { consumeUnreadCapsule() }
+                    ) {
+                        Text(
+                            text = capsuleText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (mentionCapsule) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 6.dp
+                            )
+                        )
                     }
                 }
             }
@@ -926,7 +1194,9 @@ private fun ChatMessageItem(
     highlighted: Boolean,
     onLongPress: () -> Unit,
     onImageClick: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onOpenProfile: (String, String) -> Unit,
+    onCardAction: (MessageEntity, CardActionRequest) -> Unit
 ) {
     if (message.deletedOnServer) {
         Box(
@@ -998,6 +1268,19 @@ private fun ChatMessageItem(
         )
     }
 
+    val canOpenSenderProfile = message.senderId.isNotBlank() &&
+        (message.senderType == "bot" || message.senderType == "user")
+    val avatarModifier = Modifier
+        .clip(CircleShape)
+        .then(
+            if (canOpenSenderProfile) {
+                Modifier.clickable {
+                    onOpenProfile(message.senderType, message.senderId)
+                }
+            } else {
+                Modifier
+            }
+        )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1017,11 +1300,13 @@ private fun ChatMessageItem(
         verticalAlignment = Alignment.Top
     ) {
         if (!isMine) {
-            UserAvatar(
-                url = message.senderAvatarUrl,
-                displayName = message.senderName.ifBlank { "好友" },
-                size = 38.dp
-            )
+            Box(modifier = avatarModifier) {
+                UserAvatar(
+                    url = message.senderAvatarUrl,
+                    displayName = message.senderName.ifBlank { "好友" },
+                    size = 38.dp
+                )
+            }
             Spacer(Modifier.width(8.dp))
         }
         Column(
@@ -1186,6 +1471,23 @@ private fun ChatMessageItem(
                                     message = message,
                                     contentColor = contentColor
                                 )
+                                "card" -> {
+                                    val card = parseCardPayload(message.cardJson)
+                                    if (card != null) {
+                                        MiniCardBubble(
+                                            card = card,
+                                            onAction = { action ->
+                                                onCardAction(message, action)
+                                            }
+                                        )
+                                    } else {
+                                        Text(
+                                            text = message.text.orEmpty(),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = contentColor
+                                        )
+                                    }
+                                }
                                 else -> Text(
                                     text = message.text.orEmpty(),
                                     style = MaterialTheme.typography.bodyMedium,
@@ -1195,6 +1497,16 @@ private fun ChatMessageItem(
                         }
                     }
                 }
+            }
+        }
+        if (isMine) {
+            Spacer(Modifier.width(8.dp))
+            Box(modifier = avatarModifier) {
+                UserAvatar(
+                    url = message.senderAvatarUrl,
+                    displayName = message.senderName.ifBlank { "我" },
+                    size = 38.dp
+                )
             }
         }
     }
@@ -1413,6 +1725,38 @@ private fun SlashReceiptCard(
 }
 
 @Composable
+private fun SlashCommandRow(
+    descriptor: SlashCommandDescriptor,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = descriptor.command,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.SemiBold
+        )
+        if (descriptor.title.isNotBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = descriptor.title,
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChatInputBar(
     isGroup: Boolean,
     inputText: String,
@@ -1429,6 +1773,7 @@ private fun ChatInputBar(
     showAttachmentPanel: Boolean,
     onToggleAttachmentPanel: () -> Unit,
     slashSuggestionsVisible: Boolean,
+    slashCommands: List<SlashCommandDescriptor>,
     onSlashSelected: (String) -> Unit,
     isRecording: Boolean,
     recordingElapsedMs: Long,
@@ -1446,35 +1791,50 @@ private fun ChatInputBar(
     ) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (slashSuggestionsVisible) {
-            val prefix = inputText.takeWhile { !it.isWhitespace() }
-            val suggestions = if (prefix == "/") {
-                SLASH_COMMAND_SUGGESTIONS
-            } else {
-                SLASH_COMMAND_SUGGESTIONS.filter {
-                    it.startsWith(prefix, ignoreCase = true)
-                }
-            }
-            if (suggestions.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            val filtered = filterSlashCommands(slashCommands, inputText)
+            if (filtered.isNotEmpty()) {
+                val builtin = builtinSlashCommands(filtered)
+                val skills = skillSlashCommands(filtered)
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    suggestions.forEach { command ->
-                        TextButton(
-                            onClick = { onSlashSelected(command) },
-                            contentPadding = PaddingValues(
-                                horizontal = 8.dp,
-                                vertical = 2.dp
-                            )
-                        ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        if (builtin.isNotEmpty()) {
                             Text(
-                                text = command,
-                                style = MaterialTheme.typography.labelMedium
+                                text = "内置指令",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 3.dp)
                             )
+                            builtin.forEach { descriptor ->
+                                SlashCommandRow(
+                                    descriptor = descriptor,
+                                    onClick = {
+                                        onSlashSelected(descriptor.command)
+                                    }
+                                )
+                            }
+                        }
+                        if (skills.isNotEmpty()) {
+                            Text(
+                                text = "Bot 专属技能",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 3.dp)
+                            )
+                            skills.forEach { descriptor ->
+                                SlashCommandRow(
+                                    descriptor = descriptor,
+                                    onClick = {
+                                        onSlashSelected(descriptor.command)
+                                    }
+                                )
+                            }
                         }
                     }
                 }

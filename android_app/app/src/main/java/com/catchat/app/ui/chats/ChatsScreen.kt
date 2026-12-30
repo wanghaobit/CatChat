@@ -81,6 +81,7 @@ import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.conversationTitle
 import com.catchat.app.ui.common.formatChatTime
+import com.catchat.app.ui.common.formatDraftPreview
 import com.catchat.app.ui.common.formatRelativeTime
 import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.common.friendKey
@@ -572,8 +573,18 @@ private fun ConversationListItem(
     } else {
         liveBot?.online ?: liveUser?.online ?: other?.profile?.online ?: false
     }
-    val preview = conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: "暂无消息"
-    val timeText = formatRelativeTime(conversation.lastMessageAt ?: conversation.updatedAt)
+    val hasDraft = conversation.draftText.isNotBlank()
+    val preview = when {
+        hasDraft -> formatDraftPreview(conversation.draftText)
+        else -> conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: "暂无消息"
+    }
+    val timeText = formatRelativeTime(
+        maxOf(
+            conversation.lastMessageAt ?: 0L,
+            conversation.draftUpdatedAt,
+            conversation.updatedAt
+        )
+    )
 
     Column(
         modifier = Modifier
@@ -641,7 +652,16 @@ private fun ConversationListItem(
                     Text(
                         text = preview,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (hasDraft) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        fontWeight = if (hasDraft) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)

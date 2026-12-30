@@ -12,12 +12,21 @@ const val MAX_MESSAGE_CURSOR_SQL =
         "AND sendStatus = 'SENT' AND serverId IS NOT NULL " +
         "ORDER BY createdAt DESC, serverId DESC LIMIT 1"
 
+const val MIN_MESSAGE_CURSOR_SQL =
+    "SELECT createdAt, serverId AS id FROM messages " +
+        "WHERE conversationId = :conversationId " +
+        "AND sendStatus = 'SENT' AND serverId IS NOT NULL " +
+        "ORDER BY createdAt ASC, serverId ASC LIMIT 1"
+
 @Dao
 interface ChatDao {
     // ------------------------------------------------------------------
     // Conversations
     // ------------------------------------------------------------------
-    @Query("SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC")
+    @Query(
+        "SELECT * FROM conversations ORDER BY isPinned DESC, " +
+            "MAX(COALESCE(lastMessageAt, 0), draftUpdatedAt, updatedAt) DESC"
+    )
     fun observeConversations(): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE id = :conversationId LIMIT 1")
@@ -52,6 +61,9 @@ interface ChatDao {
 
     @Query("UPDATE conversations SET lastMessagePreview = :preview WHERE id = :conversationId")
     suspend fun updateConversationPreviewText(conversationId: String, preview: String?)
+
+    @Query("UPDATE conversations SET draftText = :draftText, draftUpdatedAt = :draftUpdatedAt WHERE id = :conversationId")
+    suspend fun updateDraft(conversationId: String, draftText: String, draftUpdatedAt: Long)
 
     @Query("DELETE FROM conversations WHERE id = :conversationId")
     suspend fun deleteConversation(conversationId: String)
@@ -131,6 +143,9 @@ interface ChatDao {
     @Query("UPDATE messages SET deletedOnServer = 1, text = NULL, attachmentJson = NULL WHERE serverId = :serverId OR id = :serverId")
     suspend fun markDeletedOnServer(serverId: String)
 
+    @Query("UPDATE messages SET cardJson = :cardJson WHERE serverId = :serverId OR id = :serverId")
+    suspend fun updateMessageCardJson(serverId: String, cardJson: String)
+
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt DESC, id DESC LIMIT 1")
     suspend fun getLatestMessage(conversationId: String): MessageEntity?
 
@@ -151,6 +166,21 @@ interface ChatDao {
             "ORDER BY createdAt DESC, serverId DESC LIMIT 1"
     )
     suspend fun getMaxMessageCursor(conversationId: String): MessageCursor?
+
+    @Query(
+        "SELECT createdAt, serverId AS id FROM messages " +
+            "WHERE conversationId = :conversationId " +
+            "AND sendStatus = 'SENT' AND serverId IS NOT NULL " +
+            "ORDER BY createdAt ASC, serverId ASC LIMIT 1"
+    )
+    suspend fun getMinMessageCursor(conversationId: String): MessageCursor?
+
+    @Query(
+        "SELECT COUNT(*) FROM messages " +
+            "WHERE conversationId = :conversationId " +
+            "AND sendStatus = 'SENT' AND serverId IS NOT NULL"
+    )
+    suspend fun countSyncedMessages(conversationId: String): Int
 
     @Query(
         "SELECT * FROM messages WHERE conversationId = :conversationId " +

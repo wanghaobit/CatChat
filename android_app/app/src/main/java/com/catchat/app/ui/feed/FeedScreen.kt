@@ -35,7 +35,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,6 +83,7 @@ import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.extractHashtags
 import com.catchat.app.ui.common.formatRelativeTime
+import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.common.parseAttachments
 import com.catchat.app.ui.common.parseFeedFilter
 import com.catchat.app.ui.common.parseTags
@@ -91,10 +95,14 @@ import kotlinx.coroutines.launch
 fun FeedScreen(
     container: AppContainer,
     onOpenPost: (String) -> Unit,
-    onComposePost: () -> Unit
+    onComposePost: () -> Unit,
+    onOpenNotifications: () -> Unit = {},
+    onOpenProfile: (String, String) -> Unit = { _, _ -> }
 ) {
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
+    val unreadNotifications by container.feedRepository
+        .unreadNotificationCount.collectAsState(initial = 0)
     val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
     val users by container.chatRepository.users.collectAsState(initial = emptyList())
     val botMap = remember(bots) { bots.associateBy { it.id } }
@@ -195,6 +203,26 @@ fun FeedScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onOpenNotifications) {
+                        BadgedBox(
+                            badge = {
+                                if (unreadNotifications > 0) {
+                                    Badge {
+                                        Text(
+                                            formatUnreadCount(
+                                                unreadNotifications
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Notifications,
+                                contentDescription = "互动通知"
+                            )
+                        }
+                    }
                     IconButton(onClick = onComposePost) {
                         Icon(
                             imageVector = Icons.Filled.Add,
@@ -363,6 +391,12 @@ fun FeedScreen(
                                     ?: post.authorAvatarUrl,
                                 authorOnline = liveBot?.online ?: liveUser?.online ?: false,
                                 onOpenDetail = { onOpenPost(post.id) },
+                                onOpenAuthorProfile = {
+                                    onOpenProfile(
+                                        post.authorType,
+                                        post.authorId
+                                    )
+                                },
                                 onTagClick = { tag -> searchText = "#$tag" },
                                 onToggleLike = {
                                     scope.launch {
@@ -420,6 +454,7 @@ private fun FeedPostCard(
     avatarUrl: String?,
     authorOnline: Boolean,
     onOpenDetail: () -> Unit,
+    onOpenAuthorProfile: () -> Unit,
     onTagClick: (String) -> Unit,
     onToggleLike: () -> Unit,
     onOpenImage: (Attachment) -> Unit
@@ -475,12 +510,18 @@ private fun FeedPostCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                UserAvatar(
-                    url = avatarUrl,
-                    displayName = displayName,
-                    size = 42.dp,
-                    online = authorOnline
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onOpenAuthorProfile() }
+                ) {
+                    UserAvatar(
+                        url = avatarUrl,
+                        displayName = displayName,
+                        size = 42.dp,
+                        online = authorOnline
+                    )
+                }
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -488,7 +529,10 @@ private fun FeedPostCard(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                            onOpenAuthorProfile()
+                        }
                     )
                     Spacer(Modifier.height(1.dp))
                     Text(

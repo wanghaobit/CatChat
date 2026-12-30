@@ -16,7 +16,9 @@ data class ConversationEntity(
     val lastMessageAt: Long? = null,
     val membersJson: String = "[]",
     val settingsJson: String = "{}",
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val draftText: String = "",
+    val draftUpdatedAt: Long = 0L
 )
 
 @Entity(
@@ -45,7 +47,8 @@ data class MessageEntity(
     val sendStatus: String = "SENT",
     val hiddenLocally: Boolean = false,
     val deletedOnServer: Boolean = false,
-    val createdAt: Long = 0L
+    val createdAt: Long = 0L,
+    val cardJson: String? = null
 )
 
 @Entity(tableName = "bots")
@@ -56,7 +59,10 @@ data class BotEntity(
     val bio: String = "",
     val enabled: Boolean = true,
     val online: Boolean = false,
-    val avatarUrl: String? = null
+    val avatarUrl: String? = null,
+    val statusEmoji: String = "",
+    val statusText: String = "",
+    val statusUpdatedAt: Long? = null
 )
 
 @Entity(tableName = "users")

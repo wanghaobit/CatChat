@@ -4,8 +4,27 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import java.io.File
 import java.io.IOException
+
+val MIGRATION_1_2_SQL: List<String> = listOf(
+    "ALTER TABLE conversations ADD COLUMN draftText TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE conversations ADD COLUMN draftUpdatedAt INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE messages ADD COLUMN cardJson TEXT",
+    "ALTER TABLE bots ADD COLUMN statusEmoji TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE bots ADD COLUMN statusText TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE bots ADD COLUMN statusUpdatedAt INTEGER"
+)
+
+val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (statement in MIGRATION_1_2_SQL) {
+            db.execSQL(statement)
+        }
+    }
+}
 
 @Database(
     entities = [
@@ -16,7 +35,7 @@ import java.io.IOException
         FeedPostEntity::class,
         FeedReplyEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class CatChatDatabase : RoomDatabase() {
@@ -27,19 +46,30 @@ abstract class CatChatDatabase : RoomDatabase() {
         const val DB_NAME = "catchat.db"
         const val LEGACY_DB_NAME = "clawchat_v2.db"
 
+        val MIGRATION_1_2: Migration = com.catchat.app.data.local.MIGRATION_1_2
+        val MIGRATION_1_2_SQL: List<String> =
+            com.catchat.app.data.local.MIGRATION_1_2_SQL
+
         @Volatile
         private var INSTANCE: CatChatDatabase? = null
+
+        private fun buildDatabase(
+            context: Context,
+            name: String
+        ): CatChatDatabase = Room.databaseBuilder(
+            context,
+            CatChatDatabase::class.java,
+            name
+        )
+            .addMigrations(com.catchat.app.data.local.MIGRATION_1_2)
+            .build()
 
         fun getInstance(context: Context): CatChatDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: run {
                     val appContext = context.applicationContext
                     migrateLegacyDatabaseIfNeeded(appContext)
-                    Room.databaseBuilder(
-                        appContext,
-                        CatChatDatabase::class.java,
-                        DB_NAME
-                    ).build().also { INSTANCE = it }
+                    buildDatabase(appContext, DB_NAME).also { INSTANCE = it }
                 }
             }
         }
@@ -50,11 +80,7 @@ abstract class CatChatDatabase : RoomDatabase() {
             if (name == DB_NAME) {
                 migrateLegacyDatabaseIfNeeded(appContext)
             }
-            return Room.databaseBuilder(
-                appContext,
-                CatChatDatabase::class.java,
-                name
-            ).build()
+            return buildDatabase(appContext, name)
         }
 
         private fun migrateLegacyDatabaseIfNeeded(context: Context) {

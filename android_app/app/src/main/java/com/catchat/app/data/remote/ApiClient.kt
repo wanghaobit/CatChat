@@ -371,6 +371,20 @@ class ApiClient(
         )
     )
 
+    suspend fun postCardAction(
+        messageId: String,
+        request: CardActionRequest
+    ): CardActionResponse {
+        val payload = AppJson.encodeToString(request)
+        return decode(
+            requestText(
+                "POST",
+                "/api/messages/$messageId/card-action",
+                body = jsonBody(payload)
+            )
+        )
+    }
+
     // ------------------------------------------------------------------
     // Uploads / media
     // ------------------------------------------------------------------
@@ -417,7 +431,9 @@ class ApiClient(
         beforeId: String? = null,
         limit: Int? = null,
         tag: String? = null,
-        q: String? = null
+        q: String? = null,
+        authorType: String? = null,
+        authorId: String? = null
     ): FeedPostsEnvelope = decode(
         requestText(
             "GET",
@@ -427,9 +443,73 @@ class ApiClient(
                 "beforeId" to beforeId,
                 "limit" to limit?.toString(),
                 "tag" to tag,
-                "q" to q
+                "q" to q,
+                "authorType" to authorType,
+                "authorId" to authorId
             )
         )
+    )
+
+    suspend fun getFeedNotifications(
+        limit: Int? = null,
+        before: Long? = null,
+        beforeId: String? = null
+    ): FeedNotificationsResponse = decode(
+        requestText(
+            "GET",
+            "/api/feed/notifications",
+            query = mapOf(
+                "limit" to limit?.toString(),
+                "before" to before?.toString(),
+                "beforeId" to beforeId
+            )
+        )
+    )
+
+    suspend fun getFeedUnreadCount(): UnreadCountResponse =
+        decode(
+            requestText(
+                "GET",
+                "/api/feed/notifications/unread-count"
+            )
+        )
+
+    suspend fun markFeedNotificationsRead(
+        all: Boolean = false,
+        ids: List<String> = emptyList()
+    ): UnreadCountResponse = markFeedNotificationsRead(
+        MarkReadRequest(all = all, ids = ids)
+    )
+
+    suspend fun markFeedNotificationsRead(
+        request: MarkReadRequest
+    ): UnreadCountResponse {
+        val payload = AppJson.encodeToString(request)
+        return decode(
+            requestText(
+                "POST",
+                "/api/feed/notifications/mark-read",
+                body = jsonBody(payload)
+            )
+        )
+    }
+
+    suspend fun getSlashCommands(
+        conversationId: String,
+        botId: String? = null
+    ): SlashCommandsResponse = decode(
+        requestText(
+            "GET",
+            "/api/conversations/$conversationId/slash-commands",
+            query = mapOf("botId" to botId)
+        )
+    )
+
+    suspend fun getProfile(
+        actorType: String,
+        actorId: String
+    ): ProfileResponse = decode(
+        requestText("GET", "/api/profiles/$actorType/$actorId")
     )
 
     suspend fun createFeedPost(request: CreateFeedPostRequest): FeedPost {

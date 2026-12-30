@@ -68,8 +68,10 @@ import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.contacts.ContactsScreen
 import com.catchat.app.ui.feed.ComposePostScreen
 import com.catchat.app.ui.feed.FeedDetailScreen
+import com.catchat.app.ui.feed.FeedNotificationsScreen
 import com.catchat.app.ui.feed.FeedScreen
 import com.catchat.app.ui.login.LoginScreen
+import com.catchat.app.ui.profile.ProfileScreen
 import com.catchat.app.ui.profile.UserSettingsDrawer
 import com.catchat.app.ui.room.ChatRoomScreen
 import com.catchat.app.ui.room.ChatSearchScreen
@@ -89,12 +91,17 @@ private object Routes {
     const val ADMIN_BOT = "adminBot/{botId}"
     const val ADMIN_GLOBAL_LLM = "adminGlobalLlm"
     const val HIGHLIGHT_MESSAGE_ID = "highlightMessageId"
+    const val HIGHLIGHT_REPLY_ID = "highlightReplyId"
+    const val PROFILE = "profile/{actorType}/{actorId}"
+    const val FEED_NOTIFICATIONS = "feedNotifications"
 
     fun room(conversationId: String): String = "room/$conversationId"
     fun chatSearch(conversationId: String): String = "chatSearch/$conversationId"
     fun groupManage(conversationId: String): String = "groupManage/$conversationId"
     fun feedDetail(postId: String): String = "feedDetail/$postId"
     fun adminBot(botId: String): String = "adminBot/$botId"
+    fun profile(actorType: String, actorId: String): String =
+        "profile/$actorType/$actorId"
 }
 
 class MainActivity : ComponentActivity() {
@@ -183,6 +190,7 @@ private fun MainShell(
         container.feedRepository.start()
         runCatching { container.chatRepository.syncAll() }
         runCatching { container.feedRepository.refreshFeed() }
+        runCatching { container.feedRepository.refreshUnreadCount() }
         runCatching { container.authRepository.refreshMe() }
     }
 
@@ -351,6 +359,14 @@ private fun MainShell(
                         },
                         onComposePost = {
                             navController.navigate(Routes.COMPOSE_POST)
+                        },
+                        onOpenNotifications = {
+                            navController.navigate(Routes.FEED_NOTIFICATIONS)
+                        },
+                        onOpenProfile = { actorType, actorId ->
+                            navController.navigate(
+                                Routes.profile(actorType, actorId)
+                            )
                         }
                     )
                 }
@@ -363,8 +379,62 @@ private fun MainShell(
                         },
                         onOpenAdminBot = { botId ->
                             navController.navigate(Routes.adminBot(botId))
+                        },
+                        onOpenProfile = { actorType, actorId ->
+                            navController.navigate(
+                                Routes.profile(actorType, actorId)
+                            )
                         }
                     )
+                }
+                composable(Routes.FEED_NOTIFICATIONS) {
+                    FeedNotificationsScreen(
+                        container = container,
+                        onBack = { navController.popBackStack() },
+                        onOpenPost = { postId, replyId ->
+                            navController.navigate(Routes.feedDetail(postId))
+                            if (!replyId.isNullOrBlank()) {
+                                navController.currentBackStackEntry
+                                    ?.savedStateHandle
+                                    ?.set(Routes.HIGHLIGHT_REPLY_ID, replyId)
+                            }
+                        }
+                    )
+                }
+                composable(
+                    route = Routes.PROFILE,
+                    arguments = listOf(
+                        navArgument("actorType") { type = NavType.StringType },
+                        navArgument("actorId") { type = NavType.StringType }
+                    )
+                ) { entry ->
+                    val actorType = entry.arguments
+                        ?.getString("actorType")
+                        .orEmpty()
+                    val actorId = entry.arguments
+                        ?.getString("actorId")
+                        .orEmpty()
+                    if (actorType.isNotEmpty() && actorId.isNotEmpty()) {
+                        ProfileScreen(
+                            container = container,
+                            actorType = actorType,
+                            actorId = actorId,
+                            onBack = { navController.popBackStack() },
+                            onOpenChat = { conversationId ->
+                                navController.navigate(
+                                    Routes.room(conversationId)
+                                )
+                            },
+                            onOpenAdminBot = { botId ->
+                                navController.navigate(Routes.adminBot(botId))
+                            },
+                            onOpenPost = { postId ->
+                                navController.navigate(
+                                    Routes.feedDetail(postId)
+                                )
+                            }
+                        )
+                    }
                 }
                 composable(
                     route = Routes.ROOM,
@@ -392,6 +462,11 @@ private fun MainShell(
                             highlightMessageId = highlightMessageId,
                             onHighlightConsumed = {
                                 entry.savedStateHandle[Routes.HIGHLIGHT_MESSAGE_ID] = null
+                            },
+                            onOpenProfile = { actorType, actorId ->
+                                navController.navigate(
+                                    Routes.profile(actorType, actorId)
+                                )
                             }
                         )
                     }
@@ -450,10 +525,22 @@ private fun MainShell(
                 ) { entry ->
                     val postId = entry.arguments?.getString("postId").orEmpty()
                     if (postId.isNotEmpty()) {
+                        val highlightReplyId by entry.savedStateHandle
+                            .getStateFlow<String?>(
+                                Routes.HIGHLIGHT_REPLY_ID,
+                                null
+                            )
+                            .collectAsState()
                         FeedDetailScreen(
                             container = container,
                             postId = postId,
-                            onBack = { navController.popBackStack() }
+                            onBack = { navController.popBackStack() },
+                            highlightReplyId = highlightReplyId,
+                            onOpenProfile = { actorType, actorId ->
+                                navController.navigate(
+                                    Routes.profile(actorType, actorId)
+                                )
+                            }
                         )
                     }
                 }

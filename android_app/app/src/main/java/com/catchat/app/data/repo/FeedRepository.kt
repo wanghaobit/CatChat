@@ -7,10 +7,11 @@ import com.catchat.app.data.remote.ApiClient
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.CreateFeedPostRequest
 import com.catchat.app.data.remote.CreateFeedReplyRequest
+import com.catchat.app.data.remote.FeedNotificationsResponse
 import com.catchat.app.data.remote.FeedPost
 import com.catchat.app.data.remote.FeedReply
 import com.catchat.app.data.remote.RealtimeClient
-import com.catchat.app.data.remote.SessionPrefs
+import com.catchat.app.data.remote.SessionStore
 import com.catchat.app.data.remote.WsEvent
 import com.catchat.app.data.remote.guessMimeType
 import java.io.File
@@ -20,13 +21,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 
 class FeedRepository(
     private val feedDao: FeedDao,
     private val apiClient: ApiClient,
-    private val prefs: SessionPrefs,
+    private val prefs: SessionStore,
     private val realtimeClient: RealtimeClient,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val cacheDir: File? = null
@@ -39,6 +43,10 @@ class FeedRepository(
      */
     private val locallyDeletedReplyIds: MutableSet<String> =
         Collections.synchronizedSet(mutableSetOf())
+
+    private val _unreadNotificationCount = MutableStateFlow(0)
+    val unreadNotificationCount: StateFlow<Int> =
+        _unreadNotificationCount.asStateFlow()
 
     val feedPosts: Flow<List<FeedPostEntity>> = feedDao.observeFeedPosts()
 
@@ -58,6 +66,7 @@ class FeedRepository(
     /** Clears account-scoped in-memory state when logging out or switching accounts. */
     fun resetInMemoryState() {
         locallyDeletedReplyIds.clear()
+        _unreadNotificationCount.value = 0
     }
 
     fun start() {
@@ -66,6 +75,44 @@ class FeedRepository(
         scope.launch {
             realtimeClient.events.collect { event -> handleRealtimeEvent(event) }
         }
+        scope.launch {
+            runCatching { refreshUnreadCount() }
+        }
+    }
+
+    suspend fun refreshUnreadCount() {
+        runCatching { apiClient.getFeedUnreadCount().unreadCount }
+            .onSuccess { _unreadNotificationCount.value = it.coerceAtLeast(0) }
+    }
+
+    suspend fun loadFeedNotifications(
+        limit: Int = 30,
+        before: Long? = null,
+        beforeId: String? = null
+    ): FeedNotificationsResponse? = try {
+        val response = apiClient.getFeedNotifications(
+            limit = limit,
+            before = before,
+            beforeId = beforeId
+        )
+        _unreadNotificationCount.value = response.unreadCount.coerceAtLeast(0)
+        response
+    } catch (_: Exception) {
+        null
+    }
+
+    suspend fun markFeedNotificationsRead(
+        all: Boolean = false,
+        ids: List<String> = emptyList()
+    ): Boolean = try {
+        val response = apiClient.markFeedNotificationsRead(
+            all = all,
+            ids = ids
+        )
+        _unreadNotificationCount.value = response.unreadCount.coerceAtLeast(0)
+        true
+    } catch (_: Exception) {
+        false
     }
 
     private fun postToEntity(post: FeedPost): FeedPostEntity = FeedPostEntity(
@@ -133,6 +180,15 @@ class FeedRepository(
                     feedDao.updateLikeCount(postId, count)
                 }
             }
+            "feed.notification.created" -> {
+                val unread = event.unreadCount
+                if (unread != null) {
+                    _unreadNotificationCount.value = unread.coerceAtLeast(0)
+                } else {
+                    _unreadNotificationCount.value =
+                        (_unreadNotificationCount.value + 1).coerceAtLeast(0)
+                }
+            }
             "feed.item.deleted" -> {
                 val postId = event.postId
                 when (event.itemType) {
@@ -169,7 +225,9 @@ class FeedRepository(
         limit: Int = 20,
         tag: String? = null,
         query: String? = null,
-        beforeId: String? = null
+        beforeId: String? = null,
+        authorType: String? = null,
+        authorId: String? = null
     ): Boolean {
         return try {
             val response = apiClient.getFeedPosts(
@@ -177,7 +235,9 @@ class FeedRepository(
                 beforeId = beforeId,
                 limit = limit,
                 tag = tag,
-                q = query
+                q = query,
+                authorType = authorType,
+                authorId = authorId
             )
             feedDao.upsertPosts(response.posts.map { postToEntity(it) })
             response.hasMore
@@ -224,7 +284,9 @@ class FeedRepository(
     suspend fun createFeedPost(
         content: String,
         tags: List<String> = emptyList(),
-        imagePaths: List<String> = emptyList()
+        imagePaths: List<String> = emptyList(),
+        mentionedBotIds: List<String> = emptyList(),
+        mentionedUserIds: List<String> = emptyList()
     ): FeedPostEntity? {
         return try {
             val uploadIds = mutableListOf<String>()
@@ -243,7 +305,9 @@ class FeedRepository(
                 CreateFeedPostRequest(
                     content = content,
                     tags = tags,
-                    uploadIds = uploadIds
+                    uploadIds = uploadIds,
+                    mentionedBotIds = mentionedBotIds,
+                    mentionedUserIds = mentionedUserIds
                 )
             )
             val entity = postToEntity(post)
@@ -254,6 +318,20 @@ class FeedRepository(
             null
         }
     }
+
+    suspend fun createPost(
+        content: String,
+        tags: List<String> = emptyList(),
+        imagePaths: List<String> = emptyList(),
+        mentionedBotIds: List<String> = emptyList(),
+        mentionedUserIds: List<String> = emptyList()
+    ): FeedPostEntity? = createFeedPost(
+        content = content,
+        tags = tags,
+        imagePaths = imagePaths,
+        mentionedBotIds = mentionedBotIds,
+        mentionedUserIds = mentionedUserIds
+    )
 
     /** Deletes temporary copies created for this post in `cacheDir/outgoing/`. */
     private fun cleanupOutgoingImages(paths: List<String>) {
@@ -298,14 +376,18 @@ class FeedRepository(
     suspend fun addReply(
         postId: String,
         content: String,
-        parentReplyId: String? = null
+        parentReplyId: String? = null,
+        mentionedBotIds: List<String> = emptyList(),
+        mentionedUserIds: List<String> = emptyList()
     ): FeedReplyEntity? {
         return try {
             val reply = apiClient.createFeedReply(
                 postId,
                 CreateFeedReplyRequest(
                     content = content,
-                    parentReplyId = parentReplyId
+                    parentReplyId = parentReplyId,
+                    mentionedBotIds = mentionedBotIds,
+                    mentionedUserIds = mentionedUserIds
                 )
             )
             val entity = replyToEntity(reply)

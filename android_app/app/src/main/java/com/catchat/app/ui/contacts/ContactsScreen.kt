@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
 import com.catchat.app.data.remote.UserProfile
 import com.catchat.app.data.repo.MediaFileNames
+import com.catchat.app.ui.common.BotStatusPill
 import com.catchat.app.ui.common.FriendItem
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.buildFriendItems
@@ -70,6 +71,7 @@ fun ContactsScreen(
     container: AppContainer,
     onOpenChat: (String) -> Unit,
     onOpenAdminBot: (String) -> Unit = {},
+    onOpenProfile: (String, String) -> Unit = { _, _ -> },
     currentUser: UserProfile? = null
 ) {
     val context = LocalContext.current
@@ -250,6 +252,9 @@ fun ContactsScreen(
                             opening = openingFriendKey == friendKey(friend),
                             updatingAvatar = updatingBotAvatarId == friend.id,
                             onClick = { openDirectChat(friend) },
+                            onOpenProfile = {
+                                onOpenProfile(friend.type, friend.id)
+                            },
                             onEditBot = { onOpenAdminBot(friend.id) },
                             onPickAvatar = {
                                 if (
@@ -281,6 +286,7 @@ private fun ContactFriendRow(
     opening: Boolean,
     updatingAvatar: Boolean,
     onClick: () -> Unit,
+    onOpenProfile: () -> Unit,
     onEditBot: () -> Unit,
     onPickAvatar: () -> Unit
 ) {
@@ -298,7 +304,12 @@ private fun ContactFriendRow(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { onOpenProfile() }
+            ) {
                 UserAvatar(
                     url = friend.avatarUrl,
                     displayName = friend.displayName,
@@ -323,13 +334,23 @@ private fun ContactFriendRow(
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = friend.displayName,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = friend.displayName,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (friend.type == "bot") {
+                        Spacer(Modifier.width(6.dp))
+                        BotStatusPill(
+                            emoji = friend.statusEmoji,
+                            text = friend.statusText
+                        )
+                    }
+                }
                 val signature = friend.bio.trim()
                 if (signature.isNotEmpty()) {
                     Spacer(Modifier.size(2.dp))

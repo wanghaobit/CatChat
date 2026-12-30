@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -27,9 +28,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.Button
@@ -47,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,11 +67,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
 import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.appendHashtag
+import com.catchat.app.ui.common.applyMentionSelection
+import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.copyUriToTempImageFile
 import com.catchat.app.ui.common.deleteOutgoingTempFile
 import com.catchat.app.ui.common.extractHashtags
+import com.catchat.app.ui.common.friendKey
+import com.catchat.app.ui.common.resolveMentionedIds
+import com.catchat.app.ui.common.shouldOpenMentionPicker
 import com.catchat.app.ui.common.showToast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -82,11 +93,20 @@ fun ComposePostScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
+    val users by container.chatRepository.users.collectAsState(initial = emptyList())
+    val currentUserId = remember { container.prefs.currentUser()?.id }
+    val mentionCandidates = remember(bots, users, currentUserId) {
+        buildFriendItems(bots, users, currentUserId)
+    }
     var content by remember { mutableStateOf("") }
     var topicInput by remember { mutableStateOf("") }
     var imagePaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var copyingImages by remember { mutableStateOf(false) }
     var publishing by remember { mutableStateOf(false) }
+    var showMentionPicker by remember { mutableStateOf(false) }
+    var mentionedBotIds by remember { mutableStateOf(setOf<String>()) }
+    var mentionedUserIds by remember { mutableStateOf(setOf<String>()) }
     val parsedTags = remember(content) { extractHashtags(content) }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
@@ -120,14 +140,25 @@ fun ComposePostScreen(
             return
         }
         publishing = true
+        val mentions = resolveMentionedIds(
+            text = text,
+            candidates = mentionCandidates,
+            pickedBotIds = mentionedBotIds,
+            pickedUserIds = mentionedUserIds
+        )
         scope.launch {
             val post = container.feedRepository.createFeedPost(
                 content = text,
                 tags = extractHashtags(text),
-                imagePaths = imagePaths
+                imagePaths = imagePaths,
+                mentionedBotIds = mentions.botIds,
+                mentionedUserIds = mentions.userIds
             )
             publishing = false
             if (post != null) {
+                mentionedBotIds = emptySet()
+                mentionedUserIds = emptySet()
+                showMentionPicker = false
                 showToast(context, "发布成功")
                 onPublished()
             } else {
@@ -203,7 +234,14 @@ fun ComposePostScreen(
                 Column(modifier = Modifier.padding(12.dp)) {
                     OutlinedTextField(
                         value = content,
-                        onValueChange = { content = it },
+                        onValueChange = { newValue ->
+                            val opensMention = shouldOpenMentionPicker(
+                                content,
+                                newValue
+                            )
+                            content = newValue
+                            if (opensMention) showMentionPicker = true
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = { Text("分享此刻的想法… 可以用 #话题 标记") },
                         minLines = 5,
@@ -211,6 +249,94 @@ fun ComposePostScreen(
                         shape = RoundedCornerShape(12.dp),
                         enabled = !publishing
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            onClick = {
+                                showMentionPicker = !showMentionPicker
+                            },
+                            enabled = !publishing
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AlternateEmail,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("@ 提及好友或 Bot")
+                        }
+                        Spacer(Modifier.weight(1f))
+                        val mentionCount =
+                            mentionedBotIds.size + mentionedUserIds.size
+                        if (mentionCount > 0) {
+                            Text(
+                                text = "已选 $mentionCount 人",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    if (showMentionPicker) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                                .copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            ) {
+                                Text(
+                                    text = "选择要 @ 的好友或 Bot",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(
+                                        horizontal = 4.dp,
+                                        vertical = 6.dp
+                                    )
+                                )
+                                if (mentionCandidates.isEmpty()) {
+                                    Text(
+                                        text = "还没有可提及的好友",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                } else {
+                                    LazyColumn(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 220.dp)
+                                    ) {
+                                        items(
+                                            items = mentionCandidates,
+                                            key = { friendKey(it) }
+                                        ) { friend ->
+                                            FriendRow(
+                                                friend = friend,
+                                                onClick = {
+                                                    content = applyMentionSelection(
+                                                        content,
+                                                        friend.displayName
+                                                    )
+                                                    if (friend.type == "bot") {
+                                                        mentionedBotIds =
+                                                            mentionedBotIds + friend.id
+                                                    } else {
+                                                        mentionedUserIds =
+                                                            mentionedUserIds + friend.id
+                                                    }
+                                                    showMentionPicker = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (parsedTags.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
