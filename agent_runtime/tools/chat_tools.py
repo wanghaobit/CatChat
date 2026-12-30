@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
+import time
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -17,6 +19,17 @@ from ..channels.base import (
 )
 from ..think_scrubber import scrub_outbound_text
 from .filesystem import resolve_workspace_file
+
+
+class _CardInputError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class _CardLeakError(Exception):
+    pass
 
 
 def _maybe_adapter_result_error(result: Any) -> dict[str, Any] | None:
@@ -331,6 +344,52 @@ class ChatTools:
             if accepts:
                 kwargs["is_autonomous"] = is_autonomous
         result = adapter.send_text(channel_id, text, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    @staticmethod
+    async def _adapter_send_card(
+        adapter: Any,
+        channel_id: str,
+        card: dict[str, Any],
+        *,
+        text: str,
+        reply_to_id: str | None,
+        client_nonce: str,
+        is_autonomous: bool | None,
+    ) -> Any:
+        sender = getattr(adapter, "send_card", None)
+        if not callable(sender):
+            raise NotImplementedError("adapter does not support send_card")
+        kwargs: dict[str, Any] = {
+            "text": text,
+            "reply_to_id": reply_to_id,
+            "client_nonce": client_nonce,
+        }
+        if is_autonomous is not None:
+            try:
+                signature = inspect.signature(sender)
+                accepts = (
+                    "is_autonomous" in signature.parameters
+                    or any(
+                        param.kind == inspect.Parameter.VAR_KEYWORD
+                        for param in signature.parameters.values()
+                    )
+                )
+            except (TypeError, ValueError):
+                accepts = True
+            if accepts:
+                kwargs["is_autonomous"] = is_autonomous
+        try:
+            result = sender(channel_id, card, **kwargs)
+        except TypeError:
+            result = sender(
+                channel_id,
+                card,
+                text=text,
+                client_nonce=client_nonce,
+            )
         if inspect.isawaitable(result):
             result = await result
         return result
@@ -722,6 +781,667 @@ class ChatTools:
         if resolved_file_path is not None:
             response["file_path"] = resolved_file_path
         return response
+
+    async def send_card(
+        self,
+        card_type: str,
+        title: str,
+        ctx: Any = None,
+        description: str = "",
+        options: Any = None,
+        multi_select: bool = False,
+        items: Any = None,
+        columns: Any = None,
+        subtitle: str = "",
+        reply_to_index: int | None = None,
+    ) -> dict[str, Any]:
+        ctx = self._ensure_ctx(ctx, self.actor)
+        stripped_think = False
+        leak_info: dict[str, Any] = {}
+
+        def clean_text(
+            value: Any,
+            field: str,
+            *,
+            required: bool = False,
+            max_len: int | None = None,
+        ) -> str:
+            nonlocal stripped_think
+            raw = "" if value is None else str(value)
+            if not raw.strip():
+                if required:
+                    raise _CardInputError(
+                        "invalid_card", f"{field} 不能为空"
+                    )
+                return ""
+            scrub = scrub_outbound_text(raw)
+            if scrub.stripped_think:
+                stripped_think = True
+            if scrub.clean_text is None:
+                leak_info.update(
+                    {
+                        "field": field,
+                        "reason": scrub.suppressed_reason,
+                        "stripped_think": scrub.stripped_think,
+                    }
+                )
+                raise _CardLeakError()
+            cleaned = scrub.clean_text.strip()
+            if not cleaned and required:
+                raise _CardInputError("invalid_card", f"{field} 不能为空")
+            if max_len is not None and len(cleaned) > max_len:
+                raise _CardInputError(
+                    "invalid_card",
+                    f"{field} 不能超过 {max_len} 个字符",
+                )
+            return cleaned
+
+        def parse_bool(value: Any, default: bool = False) -> bool:
+            if value is None:
+                return default
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"1", "true", "yes", "on"}:
+                    return True
+                if lowered in {"0", "false", "no", "off", ""}:
+                    return False
+                raise _CardInputError(
+                    "invalid_card", f"无效的布尔值：{value}"
+                )
+            return bool(value)
+
+        try:
+            type_name = str(card_type or "").strip().lower()
+            if type_name not in {"poll", "checklist", "comparison"}:
+                raise _CardInputError(
+                    "invalid_card_type",
+                    "card_type 只能是 poll / checklist / comparison",
+                )
+            clean_title = clean_text(
+                title, "title", required=True, max_len=40
+            )
+            clean_description = clean_text(
+                description, "description", max_len=100
+            )
+            if type_name == "poll":
+                if not isinstance(options, (list, tuple)):
+                    raise _CardInputError(
+                        "invalid_card", "poll 必须提供 options 数组"
+                    )
+                if not 2 <= len(options) <= 6:
+                    raise _CardInputError(
+                        "invalid_card",
+                        "poll 的 options 数量必须在 2–6 项之间",
+                    )
+                used_ids: set[str] = set()
+                parsed_options: list[dict[str, str]] = []
+                for index, option in enumerate(options):
+                    raw_id: Any = None
+                    if isinstance(option, str):
+                        raw_label: Any = option
+                    elif isinstance(option, Mapping):
+                        raw_id = option.get("id")
+                        if raw_id is None:
+                            raw_label = option.get("label")
+                            if raw_label is None:
+                                raw_label = option.get("text")
+                        else:
+                            raw_label = option.get("label")
+                            if raw_label is None:
+                                raw_label = option.get("text")
+                    else:
+                        raise _CardInputError(
+                            "invalid_card",
+                            f"options[{index}] 格式无效",
+                        )
+                    label = clean_text(
+                        raw_label,
+                        f"options[{index}].label",
+                        required=True,
+                    )
+                    option_id = (
+                        str(raw_id).strip()
+                        if raw_id is not None
+                        else ""
+                    )
+                    if option_id:
+                        if option_id in used_ids:
+                            raise _CardInputError(
+                                "invalid_card",
+                                f"options 的 id 不能重复：{option_id}",
+                            )
+                        used_ids.add(option_id)
+                    else:
+                        suffix = index + 1
+                        option_id = f"opt_{suffix}"
+                        while option_id in used_ids:
+                            suffix += 1
+                            option_id = f"opt_{suffix}"
+                        used_ids.add(option_id)
+                    parsed_options.append(
+                        {"id": option_id, "label": label}
+                    )
+                card_payload: dict[str, Any] = {
+                    "cardType": "poll",
+                    "title": clean_title,
+                    "description": clean_description,
+                    "multiSelect": parse_bool(
+                        multi_select, default=False
+                    ),
+                    "options": parsed_options,
+                }
+                summary = f"[投票] {clean_title}"
+            elif type_name == "checklist":
+                if not isinstance(items, (list, tuple)):
+                    raise _CardInputError(
+                        "invalid_card", "checklist 必须提供 items 数组"
+                    )
+                if not 2 <= len(items) <= 12:
+                    raise _CardInputError(
+                        "invalid_card",
+                        "checklist 的 items 数量必须在 2–12 项之间",
+                    )
+                used_item_ids: set[str] = set()
+                parsed_items: list[dict[str, Any]] = []
+                for index, item in enumerate(items):
+                    raw_id: Any = None
+                    checked_value: Any = False
+                    if isinstance(item, str):
+                        raw_text: Any = item
+                    elif isinstance(item, Mapping):
+                        raw_id = item.get("id")
+                        raw_text = item.get("text")
+                        if raw_text is None:
+                            raw_text = item.get("label")
+                        checked_value = item.get("checked", False)
+                    else:
+                        raise _CardInputError(
+                            "invalid_card",
+                            f"items[{index}] 格式无效",
+                        )
+                    text_value = clean_text(
+                        raw_text,
+                        f"items[{index}].text",
+                        required=True,
+                    )
+                    item_id = (
+                        str(raw_id).strip()
+                        if raw_id is not None
+                        else ""
+                    )
+                    if item_id:
+                        if item_id in used_item_ids:
+                            raise _CardInputError(
+                                "invalid_card",
+                                f"items 的 id 不能重复：{item_id}",
+                            )
+                        used_item_ids.add(item_id)
+                    else:
+                        suffix = index + 1
+                        item_id = f"item_{suffix}"
+                        while item_id in used_item_ids:
+                            suffix += 1
+                            item_id = f"item_{suffix}"
+                        used_item_ids.add(item_id)
+                    parsed_items.append(
+                        {
+                            "id": item_id,
+                            "text": text_value,
+                            "checked": parse_bool(
+                                checked_value, default=False
+                            ),
+                        }
+                    )
+                card_payload = {
+                    "cardType": "checklist",
+                    "title": clean_title,
+                    "description": clean_description,
+                    "items": parsed_items,
+                }
+                summary = f"[清单] {clean_title}"
+            else:
+                clean_subtitle = clean_text(
+                    subtitle, "subtitle", max_len=100
+                )
+                if not clean_subtitle:
+                    clean_subtitle = clean_description
+                if not isinstance(columns, (list, tuple)):
+                    raise _CardInputError(
+                        "invalid_card",
+                        "comparison 必须提供 columns 数组",
+                    )
+                if not 2 <= len(columns) <= 4:
+                    raise _CardInputError(
+                        "invalid_card",
+                        "comparison 的 columns 数量必须在 2–4 项之间",
+                    )
+                parsed_columns: list[dict[str, Any]] = []
+                for index, column in enumerate(columns):
+                    if not isinstance(column, Mapping):
+                        raise _CardInputError(
+                            "invalid_card",
+                            f"columns[{index}] 格式无效",
+                        )
+                    name = clean_text(
+                        column.get("name"),
+                        f"columns[{index}].name",
+                        required=True,
+                        max_len=80,
+                    )
+                    badge = clean_text(
+                        column.get("badge"),
+                        f"columns[{index}].badge",
+                    )
+                    raw_highlights = column.get("highlights")
+                    if raw_highlights is None:
+                        raw_highlights = []
+                    if not isinstance(raw_highlights, (list, tuple)):
+                        raise _CardInputError(
+                            "invalid_card",
+                            f"columns[{index}].highlights 必须为数组",
+                        )
+                    if len(raw_highlights) > 12:
+                        raise _CardInputError(
+                            "invalid_card",
+                            f"columns[{index}].highlights 最多 12 项",
+                        )
+                    highlights: list[str] = []
+                    for h_index, highlight in enumerate(
+                        raw_highlights
+                    ):
+                        highlight_text = clean_text(
+                            highlight,
+                            f"columns[{index}].highlights[{h_index}]",
+                        )
+                        if highlight_text:
+                            highlights.append(highlight_text)
+                    parsed_columns.append(
+                        {
+                            "name": name,
+                            "badge": badge,
+                            "highlights": highlights,
+                            "pros": clean_text(
+                                column.get("pros"),
+                                f"columns[{index}].pros",
+                            ),
+                            "cons": clean_text(
+                                column.get("cons"),
+                                f"columns[{index}].cons",
+                            ),
+                            "note": clean_text(
+                                column.get("note"),
+                                f"columns[{index}].note",
+                            ),
+                        }
+                    )
+                card_payload = {
+                    "cardType": "comparison",
+                    "title": clean_title,
+                    "subtitle": clean_subtitle,
+                    "columns": parsed_columns,
+                }
+                summary = f"[对比] {clean_title}"
+        except _CardLeakError:
+            self._audit(
+                "leak_suppressed",
+                ctx,
+                {
+                    "tool": "send_card",
+                    "field": leak_info.get("field"),
+                    "reason": leak_info.get("reason"),
+                    "stripped_think": leak_info.get(
+                        "stripped_think", False
+                    ),
+                },
+            )
+            return {
+                "ok": False,
+                "error": "leak_suppressed",
+                "suppressed_reason": leak_info.get("reason"),
+                "field": leak_info.get("field"),
+            }
+        except _CardInputError as exc:
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": exc.message,
+            }
+
+        reply_to_id: str | None = None
+        if reply_to_index is not None:
+            try:
+                index = int(reply_to_index)
+            except (TypeError, ValueError):
+                index = None
+            if index is not None and ctx is not None:
+                mapping = getattr(ctx, "batch_index_to_msg_id", {}) or {}
+                reply_to_id = mapping.get(index)
+                if reply_to_id is None:
+                    reply_to_id = mapping.get(str(index))  # type: ignore[arg-type]
+            if reply_to_id is not None:
+                reply_to_id = str(reply_to_id)
+        if (
+            not getattr(ctx, "mandatory_reply", False)
+            and is_group_channel(getattr(ctx, "channel_type", None))
+            and getattr(ctx, "freshness_checker", None) is not None
+        ):
+            fresh = await self._call_freshness_checker(
+                ctx.freshness_checker, ctx, summary
+            )
+            if not fresh:
+                return {
+                    "ok": False,
+                    "error": "stale_context",
+                    "message": "话题已经推进，放弃过时卡片",
+                }
+        adapters: list[Any] = []
+        preferred = self._adapter_for(
+            str(getattr(ctx, "channel_type", "")),
+            getattr(ctx, "channel_id", None),
+        )
+        if preferred is not None:
+            adapters.append(preferred)
+        for candidate in self._all_adapters():
+            if candidate not in adapters:
+                adapters.append(candidate)
+        if not adapters:
+            return {
+                "ok": False,
+                "error": "adapter_not_found",
+                "message": f"no adapter for channel {getattr(ctx, 'channel_type', '')}",
+            }
+        nonce = uuid.uuid4().hex
+        adapter = None
+        result: Any = None
+        for candidate in adapters:
+            if not callable(getattr(candidate, "send_card", None)):
+                continue
+            try:
+                candidate_result = await self._adapter_send_card(
+                    candidate,
+                    str(getattr(ctx, "channel_id", "")),
+                    card_payload,
+                    text=summary,
+                    reply_to_id=reply_to_id,
+                    client_nonce=nonce,
+                    is_autonomous=not bool(
+                        getattr(ctx, "mandatory_reply", False)
+                    ),
+                )
+            except NotImplementedError:
+                continue
+            except Exception as exc:  # noqa: BLE001 - tool error returned
+                self._audit(
+                    "error",
+                    ctx,
+                    {"tool": "send_card", "message": str(exc)},
+                )
+                return {
+                    "ok": False,
+                    "error": "send_failed",
+                    "message": str(exc),
+                }
+            adapter = candidate
+            result = candidate_result
+            break
+        if adapter is None:
+            return {
+                "ok": False,
+                "error": "send_card_unsupported",
+                "message": "当前渠道不支持发送交互卡片",
+            }
+        error = _maybe_adapter_result_error(result)
+        if error is not None:
+            self._audit(
+                "error",
+                ctx,
+                {
+                    "tool": "send_card",
+                    "message": json.dumps(
+                        error, ensure_ascii=False
+                    ),
+                },
+            )
+            return error
+        message_id = _extract_message_id(result)
+        ctx.sent_count = int(getattr(ctx, "sent_count", 0) or 0) + 1
+        ctx.last_sent_text = summary
+        self._append_self_sent(
+            self.store,
+            self._bot_id(),
+            self._display_name(),
+            channel_type=str(getattr(ctx, "channel_type", "cli")),
+            channel_id=str(getattr(ctx, "channel_id", "")),
+            channel_label=str(getattr(ctx, "channel_label", "")),
+            content=summary,
+            message_id=message_id,
+            meta={
+                "tool": "send_card",
+                "message_type": "card",
+                "card_type": type_name,
+                "card": card_payload,
+                "client_nonce": nonce,
+                "reply_to_id": reply_to_id,
+                "reply_to_index": reply_to_index,
+            },
+        )
+        return {
+            "ok": True,
+            "sent": True,
+            "card_type": type_name,
+            "title": clean_title,
+            "summary": summary,
+            "text": summary,
+            "card": card_payload,
+            "reply_to_id": reply_to_id,
+            "message_id": message_id,
+            "client_nonce": nonce,
+            "stripped_think": stripped_think,
+        }
+
+    async def update_status(
+        self, emoji: str = "", text: str = "", ctx: Any = None
+    ) -> dict[str, Any]:
+        ctx = self._ensure_ctx(ctx, self.actor)
+        raw_text = "" if text is None else str(text)
+        raw_emoji = "" if emoji is None else str(emoji)
+        stripped_think = False
+        if raw_text.strip():
+            scrub = scrub_outbound_text(raw_text)
+            stripped_think = scrub.stripped_think
+            if scrub.clean_text is None:
+                self._audit(
+                    "leak_suppressed",
+                    ctx,
+                    {
+                        "tool": "update_status",
+                        "reason": scrub.suppressed_reason,
+                        "stripped_think": scrub.stripped_think,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "leak_suppressed",
+                    "suppressed_reason": scrub.suppressed_reason,
+                }
+            status_text = re.sub(
+                r"[\r\n]+", " ", scrub.clean_text
+            ).strip()[:16]
+        else:
+            status_text = ""
+        clearing = not status_text
+        status_emoji = "" if clearing else re.sub(
+            r"[\r\n]+", "", raw_emoji
+        ).strip()
+        if status_emoji:
+            kept: list[str] = []
+            byte_len = 0
+            for char in status_emoji:
+                char_bytes = len(char.encode("utf-8"))
+                if len(kept) >= 4 or byte_len + char_bytes > 8:
+                    break
+                kept.append(char)
+                byte_len += char_bytes
+            status_emoji = "".join(kept)
+
+        store = self.store
+        now_ms = int(time.time() * 1000)
+        cooldown_ms = 15 * 60 * 1000
+        if not clearing and store is not None:
+            raw_last = store.get_state("last_status_update_ts")
+            try:
+                last_ts = int(float(raw_last)) if raw_last not in (None, "") else 0
+            except (TypeError, ValueError):
+                last_ts = 0
+            if last_ts > 0 and 0 <= now_ms - last_ts < cooldown_ms:
+                remaining = max(
+                    1, int((cooldown_ms - (now_ms - last_ts)) / 1000)
+                )
+                self._audit(
+                    "status_op",
+                    ctx,
+                    {
+                        "operation": "update_status",
+                        "emoji": status_emoji,
+                        "text": status_text,
+                        "cleared": False,
+                        "ok": False,
+                        "error": "status_cooldown",
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "status_cooldown",
+                    "message": (
+                        "状态更新太频繁，15 分钟内只能更新一次；"
+                        "清空状态不受冷却限制"
+                    ),
+                    "retryAfterSeconds": remaining,
+                    "cooldownSeconds": 900,
+                }
+
+        adapters: list[Any] = []
+        preferred = self._adapter_for(
+            str(getattr(ctx, "channel_type", "")),
+            getattr(ctx, "channel_id", None),
+        )
+        if preferred is not None:
+            adapters.append(preferred)
+        for candidate in self._all_adapters():
+            if candidate not in adapters:
+                adapters.append(candidate)
+        adapter = None
+        result: Any = None
+        for candidate in adapters:
+            method = getattr(candidate, "update_status", None)
+            if not callable(method):
+                continue
+            try:
+                candidate_result = method(status_emoji, status_text)
+                if inspect.isawaitable(candidate_result):
+                    candidate_result = await candidate_result
+            except NotImplementedError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._audit(
+                    "error",
+                    ctx,
+                    {"tool": "update_status", "message": str(exc)},
+                )
+                return {
+                    "ok": False,
+                    "error": "status_update_failed",
+                    "message": str(exc),
+                }
+            adapter = candidate
+            result = candidate_result
+            break
+        if adapter is None:
+            return {
+                "ok": False,
+                "error": "status_unsupported",
+                "message": "当前渠道不支持更新实时状态",
+            }
+        error = _maybe_adapter_result_error(result)
+        if error is not None:
+            self._audit(
+                "status_op",
+                ctx,
+                {
+                    "operation": "update_status",
+                    "emoji": status_emoji,
+                    "text": status_text,
+                    "cleared": clearing,
+                    "ok": False,
+                    "error": str(error.get("error") or "status_update_failed"),
+                },
+            )
+            return error
+        updated_emoji = status_emoji
+        updated_text = status_text
+        status_updated_at = now_ms if not clearing else None
+        if isinstance(result, Mapping):
+            if result.get("statusEmoji") is not None:
+                updated_emoji = str(result.get("statusEmoji") or "")
+            if result.get("statusText") is not None:
+                updated_text = str(result.get("statusText") or "")
+            if "statusUpdatedAt" in result:
+                status_updated_at = result.get("statusUpdatedAt")
+            bot = result.get("bot")
+            if isinstance(bot, Mapping):
+                if bot.get("statusEmoji") is not None:
+                    updated_emoji = str(bot.get("statusEmoji") or "")
+                if bot.get("statusText") is not None:
+                    updated_text = str(bot.get("statusText") or "")
+                if "statusUpdatedAt" in bot:
+                    status_updated_at = bot.get("statusUpdatedAt")
+        if clearing:
+            updated_emoji = ""
+            updated_text = ""
+            status_updated_at = None
+        if store is not None and not clearing:
+            store.set_state(
+                "last_status_update_ts", str(now_ms)
+            )
+        bot_config = self.bot_config
+        for target in (
+            bot_config,
+            getattr(self.actor, "bot_config", None),
+            self.actor,
+            adapter,
+        ):
+            if target is None:
+                continue
+            try:
+                target.status_emoji = updated_emoji
+                target.status_text = updated_text
+                target.status_updated_at = status_updated_at
+            except Exception:  # noqa: BLE001, S110 - minimal test doubles
+                pass
+        self._audit(
+            "status_op",
+            ctx,
+            {
+                "operation": "update_status",
+                "emoji": updated_emoji,
+                "text": updated_text,
+                "cleared": clearing,
+                "ok": True,
+            },
+        )
+        return {
+            "ok": True,
+            "updated": True,
+            "emoji": updated_emoji,
+            "text": updated_text,
+            "statusEmoji": updated_emoji,
+            "statusText": updated_text,
+            "statusUpdatedAt": status_updated_at,
+            "cleared": clearing,
+            "stripped_think": stripped_think,
+        }
 
     async def update_signature(
         self, signature: str, ctx: Any = None

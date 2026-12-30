@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 import mimetypes
@@ -33,6 +34,87 @@ def _is_loopback_url(base_url: str) -> bool:
     except ValueError:
         return False
     return host in {"127.0.0.1", "localhost", "::1"} or host.startswith("127.")
+
+
+_UNSET = object()
+
+
+def _summarize_card_update(
+    card: Mapping[str, Any], actor: Mapping[str, Any]
+) -> str:
+    actor_name = str(
+        actor.get("displayName")
+        or actor.get("display_name")
+        or actor.get("name")
+        or actor.get("id")
+        or "成员"
+    ).strip() or "成员"
+    card_type = str(
+        card.get("cardType") or card.get("card_type") or ""
+    ).strip().lower()
+    title = str(card.get("title") or "未命名卡片").strip()
+    raw_state = card.get("state")
+    state = raw_state if isinstance(raw_state, Mapping) else {}
+    if card_type == "poll":
+        raw_counts = state.get("counts")
+        counts = raw_counts if isinstance(raw_counts, Mapping) else {}
+        option_parts: list[str] = []
+        for option in card.get("options") or []:
+            if not isinstance(option, Mapping):
+                continue
+            option_id = str(option.get("id") or "").strip()
+            label = str(
+                option.get("label")
+                or option.get("text")
+                or option_id
+            ).strip()
+            try:
+                count = int(counts.get(option_id, 0) or 0)
+            except (TypeError, ValueError):
+                count = 0
+            option_parts.append(f"{label} {count} 票")
+        detail = "、".join(option_parts) if option_parts else "暂无得票数据"
+        try:
+            total = int(state.get("totalVoters", 0) or 0)
+        except (TypeError, ValueError):
+            total = 0
+        return (
+            f"{actor_name} 更新了投票「{title}」：{detail}"
+            f"（共 {total} 人投票）"
+        )
+    if card_type == "checklist":
+        checked_ids_raw = state.get("checkedIds")
+        checked_ids = {
+            str(item)
+            for item in (
+                checked_ids_raw
+                if isinstance(checked_ids_raw, list)
+                else []
+            )
+        }
+        checked_labels: list[str] = []
+        for item in card.get("items") or []:
+            if not isinstance(item, Mapping):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            if item.get("checked") is True or item_id in checked_ids:
+                label = str(
+                    item.get("text")
+                    or item.get("label")
+                    or item_id
+                ).strip()
+                if label and label not in checked_labels:
+                    checked_labels.append(label)
+        detail = (
+            "、".join(checked_labels)
+            if checked_labels
+            else "暂无勾选项"
+        )
+        return (
+            f"{actor_name} 更新了清单「{title}」：最新勾选 {detail}"
+            f"（共 {len(checked_labels)} 项）"
+        )
+    return f"{actor_name} 更新了卡片「{title}」"
 
 
 class AdapterError(RuntimeError):
@@ -119,6 +201,15 @@ class CatChatAdapter(ChannelAdapter):
         self._started = False
         self._conversation_types: dict[str, str] = {}
         self._conversation_labels: dict[str, str] = {}
+        self.status_emoji = str(
+            getattr(bot_config, "status_emoji", "") or ""
+        )
+        self.status_text = str(
+            getattr(bot_config, "status_text", "") or ""
+        )
+        self.status_updated_at = getattr(
+            bot_config, "status_updated_at", None
+        )
 
     # ------------------------------------------------------------------
     # Binding / helpers
@@ -410,6 +501,8 @@ class CatChatAdapter(ChannelAdapter):
                 await self._handle_message_inbound(frame)
             elif frame_type == "message.deleted":
                 await self._handle_message_deleted(frame)
+            elif frame_type == "message.card.updated":
+                await self._handle_card_updated(frame)
             elif frame_type == "feed.post.created":
                 await self._handle_feed_post_created(frame)
             elif frame_type == "feed.reply.created":
@@ -422,6 +515,140 @@ class CatChatAdapter(ChannelAdapter):
                 {"kind": "ws_frame", "frame_type": str(frame_type), "error": str(exc)},
             )
 
+    def _apply_status(
+        self,
+        emoji: Any = _UNSET,
+        text: Any = _UNSET,
+        updated_at: Any = _UNSET,
+    ) -> None:
+        old_emoji = self.status_emoji
+        old_text = self.status_text
+        old_updated = self.status_updated_at
+        if emoji is not _UNSET:
+            self.status_emoji = str(emoji or "")
+        if text is not _UNSET:
+            self.status_text = str(text or "")
+        if updated_at is not _UNSET:
+            self.status_updated_at = updated_at
+        if (
+            self.status_emoji == old_emoji
+            and self.status_text == old_text
+            and self.status_updated_at == old_updated
+        ):
+            return
+        for target in (
+            self.bot_config,
+            self.actor,
+            getattr(self.actor, "bot_config", None)
+            if self.actor is not None
+            else None,
+        ):
+            if target is None:
+                continue
+            try:
+                target.status_emoji = self.status_emoji
+                target.status_text = self.status_text
+                target.status_updated_at = self.status_updated_at
+            except Exception:  # noqa: BLE001, S110 - minimal test doubles
+                pass
+
+    async def _handle_card_updated(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        conv_id = str(
+            frame.get("conversationId")
+            or frame.get("conversation_id")
+            or ""
+        )
+        message_id = str(
+            frame.get("messageId") or frame.get("message_id") or ""
+        )
+        raw_card = frame.get("card")
+        if not conv_id or not message_id or not isinstance(
+            raw_card, Mapping
+        ):
+            return
+        card = dict(raw_card)
+        raw_actor = frame.get("actor")
+        actor = dict(raw_actor) if isinstance(raw_actor, Mapping) else {}
+        actor_id = str(
+            actor.get("id")
+            or actor.get("actorId")
+            or actor.get("actor_id")
+            or ""
+        )
+        actor_name = str(
+            actor.get("displayName")
+            or actor.get("display_name")
+            or actor.get("name")
+            or actor_id
+            or "成员"
+        )
+        actor_type = str(actor.get("type") or "user").lower()
+        updated_at = frame.get("updatedAt", frame.get("updated_at"))
+        summary = _summarize_card_update(card, actor)
+        channel_type = self._conversation_types.get(
+            conv_id, CHANNEL_GROUP
+        )
+        if not conv_id in self._conversation_types:
+            raw_conv_type = str(
+                frame.get("conversationType")
+                or frame.get("conversation_type")
+                or ""
+            ).lower()
+            if raw_conv_type == "direct":
+                channel_type = CHANNEL_DIRECT
+            elif raw_conv_type == "group":
+                channel_type = CHANNEL_GROUP
+        channel_label = self._conversation_labels.get(
+            conv_id, f"会话 {conv_id}"
+        )
+        digest = hashlib.sha1(
+            summary.encode("utf-8")
+        ).hexdigest()[:10]
+        external_id = (
+            f"card_update:{message_id}:{updated_at}:{actor_id}:{digest}"
+        )
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=conv_id,
+            channel_label=channel_label,
+            external_msg_id=external_id,
+            sender_type=(
+                "bot" if actor_type == "bot" else "user"
+            ),
+            sender_id=actor_id or "system",
+            sender_name=actor_name,
+            text=summary,
+            was_mentioned=False,
+            is_mandatory_reply=False,
+            meta={
+                "event": "message.card.updated",
+                "passive_only": True,
+                "conversation_id": conv_id,
+                "message_id": message_id,
+                "actor": actor,
+                "actor_id": actor_id,
+                "actor_name": actor_name,
+                "card": card,
+                "card_type": str(
+                    card.get("cardType")
+                    or card.get("card_type")
+                    or ""
+                ),
+                "card_title": str(card.get("title") or ""),
+                "card_state": (
+                    dict(card.get("state"))
+                    if isinstance(card.get("state"), Mapping)
+                    else {}
+                ),
+                "message_type": "card",
+                "updated_at": updated_at,
+                "was_mentioned": False,
+            },
+        )
+        await self._emit(envelope)
+
     async def _handle_bot_updated(self, frame: Mapping[str, Any]) -> None:
         bot = frame.get("bot")
         if not isinstance(bot, Mapping):
@@ -433,6 +660,13 @@ class CatChatAdapter(ChannelAdapter):
             or bot.get("bio_source")
             or "config"
         ).strip().lower()
+        status_source = str(
+            frame.get("statusSource")
+            or frame.get("status_source")
+            or bot.get("statusSource")
+            or bot.get("status_source")
+            or ""
+        ).strip().lower()
         old_name = self.display_name
         new_name = (
             str(display_name).strip()
@@ -443,16 +677,48 @@ class CatChatAdapter(ChannelAdapter):
         new_bio = str(bio) if bio is not None else old_bio
         display_changed = new_name != old_name
         bio_changed = new_bio != old_bio
-        # Bot self-managed signature echo (or identical values) must sync
-        # memory silently without polluting Zone C with an admin-edit delta.
+        # Bot self-managed signature/status echo (or identical profile values)
+        # must sync memory silently without polluting Zone C with an admin
+        # edit delta.
         silent_sync = (not display_changed) and (
-            bio_source == "bot" or not bio_changed
+            bio_source == "bot"
+            or not bio_changed
+            or status_source == "bot"
         )
         self._apply_profile(
             display_name,
             bio,
             record_delta=not silent_sync,
         )
+        if any(
+            key in bot
+            for key in (
+                "statusEmoji",
+                "statusText",
+                "statusUpdatedAt",
+                "status_emoji",
+                "status_text",
+                "status_updated_at",
+            )
+        ):
+            emoji_value = (
+                bot.get("statusEmoji")
+                if "statusEmoji" in bot
+                else bot.get("status_emoji", _UNSET)
+            )
+            text_value = (
+                bot.get("statusText")
+                if "statusText" in bot
+                else bot.get("status_text", _UNSET)
+            )
+            updated_value = (
+                bot.get("statusUpdatedAt")
+                if "statusUpdatedAt" in bot
+                else bot.get("status_updated_at", _UNSET)
+            )
+            self._apply_status(
+                emoji_value, text_value, updated_value
+            )
 
     async def _emit(self, envelope: InboundEnvelope) -> None:
         sink = None
@@ -678,6 +944,11 @@ class CatChatAdapter(ChannelAdapter):
         ):
             return
         post_id = str(post.get("id") or "")
+        was_mentioned = bool(
+            frame.get(
+                "wasMentioned", frame.get("was_mentioned", False)
+            )
+        )
         attachments = await self._prepare_attachments(post.get("attachments"))
         envelope = InboundEnvelope(
             channel_type="feed",
@@ -691,7 +962,7 @@ class CatChatAdapter(ChannelAdapter):
             ),
             text=str(post.get("content") or ""),
             attachments=attachments,
-            was_mentioned=False,
+            was_mentioned=was_mentioned,
             is_mandatory_reply=False,
             meta={
                 "event": "feed.post.created",
@@ -700,6 +971,8 @@ class CatChatAdapter(ChannelAdapter):
                 "author_id": author_id,
                 "author_type": author_type,
                 "tags": post.get("tags", []),
+                "was_mentioned": was_mentioned,
+                "wasMentioned": was_mentioned,
             },
         )
         await self._emit(envelope)
@@ -728,6 +1001,11 @@ class CatChatAdapter(ChannelAdapter):
             frame.get("postId") or post.get("id") or reply.get("postId") or ""
         )
         reply_id = str(reply.get("id") or "")
+        was_mentioned = bool(
+            frame.get(
+                "wasMentioned", frame.get("was_mentioned", False)
+            )
+        )
         attachments = await self._prepare_attachments(reply.get("attachments"))
         envelope = InboundEnvelope(
             channel_type="feed",
@@ -741,7 +1019,7 @@ class CatChatAdapter(ChannelAdapter):
             ),
             text=str(reply.get("content") or ""),
             attachments=attachments,
-            was_mentioned=False,
+            was_mentioned=was_mentioned,
             is_mandatory_reply=False,
             meta={
                 "event": "feed.reply.created",
@@ -758,6 +1036,8 @@ class CatChatAdapter(ChannelAdapter):
                     or author_id
                     or "评论者"
                 ),
+                "was_mentioned": was_mentioned,
+                "wasMentioned": was_mentioned,
             },
         )
         await self._emit(envelope)
@@ -1010,6 +1290,139 @@ class CatChatAdapter(ChannelAdapter):
             client_nonce=client_nonce,
             is_autonomous=is_autonomous,
         )
+
+    async def send_card(
+        self,
+        channel_id: str,
+        card: dict[str, Any],
+        text: str = "",
+        reply_to_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        nonce = client_nonce or uuid.uuid4().hex
+        payload: dict[str, Any] = {
+            "type": "card",
+            "card": dict(card) if isinstance(card, Mapping) else card,
+            "clientNonce": nonce,
+        }
+        if text:
+            payload["text"] = text
+        if reply_to_id:
+            payload["replyToId"] = reply_to_id
+        payload["isAutonomous"] = bool(is_autonomous)
+        try:
+            data = await self._request(
+                "POST",
+                f"/internal/conversations/{channel_id}/messages",
+                json_body=payload,
+            )
+            message = (
+                data.get("message")
+                if isinstance(data, Mapping)
+                else None
+            )
+            message_id = (
+                message.get("id")
+                if isinstance(message, Mapping)
+                else None
+            )
+            return {
+                "ok": True,
+                "id": message_id,
+                "message": (
+                    dict(message)
+                    if isinstance(message, Mapping)
+                    else {}
+                ),
+                "client_nonce": nonce,
+            }
+        except AdapterError as exc:
+            if exc.code != "EMERGENCY_BREAKER":
+                self._audit(
+                    "error",
+                    {
+                        "kind": "send_card_failed",
+                        "channel_id": channel_id,
+                        "code": exc.code,
+                        "message": str(exc),
+                    },
+                )
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._audit(
+                "error",
+                {
+                    "kind": "send_card_failed",
+                    "channel_id": channel_id,
+                    "error": str(exc),
+                },
+            )
+            return {
+                "ok": False,
+                "error": "send_failed",
+                "message": str(exc),
+            }
+
+    async def update_status(
+        self, emoji: str, text: str
+    ) -> dict[str, Any]:
+        emoji_text = str(emoji or "").strip()
+        status_text = str(text or "").strip()
+        try:
+            data = await self._request(
+                "PUT",
+                "/internal/bots/status",
+                json_body={
+                    "statusEmoji": emoji_text,
+                    "statusText": status_text,
+                },
+                retries=1,
+            )
+            bot = data.get("bot") if isinstance(data, Mapping) else None
+            if isinstance(bot, Mapping):
+                self._apply_status(
+                    bot.get("statusEmoji", emoji_text),
+                    bot.get("statusText", status_text),
+                    (
+                        bot.get("statusUpdatedAt")
+                        if "statusUpdatedAt" in bot
+                        else (None if not status_text else _UNSET)
+                    ),
+                )
+                return {
+                    "ok": True,
+                    "statusEmoji": self.status_emoji,
+                    "statusText": self.status_text,
+                    "statusUpdatedAt": self.status_updated_at,
+                    "bot": dict(bot),
+                }
+            self._apply_status(emoji_text, status_text, None)
+            return {
+                "ok": True,
+                "statusEmoji": self.status_emoji,
+                "statusText": self.status_text,
+                "statusUpdatedAt": self.status_updated_at,
+                "bot": {},
+            }
+        except AdapterError as exc:
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error": "status_update_failed",
+                "message": str(exc),
+            }
 
     async def update_signature(self, signature: str) -> dict[str, Any]:
         text = str(signature or "").strip()

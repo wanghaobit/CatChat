@@ -28,6 +28,7 @@ CORE_RULES = """[CORE RULES]
 - 遵循下方 AGENT 规则与 SOUL 个性设定。"""
 
 DEFAULT_TURN_DIRECTIVE = "action: 自然地回应；不适合发言时保持沉默。"
+FEED_MENTION_DIRECTIVE = "有人在动态广场 `@` 了你，自然回应一下"
 
 
 def _now_ms() -> int:
@@ -712,6 +713,7 @@ build_messages = PromptBuilder.build_messages
 
 __all__ = [
     "CORE_RULES",
+    "FEED_MENTION_DIRECTIVE",
     "PromptBuilder",
     "_repair_tool_call_pairing",
     "build_messages",

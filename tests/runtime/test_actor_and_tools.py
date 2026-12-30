@@ -745,7 +745,7 @@ async def test_filesystem_blocks_skills_directory(tmp_path: Path) -> None:
         assert "update_signature" in names
         assert "web_search" in names
         assert "fetch_url" in names
-        assert len(names) == 34
+        assert len(names) == 36
         created = json.loads(
             await actor.tool_registry.execute(
                 "write_file",

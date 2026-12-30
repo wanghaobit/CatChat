@@ -35,7 +35,10 @@ from .runtime_overrides import (
 )
 from .session_store import SessionFileLock, SessionLockError, SessionStore
 from .skill_manager import SkillManager
-from .slash_commands import SlashCommandEngine
+from .slash_commands import (
+    SlashCommandEngine,
+    build_slash_commands_catalog,
+)
 
 
 def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
@@ -432,6 +435,47 @@ class AgentRuntimeManager:
                     400, "VALIDATION_ERROR", "body must be an object"
                 )
             return payload, None
+
+        @app.get("/local/bots/{bot_id}/slash-commands")
+        async def bot_slash_commands(
+            bot_id: str, request: Request
+        ) -> Any:
+            _registered_id, actor = _find_actor(bot_id)
+            if actor is None:
+                return _error_json(
+                    404,
+                    "NOT_FOUND",
+                    f"bot not found or not running: {bot_id}",
+                )
+            raw_admin = str(
+                request.query_params.get(
+                    "isAdmin",
+                    request.query_params.get("is_admin", "false"),
+                )
+                or ""
+            ).strip().lower()
+            is_admin = raw_admin in {"1", "true", "yes", "on"}
+            commands = build_slash_commands_catalog(
+                actor, is_admin=is_admin
+            )
+            bot_config = getattr(actor, "bot_config", None)
+            account = str(
+                getattr(bot_config, "account_id", "")
+                or getattr(actor, "bot_id", "")
+                or _registered_id
+                or bot_id
+            )
+            display = str(
+                getattr(actor, "display_name", None)
+                or getattr(bot_config, "display_name", None)
+                or account
+            )
+            return {
+                "botId": account,
+                "botDisplayName": display,
+                "fallback": False,
+                "commands": commands,
+            }
 
         @app.post("/local/bots/{bot_id}/curate")
         async def bot_curate(bot_id: str, request: Request) -> Any:

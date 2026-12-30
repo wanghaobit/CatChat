@@ -122,6 +122,20 @@ class ChannelAdapter(ABC):
     async def update_signature(self, signature: str) -> dict[str, Any]:
         raise NotImplementedError
 
+    async def send_card(
+        self,
+        channel_id: str,
+        card: dict[str, Any],
+        text: str = "",
+        reply_to_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        raise NotImplementedError
+
+    async def update_status(self, emoji: str, text: str) -> dict[str, Any]:
+        raise NotImplementedError
+
     @abstractmethod
     async def set_typing(self, channel_id: str, is_typing: bool) -> None: ...
 
@@ -253,6 +267,58 @@ class CLIChannelAdapter(ChannelAdapter):
             "ok": True,
             "id": message_id,
             "message": {"id": message_id, "text": text, "channelId": channel_id},
+        }
+
+    async def send_card(
+        self,
+        channel_id: str,
+        card: dict[str, Any],
+        text: str = "",
+        reply_to_id: str | None = None,
+        client_nonce: str | None = None,
+        is_autonomous: bool = False,
+    ) -> dict[str, Any]:
+        """Return a local readable summary receipt for terminal turns."""
+
+        del is_autonomous
+        card_type = ""
+        title = ""
+        if isinstance(card, dict):
+            card_type = str(
+                card.get("cardType") or card.get("card_type") or ""
+            ).strip()
+            title = str(card.get("title") or "").strip()
+        prefix = {
+            "poll": "投票",
+            "checklist": "清单",
+            "comparison": "对比",
+        }.get(card_type, "卡片")
+        summary = str(text or "").strip() or (
+            f"[{prefix}] {title}" if title else f"[{prefix}]"
+        )
+        message_id = f"cli-card-{uuid.uuid4().hex}"
+        record = {
+            "id": message_id,
+            "channel_id": channel_id,
+            "type": "card",
+            "card": card if isinstance(card, dict) else {},
+            "text": summary,
+            "reply_to_id": reply_to_id,
+            "client_nonce": client_nonce,
+        }
+        self.sent.append(record)
+        return {
+            "ok": True,
+            "id": message_id,
+            "local": True,
+            "card_type": card_type,
+            "text": summary,
+            "message": {
+                "id": message_id,
+                "text": summary,
+                "channelId": channel_id,
+                "type": "card",
+            },
         }
 
     async def set_typing(self, channel_id: str, is_typing: bool) -> None:

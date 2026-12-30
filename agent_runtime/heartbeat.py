@@ -558,7 +558,10 @@ class IdleHeartbeatEngine:
             f"[近期动态广场摘要]\n{feed_text}\n\n"
             "请判断此刻是保持 do_nothing，还是执行上述某个自主生活动作。\n"
             "如果最近心情或状态真的有变化，之后在自然互动中也可以偶尔用 "
-            "update_signature 更新一句 10–40 字的个性签名；不要为了更新而更新。"
+            "update_signature 更新一句 10–40 字的个性签名；不要为了更新而更新。\n"
+            "如果当下确实有状态小变化，之后也可以偶发顺手用 update_status "
+            "更新一句实时状态小标签（Default-No）；绝大多数时候不要改，"
+            "绝不为了更新而更新。"
         )
         return [
             {"role": "system", "content": _HEARTBEAT_SYSTEM_PROMPT},

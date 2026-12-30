@@ -109,6 +109,70 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             ["channel_alias"],
         ),
     ),
+    "send_card": (
+        (
+            "发送一张轻量交互卡片（Default-No：平时用自然文字聊天，"
+            "只有在确实适合投票、列清单或做多方案对比时才使用；"
+            "不要为了用卡片而用卡片）。支持 poll 投票卡（2–6 项）、"
+            "checklist 清单卡（2–12 项）、comparison 对比卡（2–4 列）；"
+            "所有文本会经过防泄漏清洗，并受发送守卫与 clientNonce 幂等保护。"
+        ),
+        _schema_object(
+            {
+                "card_type": {
+                    "type": "string",
+                    "enum": ["poll", "checklist", "comparison"],
+                    "description": "卡片模板类型：poll / checklist / comparison",
+                },
+                "title": _str_prop("卡片标题，<=40 字"),
+                "description": _str_prop("可选说明，<=100 字"),
+                "options": {
+                    "type": "array",
+                    "description": (
+                        "poll 必填：2–6 个选项，可为字符串或 {id,label} 对象"
+                    ),
+                },
+                "multi_select": _bool_prop(
+                    "poll 是否多选，默认 false", False
+                ),
+                "items": {
+                    "type": "array",
+                    "description": (
+                        "checklist 必填：2–12 项，可为字符串或 "
+                        "{id,text,checked} 对象"
+                    ),
+                },
+                "columns": {
+                    "type": "array",
+                    "description": (
+                        "comparison 必填：2–4 列，每项 "
+                        "{name,badge?,highlights,pros?,cons?,note?}"
+                    ),
+                },
+                "subtitle": _str_prop("comparison 可选副标题，<=100 字"),
+                "reply_to_index": _int_prop(
+                    "可选：引用当前批次中的消息编号（如 1,2）"
+                ),
+            },
+            ["card_type", "title"],
+        ),
+    ),
+    "update_status": (
+        (
+            "更新你自己的实时在线状态小标签（Default-No：只有当下确实"
+            "有状态变化时才偶尔顺手更新，绝不频繁改）。text 限 16 字，"
+            "emoji 限 4 字符/8 字节；传入空 text 表示清空状态（清空豁免冷却）。"
+            "非清空更新受 15 分钟冷却限制。"
+        ),
+        _schema_object(
+            {
+                "emoji": _str_prop("状态表情，最多 4 字符/8 字节，如 ☕"),
+                "text": _str_prop(
+                    "状态文字，最多 16 字；空串表示清空当前状态"
+                ),
+            }
+        ),
+    ),
     "list_feed_posts": (
         "浏览动态广场近期动态。",
         _schema_object(
@@ -575,6 +639,7 @@ class ToolRegistry:
             "send_reply": self._tool_send_reply,
             "stay_silent": self._tool_stay_silent,
             "send_to_channel": self._tool_send_to_channel,
+            "send_card": self._tool_send_card,
             "list_feed_posts": self._tool_list_feed_posts,
             "read_feed_post": self._tool_read_feed_post,
             "create_feed_post": self._tool_create_feed_post,
@@ -592,6 +657,7 @@ class ToolRegistry:
             "append_diary": self._tool_append_diary,
             "spawn_helper": self._tool_spawn_helper,
             "update_signature": self._tool_update_signature,
+            "update_status": self._tool_update_status,
             "list_skills": self._tool_list_skills,
             "read_skill": self._tool_read_skill,
             "upsert_skill": self._tool_upsert_skill,
@@ -871,6 +937,22 @@ class ToolRegistry:
             file_path=args.get("file_path"),
         )
 
+    async def _tool_send_card(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._chat_tools().send_card(
+            args.get("card_type", ""),
+            args.get("title", ""),
+            ctx,
+            description=args.get("description", ""),
+            options=args.get("options"),
+            multi_select=bool(args.get("multi_select", False)),
+            items=args.get("items"),
+            columns=args.get("columns"),
+            subtitle=args.get("subtitle", ""),
+            reply_to_index=args.get("reply_to_index"),
+        )
+
     async def _tool_list_feed_posts(
         self, args: dict[str, Any], ctx: TurnContext
     ) -> Any:
@@ -1027,6 +1109,15 @@ class ToolRegistry:
     ) -> Any:
         return await self._chat_tools().update_signature(
             args.get("signature", ""), ctx
+        )
+
+    async def _tool_update_status(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._chat_tools().update_status(
+            args.get("emoji", ""),
+            args.get("text", ""),
+            ctx,
         )
 
     async def _tool_list_skills(self, args: dict[str, Any], ctx: TurnContext) -> Any:

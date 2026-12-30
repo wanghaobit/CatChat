@@ -24,7 +24,11 @@ from .heartbeat import IdleHeartbeatEngine
 from .job_manager import BackgroundJobManager
 from .llm_client import LLMResponse, LLMUsage
 from .memory_curator import MemoryCurator
-from .prompt_builder import PromptBuilder, turn_continuation_instruction
+from .prompt_builder import (
+    FEED_MENTION_DIRECTIVE,
+    PromptBuilder,
+    turn_continuation_instruction,
+)
 from .reminder_scheduler import ReminderScheduler
 from .think_scrubber import scrub_outbound_text
 from .tool_registry import ToolRegistry, TurnContext
@@ -1102,9 +1106,16 @@ class BotActor:
         special_event_info = _special_batch_event_info(batch)
         reminder_present = bool(special_event_info["reminder_present"])
         job_event_type: str | None = special_event_info["job_event_type"]
+        feed_mentioned = channel_type == "feed" and any(
+            bool(_event_attr(event, "was_mentioned", False))
+            or bool(_event_meta(event).get("was_mentioned"))
+            or bool(_event_meta(event).get("wasMentioned"))
+            for event in batch
+        )
         base_mandatory = (
             channel_type == "cli"
             or is_direct_channel(channel_type)
+            or feed_mentioned
             or any(bool(_event_attr(event, "was_mentioned", False)) for event in batch)
             or any(
                 bool(
@@ -1124,6 +1135,7 @@ class BotActor:
             reminder_present
             or job_event_type is not None
             or heartbeat_action is not None
+            or feed_mentioned
         )
         autonomy_enabled = True
         for event in batch:
@@ -1171,7 +1183,9 @@ class BotActor:
                 waited_channels.add(key)
                 if await self._wait_for_new_ingest(self.in_flight_wait_sec):
                     return {"restart": True}
-        elif not mandatory_reply and channel_type == "feed":
+        elif channel_type == "feed" and (
+            not mandatory_reply or feed_mentioned
+        ):
             if key not in jittered_channels:
                 jittered_channels.add(key)
                 low, high = self.feed_read_delay_range
@@ -1208,6 +1222,7 @@ class BotActor:
             mandatory_reply=mandatory_reply,
             state=state,
         )
+        social_context["feed_mentioned"] = feed_mentioned
 
         if not mandatory_reply and not bypass_triage:
             if not autonomy_enabled and (
@@ -1536,6 +1551,24 @@ class BotActor:
                     f'请务必传入 `parent_reply_id="{reply_id}"` 挂在对方楼下'
                     "（楼中楼），不要另起新的一级评论；仅在专门评论原动态本身时"
                     "才传 `as_top_level=true`。"
+                )
+            meta_list = [latest_meta, *(special_metas or [])]
+            feed_mention = channel_type == "feed" and (
+                bool(social_context.get("feed_mentioned"))
+                or bool(social_context.get("was_mentioned"))
+                or bool(mandatory_reply)
+                or any(
+                    bool(meta.get("was_mentioned"))
+                    or bool(meta.get("wasMentioned"))
+                    for meta in meta_list
+                    if isinstance(meta, Mapping)
+                )
+            )
+            if feed_mention:
+                action += (
+                    f"\n{FEED_MENTION_DIRECTIVE}；"
+                    "请根据事件类型用 reply_feed_post 回应，"
+                    "不要输出内部思考过程。"
                 )
         else:
             action = (

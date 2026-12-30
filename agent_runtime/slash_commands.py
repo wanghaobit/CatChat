@@ -21,6 +21,123 @@ from .runtime_overrides import (
 _CONFIRM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _RESET_TTL_SECONDS = 60
 
+_BUILTIN_SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
+    {
+        "command": "/status",
+        "title": "查看状态",
+        "description": "查看当前会话、模型与缓存命中率",
+        "usage": "/status",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/model",
+        "title": "切换模型",
+        "description": "查看或切换当前 Bot 使用的模型",
+        "usage": "/model [default|<provider>/<model>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/skills",
+        "title": "技能列表",
+        "description": "查看当前 Bot 的活跃技能",
+        "usage": "/skills [list|show <slug>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/reminders",
+        "title": "定时提醒",
+        "description": "查看或取消定时提醒",
+        "usage": "/reminders [cancel <id>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/jobs",
+        "title": "后台任务",
+        "description": "查看或取消后台任务",
+        "usage": "/jobs [cancel <job_id>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/curate",
+        "title": "整理记忆",
+        "description": "手动触发一次今日记忆整理",
+        "usage": "/curate [YYYY-MM-DD]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/reset",
+        "title": "重置上下文",
+        "description": "重置当前会话上下文（需确认）",
+        "usage": "/reset [confirm <code>]",
+        "source": "builtin",
+        "adminOnly": True,
+        "requiresConfirm": True,
+        "skillSlug": None,
+    },
+)
+
+
+def build_slash_commands_catalog(
+    actor: Any, *, is_admin: bool = False
+) -> list[dict[str, Any]]:
+    """Ordered builtin + active-skill slash command descriptors for one bot."""
+
+    commands = [
+        dict(item)
+        for item in _BUILTIN_SLASH_COMMANDS
+        if is_admin or not bool(item.get("adminOnly"))
+    ]
+    skill_manager = (
+        getattr(actor, "skill_manager", None)
+        if actor is not None
+        else None
+    )
+    if skill_manager is not None:
+        lister = getattr(skill_manager, "list_slash_commands", None)
+        if callable(lister):
+            try:
+                skill_commands = lister()
+            except Exception:  # noqa: BLE001 - catalog best effort
+                skill_commands = []
+            if isinstance(skill_commands, list):
+                seen = {
+                    str(item.get("command") or "").lower()
+                    for item in commands
+                }
+                for item in skill_commands:
+                    if not isinstance(item, Mapping):
+                        continue
+                    descriptor = dict(item)
+                    command_name = str(
+                        descriptor.get("command") or ""
+                    )
+                    if (
+                        not command_name
+                        or command_name.lower() in seen
+                    ):
+                        continue
+                    seen.add(command_name.lower())
+                    commands.append(descriptor)
+    return commands
+
 
 def _strip_routing_tokens(command: str) -> str:
     tokens = str(command or "").strip().split()
@@ -62,6 +179,10 @@ async def _maybe_await(value: Any) -> Any:
 
 class SlashCommandEngine:
     """Executes ephemeral ``/`` commands and returns private receipt cards."""
+
+    build_slash_commands_catalog = staticmethod(
+        build_slash_commands_catalog
+    )
 
     def __init__(
         self,
@@ -345,6 +466,18 @@ class SlashCommandEngine:
                 return await self._cmd_curate(
                     cleaned, args, bot_id, actor, context
                 )
+            if command_name.startswith("/skill:"):
+                slug = command_name[len("/skill:") :].strip()
+                return await self._cmd_skill_command(
+                    cleaned, slug, args, bot_id, actor, context
+                )
+            alias_slug = self._skill_slug_for_command(
+                actor, command_name
+            )
+            if alias_slug is not None:
+                return await self._cmd_skill_command(
+                    cleaned, alias_slug, args, bot_id, actor, context
+                )
             return self._receipt(
                 ok=False,
                 command=cleaned,
@@ -386,6 +519,7 @@ class SlashCommandEngine:
             "/reminders [cancel <id>] — 查看/取消定时提醒",
             "/reset — 重置对话上下文（仅管理员，需 60 秒确认码；绝不改动 SOUL/AGENT/MEMORY/USER/skills 文件）",
             "/curate [YYYY-MM-DD] — 手动触发一次后台记忆整理（默认今天）",
+            "/skill:<slug> [附加说明] — 按 Bot 活跃技能执行快捷指令",
         ]
         return self._receipt(
             ok=True,
@@ -1524,6 +1658,225 @@ class SlashCommandEngine:
         )
 
     # ------------------------------------------------------------------
+    # Dynamic skill slash commands
+    # ------------------------------------------------------------------
+    def _skill_slash_descriptors(self, actor: Any) -> list[dict[str, Any]]:
+        if actor is None:
+            return []
+        skill_manager = getattr(actor, "skill_manager", None)
+        if skill_manager is None:
+            return []
+        lister = getattr(skill_manager, "list_slash_commands", None)
+        if not callable(lister):
+            return []
+        try:
+            entries = lister()
+        except Exception:  # noqa: BLE001
+            return []
+        return (
+            [dict(item) for item in entries if isinstance(item, Mapping)]
+            if isinstance(entries, list)
+            else []
+        )
+
+    def _skill_slug_for_command(
+        self, actor: Any, command_name: str
+    ) -> str | None:
+        wanted = str(command_name or "").strip().lower()
+        if not wanted:
+            return None
+        for descriptor in self._skill_slash_descriptors(actor):
+            if (
+                str(descriptor.get("command") or "").lower()
+                == wanted
+            ):
+                slug = str(descriptor.get("skillSlug") or "").strip()
+                if slug:
+                    return slug
+        return None
+
+    async def _cmd_skill_command(
+        self,
+        command: str,
+        slug: str,
+        args: list[str],
+        bot_id: str | None,
+        actor: Any,
+        context: dict[str, Any],
+    ) -> dict[str, Any]:
+        clean_slug = str(slug or "").strip().lower()
+        if not clean_slug:
+            return self._receipt(
+                ok=False,
+                command=command,
+                title="技能不存在",
+                message="请使用 /skill:<slug> 指定要执行的技能",
+                bot_id=bot_id,
+                actor=actor,
+                data={"error": "skill_not_found", "skillSlug": ""},
+            )
+        skill_manager = (
+            getattr(actor, "skill_manager", None)
+            if actor is not None
+            else None
+        )
+        if skill_manager is None:
+            return self._receipt(
+                ok=False,
+                command=command,
+                title="技能不可用",
+                message="当前 Bot 没有可用的技能管理器",
+                bot_id=bot_id,
+                actor=actor,
+                data={"error": "skill_manager_unavailable"},
+            )
+        content = skill_manager.read_skill(clean_slug)
+        if content is None:
+            return self._receipt(
+                ok=False,
+                command=command,
+                title="技能不存在",
+                message=f"技能不存在或未激活：{clean_slug}",
+                bot_id=bot_id,
+                actor=actor,
+                data={
+                    "error": "skill_not_found",
+                    "skillSlug": clean_slug,
+                },
+            )
+        descriptors = self._skill_slash_descriptors(actor)
+        descriptor = next(
+            (
+                item
+                for item in descriptors
+                if str(item.get("skillSlug") or "")
+                == clean_slug
+            ),
+            None,
+        )
+        command_name = (
+            str(descriptor.get("command") or "")
+            if descriptor is not None
+            else f"/skill:{clean_slug}"
+        )
+        skill_title = (
+            str(descriptor.get("title") or clean_slug)
+            if descriptor is not None
+            else clean_slug
+        )
+        extra = " ".join(str(item) for item in args).strip()
+        skill_prompt = (
+            "[SKILL TRIGGER]\n"
+            f"请严格按照技能「{skill_title}」的指引完成用户请求。\n\n"
+            f"{content}\n\n"
+            f"用户补充说明：{extra or '（无补充说明）'}"
+        )
+        triggered = False
+        execution: Any = None
+        execution_error: str | None = None
+        hook = (
+            getattr(actor, "run_skill_command", None)
+            if actor is not None
+            else None
+        )
+        if callable(hook):
+            try:
+                hook_result: Any = None
+                try:
+                    hook_result = hook(
+                        slug=clean_slug,
+                        content=content,
+                        instructions=extra,
+                        command=command,
+                    )
+                except TypeError:
+                    try:
+                        hook_result = hook(clean_slug, content, extra)
+                    except TypeError:
+                        try:
+                            hook_result = hook(skill_prompt)
+                        except TypeError:
+                            hook_result = hook(clean_slug, extra)
+                if inspect.isawaitable(hook_result):
+                    hook_result = await hook_result
+                triggered = True
+                execution = hook_result
+            except Exception as exc:  # noqa: BLE001
+                execution_error = str(exc)
+        store = getattr(actor, "store", None) if actor is not None else None
+        if store is not None:
+            try:
+                store.record_audit(
+                    "skill_op",
+                    detail={
+                        "operation": "slash_skill",
+                        "slug": clean_slug,
+                        "command": command,
+                        "args": extra[:200],
+                        "triggered": triggered,
+                    },
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+        execution_ok = True
+        if isinstance(execution, Mapping) and execution.get("ok") is False:
+            execution_ok = False
+        reply_text = ""
+        if isinstance(execution, Mapping):
+            reply_text = str(
+                execution.get("reply")
+                or execution.get("summary")
+                or execution.get("message")
+                or ""
+            ).strip()
+        elif isinstance(execution, str):
+            reply_text = execution.strip()
+        if not execution_ok:
+            message = (
+                reply_text
+                or f"技能「{skill_title}」执行失败"
+            )
+        elif reply_text:
+            message = (
+                f"已执行技能「{skill_title}」：{reply_text[:500]}"
+            )
+        elif triggered:
+            message = f"已按技能「{skill_title}」执行"
+            if extra:
+                message += f"：{extra}"
+        else:
+            message = f"已读取技能「{skill_title}」"
+            if extra:
+                message += f"，已附上补充说明：{extra}"
+        data: dict[str, Any] = {
+            "skillSlug": clean_slug,
+            "skillTitle": skill_title,
+            "command": command_name,
+            "args": extra,
+            "content": content,
+            "skillContent": content,
+            "prompt": skill_prompt,
+            "triggered": triggered,
+        }
+        if isinstance(execution, Mapping):
+            data["result"] = dict(execution)
+        if execution_error:
+            data["executionError"] = execution_error
+        return self._receipt(
+            ok=execution_ok,
+            command=command,
+            title=(
+                "技能指令已执行"
+                if execution_ok
+                else "技能指令执行失败"
+            ),
+            message=message,
+            bot_id=bot_id,
+            actor=actor,
+            data=data,
+        )
+
+    # ------------------------------------------------------------------
     # /curate
     # ------------------------------------------------------------------
     async def _cmd_curate(
@@ -1862,4 +2215,7 @@ class SlashCommandEngine:
         )
 
 
-__all__ = ["SlashCommandEngine"]
+__all__ = [
+    "SlashCommandEngine",
+    "build_slash_commands_catalog",
+]

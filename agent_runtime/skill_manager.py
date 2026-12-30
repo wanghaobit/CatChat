@@ -36,6 +36,22 @@ SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,48}$")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
 _MAX_BODY_CHARS = 4000
+_SLASH_ALIAS_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+BUILTIN_SLASH_NAMES = frozenset(
+    {
+        "help",
+        "status",
+        "model",
+        "compact",
+        "skills",
+        "jobs",
+        "reminders",
+        "curate",
+        "reset",
+        "skill",
+    }
+)
+_BUILTIN_SLASH_NAMES = BUILTIN_SLASH_NAMES
 _DEFAULT_NOW = lambda: int(time.time() * 1000)
 
 
@@ -54,8 +70,17 @@ class SkillSchema(BaseModel):
         validation_alias=AliasChoices("non_triggers", "nonTriggers"),
     )
     body: str
+    command: str | None = None
     version: int = 1
     status: Literal["active", "archived", "draft"] = "active"
+
+    @field_validator("command", mode="before")
+    @classmethod
+    def _coerce_command(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        return cleaned or None
 
     @field_validator("slug")
     @classmethod
@@ -226,9 +251,11 @@ def render_skill_markdown(schema: SkillSchema) -> str:
         "tags": list(schema.tags),
         "triggers": list(schema.triggers),
         "non_triggers": list(schema.non_triggers),
-        "version": schema.version,
-        "status": schema.status,
     }
+    if schema.command:
+        frontmatter["command"] = schema.command
+    frontmatter["version"] = schema.version
+    frontmatter["status"] = schema.status
     dumped = yaml.safe_dump(
         frontmatter, allow_unicode=True, sort_keys=False
     ).strip()
@@ -622,6 +649,7 @@ class SkillManager:
         body: str = "",
         user_requested: bool = False,
         supersede_slug: str | None = None,
+        command: str | None = None,
     ) -> dict[str, Any]:
         """Create or update a skill through the full governance pipeline."""
 
@@ -649,6 +677,7 @@ class SkillManager:
                 "triggers": triggers if triggers is not None else [],
                 "non_triggers": non_triggers or [],
                 "body": body,
+                "command": command,
                 "version": 1,
                 "status": "active",
             }
@@ -798,6 +827,11 @@ class SkillManager:
                     "nonTriggers": list(new_schema.non_triggers),
                     "version": 1,
                     "status": "active",
+                    **(
+                        {"command": new_schema.command}
+                        if new_schema.command
+                        else {}
+                    ),
                     "useCount": 0,
                     "createdAt": now_ms,
                     "updatedAt": now_ms,
@@ -860,6 +894,10 @@ class SkillManager:
                     "updatedAt": now_ms,
                 }
             )
+            if updated_schema.command:
+                updated_entry["command"] = updated_schema.command
+            else:
+                updated_entry.pop("command", None)
             updated_entry.setdefault("useCount", 0)
             updated_entry.setdefault("createdAt", now_ms)
             updated_entry.setdefault("lastUsedAt", None)
@@ -932,6 +970,60 @@ class SkillManager:
                 entries.append(dict(meta))
             entries.sort(key=lambda item: str(item.get("slug", "")))
             return entries
+
+    def list_slash_commands(self) -> list[dict[str, Any]]:
+        """Descriptors for active skills mapped to dynamic slash commands."""
+
+        entries: list[dict[str, Any]] = []
+        used_commands: set[str] = set()
+        for meta in self.list_skills():
+            slug = str(meta.get("slug") or "").strip()
+            if not slug:
+                continue
+            alias = ""
+            text = self._read_skill_text(slug)
+            if text:
+                try:
+                    frontmatter, _body = parse_skill_markdown(text)
+                    raw_alias = frontmatter.get("command")
+                    if raw_alias is None:
+                        raw_alias = frontmatter.get("slash_command")
+                except (TypeError, ValueError):
+                    raw_alias = None
+            else:
+                raw_alias = None
+            if raw_alias is None:
+                raw_alias = meta.get("command")
+            if raw_alias is not None:
+                candidate = str(raw_alias).strip()
+                if (
+                    _SLASH_ALIAS_RE.fullmatch(candidate)
+                    and candidate not in _BUILTIN_SLASH_NAMES
+                ):
+                    alias = candidate
+            command_name = f"/{alias}" if alias else f"/skill:{slug}"
+            if command_name in used_commands:
+                command_name = f"/skill:{slug}"
+            used_commands.add(command_name)
+            title = str(meta.get("title") or slug)
+            description = str(
+                meta.get("summary")
+                or meta.get("description")
+                or ""
+            )
+            entries.append(
+                {
+                    "command": command_name,
+                    "title": title,
+                    "description": description,
+                    "usage": f"{command_name} [补充说明]",
+                    "source": "skill",
+                    "adminOnly": False,
+                    "requiresConfirm": False,
+                    "skillSlug": slug,
+                }
+            )
+        return entries
 
     def read_skill(self, slug: str) -> str | None:
         if not self.is_valid_slug(slug):
@@ -1125,6 +1217,7 @@ class SkillManager:
 
 
 __all__ = [
+    "BUILTIN_SLASH_NAMES",
     "SkillManager",
     "SkillSchema",
     "compute_similarity",
