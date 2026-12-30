@@ -11,7 +11,7 @@ import pytest
 
 from agent_runtime.actor import BotActor
 from agent_runtime.bot_workspace import BotWorkspace
-from agent_runtime.channels.base import InboundEnvelope
+from agent_runtime.channels.base import CLIChannelAdapter, InboundEnvelope
 from agent_runtime.channels.clawchat_adapter import ClawChatAdapter
 from agent_runtime.config import (
     DEFAULT_MAX_TOOL_ITERATIONS,
@@ -1492,7 +1492,376 @@ async def test_max_tool_iterations_and_shell_root_scan_guard(
     chained = await shell.run_shell("echo hi; find / -name secret")
     assert chained["ok"] is False
     assert chained["error"] == "root_scan_forbidden"
+    for command in (
+        "find -L / -name secret",
+        "find -H /",
+        "find -P / -maxdepth 1",
+        "find /* -name secret",
+        "echo hi && find -L / -name secret",
+    ):
+        variant = await shell.run_shell(command, timeout_sec=5)
+        assert variant["ok"] is False, command
+        assert variant["error"] == "root_scan_forbidden", command
     local_scan = await shell.run_shell(
         "find . -maxdepth 1 -type f", timeout_sec=5
     )
     assert local_scan["ok"] is True
+    local_python = await shell.run_shell(
+        'find . -name "*.py"', timeout_sec=5
+    )
+    assert local_python["ok"] is True
+    non_root_path = await shell.run_shell(
+        "find /tmp -maxdepth 0", timeout_sec=5
+    )
+    assert non_root_path.get("error") != "root_scan_forbidden"
+
+
+async def test_update_signature_cli_skips_unsupported_and_uses_clawchat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actor, _adapter, store, _workspace, bot = _make_actor(
+        tmp_path, FunctionLLM(lambda _r: LLMResponse(content=""))
+    )
+    cli_adapter = CLIChannelAdapter()
+    publisher = ClawChatAdapter(
+        bot_config=bot,
+        chat_server_url="http://unused.invalid",
+        actor=actor,
+    )
+    requests: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_request(
+        method: str, path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        requests.append((method, path, dict(kwargs)))
+        return {
+            "bot": {
+                "bio": kwargs["json_body"]["signature"],
+                "bioSource": "bot",
+            }
+        }
+
+    monkeypatch.setattr(publisher, "_request", fake_request)
+    actor.adapters.clear()
+    actor.adapters.update(
+        {
+            "cli": cli_adapter,
+            "clawchat_dm": publisher,
+            "clawchat_group": publisher,
+            "clawchat": publisher,
+            "feed": publisher,
+        }
+    )
+    ctx = TurnContext(
+        channel_type="cli",
+        channel_id="terminal",
+        channel_label="终端 CLI",
+        mandatory_reply=True,
+    )
+    try:
+        result = json.loads(
+            await actor.tool_registry.execute(
+                "update_signature",
+                {"signature": "  终端里也能改签名  "},
+                ctx,
+            )
+        )
+        assert result["ok"] is True
+        assert result["signature"] == "终端里也能改签名"
+        assert requests
+        assert requests[0][0] == "PUT"
+        assert requests[0][1] == "/internal/bots/signature"
+        assert requests[0][2]["json_body"] == {
+            "signature": "终端里也能改签名"
+        }
+        assert bot.bio == "终端里也能改签名"
+    finally:
+        await publisher.stop()
+        await actor.stop()
+        store.close()
+
+
+def test_purge_message_cross_channel_and_send_to_channel_cleanup(
+    tmp_path: Path,
+) -> None:
+    bot = _bot_config()
+    workspace = BotWorkspace.from_bot_config(tmp_path / "qa-purge", bot)
+    store = SessionStore(workspace.root)
+    base = 1_800_000_000_000
+    try:
+        store.create_epoch("FROZEN", "", 0)
+        _append_event(
+            store,
+            channel_type="clawchat_dm",
+            channel_id="dm-a",
+            role="user",
+            sender_type="user",
+            sender_id="u-a",
+            sender_name="用户A",
+            content="撤回A",
+            external_msg_id="msg-a-revoke",
+            ts=base,
+        )
+        # Channel B is in the middle of a long-running tool call.
+        _append_event(
+            store,
+            channel_type="clawchat_group",
+            channel_id="group-b",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_b_active",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+            visibility="internal_tool",
+            ts=base + 50,
+        )
+        stats = store.purge_message("msg-a-revoke")
+        assert stats["events_deleted"] == 1
+        remaining = store.fetch_unprocessed(0)
+        channel_b_events = [
+            event for event in remaining if event.channel_id == "group-b"
+        ]
+        assert len(channel_b_events) == 1
+        assert channel_b_events[0].role == "assistant"
+        assert channel_b_events[0].tool_calls
+        assert channel_b_events[0].tool_calls[0]["id"] == "call_b_active"
+
+        base2 = base + 2000
+        _append_event(
+            store,
+            channel_type="clawchat_group",
+            channel_id="group-c",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_send_channel",
+                    "type": "function",
+                    "function": {
+                        "name": "send_to_channel",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+            visibility="internal_tool",
+            ts=base2,
+        )
+        _append_event(
+            store,
+            channel_type="clawchat_group",
+            channel_id="group-c",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="发到群里的 Bot 消息",
+            external_msg_id="bot-group-msg-1",
+            visibility="self_sent",
+            ts=base2 + 10,
+        )
+        _append_event(
+            store,
+            channel_type="clawchat_group",
+            channel_id="group-c",
+            role="tool",
+            sender_type="system",
+            sender_id="tool",
+            sender_name="send_to_channel",
+            content='{"ok":true}',
+            tool_call_id="call_send_channel",
+            tool_name="send_to_channel",
+            visibility="internal_tool",
+            ts=base2 + 20,
+        )
+        stats2 = store.purge_message("bot-group-msg-1")
+        assert stats2["events_deleted"] == 3
+        after = store.fetch_unprocessed(0)
+        assert not any(
+            event.channel_id == "group-c" for event in after
+        )
+        assert any(
+            event.channel_id == "group-b"
+            and event.tool_calls
+            and event.tool_calls[0]["id"] == "call_b_active"
+            for event in after
+        )
+    finally:
+        store.close()
+
+
+async def test_bot_updated_bio_source_bot_echo_is_silent(
+    tmp_path: Path,
+) -> None:
+    actor, _adapter, store, _workspace, bot = _make_actor(
+        tmp_path, FunctionLLM(lambda _r: LLMResponse(content=""))
+    )
+    publisher = ClawChatAdapter(
+        bot_config=bot,
+        chat_server_url="http://unused.invalid",
+        actor=actor,
+    )
+    try:
+        await publisher._handle_bot_updated(
+            {
+                "bot": {
+                    "id": "server-bot-id",
+                    "displayName": bot.display_name,
+                    "bio": "回声里的新签名",
+                    "bioSource": "bot",
+                }
+            }
+        )
+        assert publisher.bio == "回声里的新签名"
+        assert bot.bio == "回声里的新签名"
+        deltas = [
+            str(delta) for delta in store.get_zone_c_deltas()
+        ]
+        assert not any(
+            "管理员更新了你的昵称/简介" in delta for delta in deltas
+        )
+
+        # Admin bio edits (bioSource != bot) still emit the admin delta.
+        await publisher._handle_bot_updated(
+            {
+                "bot": {
+                    "displayName": bot.display_name,
+                    "bio": "管理员改的签名",
+                    "bioSource": "admin",
+                }
+            }
+        )
+        deltas = [
+            str(delta) for delta in store.get_zone_c_deltas()
+        ]
+        assert any(
+            "管理员更新了你的昵称/简介" in delta for delta in deltas
+        )
+    finally:
+        await publisher.stop()
+        await actor.stop()
+        store.close()
+
+
+def test_build_messages_skips_interleaved_self_sent_echo(
+    tmp_path: Path,
+) -> None:
+    workspace = BotWorkspace.from_bot_config(
+        tmp_path / "qa-prompt", _bot_config()
+    )
+    store = SessionStore(workspace.root)
+    try:
+        store.create_epoch("TEST ZONE A", "", 0)
+        base = 1_800_000_000_000
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-mix",
+            channel_label="私聊",
+            role="user",
+            sender_type="user",
+            sender_id="u1",
+            sender_name="王同学",
+            content="最初的问题",
+            external_msg_id="mix-1",
+            ts=base,
+        )
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-mix",
+            channel_label="私聊",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_mix",
+                    "type": "function",
+                    "function": {
+                        "name": "send_reply",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+            visibility="internal_tool",
+            ts=base + 10,
+        )
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-mix",
+            channel_label="私聊",
+            role="user",
+            sender_type="user",
+            sender_id="u1",
+            sender_name="王同学",
+            content="插队的新消息",
+            external_msg_id="mix-2",
+            ts=base + 15,
+        )
+        store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-mix",
+            channel_label="私聊",
+            role="assistant",
+            sender_type="self",
+            sender_id="xiaohe",
+            sender_name="小禾",
+            content="SELF_SENT_INTERLEAVED_ECHO",
+            external_msg_id="mix-sent",
+            visibility="self_sent",
+            ts=base + 20,
+        )
+        last_seq = store.append_event(
+            channel_type="clawchat_dm",
+            channel_id="dm-mix",
+            channel_label="私聊",
+            role="tool",
+            sender_type="system",
+            sender_id="tool",
+            sender_name="send_reply",
+            content='{"ok":true}',
+            tool_call_id="call_mix",
+            tool_name="send_reply",
+            visibility="internal_tool",
+            ts=base + 30,
+        )[0]
+        store.advance_watermark(last_seq)
+        messages = PromptBuilder.build_messages(
+            store,
+            [],
+            now_ms=base + 1000,
+            timezone="Asia/Shanghai",
+        )
+        _assert_strict_tool_pairing(messages)
+        assert "SELF_SENT_INTERLEAVED_ECHO" not in json.dumps(
+            messages, ensure_ascii=False
+        )
+        assistant_index = next(
+            index
+            for index, message in enumerate(messages)
+            if message.get("role") == "assistant"
+            and message.get("tool_calls")
+        )
+        assert messages[assistant_index + 1].get("role") == "tool"
+        assert (
+            messages[assistant_index + 1].get("tool_call_id")
+            == "call_mix"
+        )
+        interleaved_index = next(
+            index
+            for index, message in enumerate(messages)
+            if "插队的新消息" in str(message.get("content"))
+        )
+        assert interleaved_index > assistant_index + 1
+    finally:
+        store.close()

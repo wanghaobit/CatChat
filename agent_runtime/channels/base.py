@@ -228,9 +228,6 @@ class CLIChannelAdapter(ChannelAdapter):
             "message": {"id": message_id, "text": text, "channelId": channel_id},
         }
 
-    async def update_signature(self, signature: str) -> dict[str, Any]:
-        return {"ok": True, "bio": str(signature or "").strip()}
-
     async def set_typing(self, channel_id: str, is_typing: bool) -> None:
         del channel_id, is_typing
 

@@ -66,7 +66,9 @@ def test_bot_signature_update_broadcast_truncation_and_seed_protection(
         client_event = _recv_type(client_ws, "bot.updated")
         bot_event = _recv_type(bot_ws, "bot.updated")
         assert client_event["bot"]["bio"] == "今天也在认真生活"
+        assert client_event["bot"]["bioSource"] == "bot"
         assert bot_event["bot"]["bio"] == "今天也在认真生活"
+        assert bot_event["bot"]["bioSource"] == "bot"
 
         # Alias field "bio" works and >120 chars is deterministically truncated.
         long_signature = "签" * 135

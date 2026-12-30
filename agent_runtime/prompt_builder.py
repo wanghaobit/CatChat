@@ -627,6 +627,7 @@ class PromptBuilder:
                     batch_seqs.add(int(seq))
                 except (TypeError, ValueError):
                     pass
+        open_tool_call_ids: set[str] = set()
         for event in history_events:
             seq = _field(event, "seq")
             if seq is not None:
@@ -636,16 +637,25 @@ class PromptBuilder:
                 except (TypeError, ValueError):
                     pass
             rendered = render_event_message(event, timezone=timezone)
+            rendered_role = rendered.get("role")
             if (
                 str(_field(event, "visibility") or "") == "self_sent"
-                and rendered.get("role") == "assistant"
-                and messages
-                and messages[-1].get("role") == "assistant"
-                and messages[-1].get("tool_calls")
+                and rendered_role == "assistant"
+                and open_tool_call_ids
             ):
-                # assistant(tool_calls) → assistant(self_sent) → tool would
-                # violate strict OpenAI/DeepSeek tool pairing; skip the echo.
+                # assistant(tool_calls) → [interleaved user] →
+                # assistant(self_sent) → tool must not emit a duplicate echo.
                 continue
+            if rendered_role == "assistant":
+                for call in rendered.get("tool_calls") or []:
+                    if isinstance(call, Mapping):
+                        call_id = call.get("id")
+                        if call_id:
+                            open_tool_call_ids.add(str(call_id))
+            elif rendered_role == "tool":
+                tool_call_id = rendered.get("tool_call_id")
+                if tool_call_id:
+                    open_tool_call_ids.discard(str(tool_call_id))
             messages.append(rendered)
 
         messages = _repair_tool_call_pairing(messages)

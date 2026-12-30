@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 MAX_OUTPUT_BYTES = 8 * 1024
-_ROOT_SCAN_RE = re.compile(r"(?:^|[;&|]\s*)find\s+/(?:\s|$)")
+_ROOT_SCAN_RE = re.compile(
+    r"(?:^|[;&|]\s*)find(?:\s+-[HLP]+)*\s+/(?:\*|\s|$)"
+)
 
 
 class ShellTools:

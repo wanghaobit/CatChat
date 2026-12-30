@@ -751,39 +751,36 @@ class ChatTools:
             if candidate not in adapters:
                 adapters.append(candidate)
         adapter = None
-        updater = None
+        result: Any = None
         for candidate in adapters:
             method = getattr(candidate, "update_signature", None)
-            if callable(method):
-                adapter = candidate
-                updater = method
-                break
-        if adapter is None or updater is None:
+            if not callable(method):
+                continue
+            try:
+                candidate_result = method(text)
+                if inspect.isawaitable(candidate_result):
+                    candidate_result = await candidate_result
+            except NotImplementedError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self._audit(
+                    "error",
+                    ctx,
+                    {"tool": "update_signature", "message": str(exc)},
+                )
+                return {
+                    "ok": False,
+                    "error": "signature_update_failed",
+                    "message": str(exc),
+                }
+            adapter = candidate
+            result = candidate_result
+            break
+        if adapter is None:
             return {
                 "ok": False,
                 "error": "signature_unsupported",
                 "message": "当前渠道不支持更新个性签名",
-            }
-        try:
-            result = updater(text)
-            if inspect.isawaitable(result):
-                result = await result
-        except NotImplementedError:
-            return {
-                "ok": False,
-                "error": "signature_unsupported",
-                "message": "当前渠道不支持更新个性签名",
-            }
-        except Exception as exc:  # noqa: BLE001
-            self._audit(
-                "error",
-                ctx,
-                {"tool": "update_signature", "message": str(exc)},
-            )
-            return {
-                "ok": False,
-                "error": "signature_update_failed",
-                "message": str(exc),
             }
         error = _maybe_adapter_result_error(result)
         if error is not None:

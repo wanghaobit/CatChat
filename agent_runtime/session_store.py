@@ -1255,9 +1255,19 @@ class SessionStore:
                 )
             by_seq = {int(row["seq"]): row for row in rows}
             delete_seqs: set[int] = set()
+            affected_channels: set[tuple[str, str]] = set()
 
             def mark(seq: int) -> None:
-                delete_seqs.add(int(seq))
+                seq_int = int(seq)
+                delete_seqs.add(seq_int)
+                row = by_seq.get(seq_int)
+                if row is not None:
+                    affected_channels.add(
+                        (
+                            str(row.get("channel_type") or ""),
+                            str(row.get("channel_id") or ""),
+                        )
+                    )
 
             # 1) Recalled user message: remove it plus all following
             # assistant/tool turns in the same channel until the next user.
@@ -1334,7 +1344,10 @@ class SessionStore:
                             if isinstance(function, Mapping)
                             else call.get("name")
                         )
-                        if str(name or "") == "send_reply":
+                        if str(name or "") in {
+                            "send_reply",
+                            "send_to_channel",
+                        }:
                             call_id = call.get("id")
                             if call_id:
                                 send_call_ids.append(str(call_id))
@@ -1384,6 +1397,8 @@ class SessionStore:
                         str(row.get("channel_type") or ""),
                         str(row.get("channel_id") or ""),
                     )
+                    if key not in affected_channels:
+                        continue
                     by_channel.setdefault(key, []).append(row)
                 orphan_seqs: set[int] = set()
                 for events in by_channel.values():

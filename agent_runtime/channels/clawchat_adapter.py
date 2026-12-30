@@ -421,7 +421,31 @@ class ClawChatAdapter(ChannelAdapter):
             bot = frame
         display_name = bot.get("displayName", bot.get("display_name"))
         bio = bot.get("bio")
-        self._apply_profile(display_name, bio, record_delta=True)
+        bio_source = str(
+            bot.get("bioSource")
+            or bot.get("bio_source")
+            or "config"
+        ).strip().lower()
+        old_name = self.display_name
+        new_name = (
+            str(display_name).strip()
+            if display_name is not None and str(display_name).strip()
+            else old_name
+        )
+        old_bio = self.bio
+        new_bio = str(bio) if bio is not None else old_bio
+        display_changed = new_name != old_name
+        bio_changed = new_bio != old_bio
+        # Bot self-managed signature echo (or identical values) must sync
+        # memory silently without polluting Zone C with an admin-edit delta.
+        silent_sync = (not display_changed) and (
+            bio_source == "bot" or not bio_changed
+        )
+        self._apply_profile(
+            display_name,
+            bio,
+            record_delta=not silent_sync,
+        )
 
     async def _emit(self, envelope: InboundEnvelope) -> None:
         sink = None
