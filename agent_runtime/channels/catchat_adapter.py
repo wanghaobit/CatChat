@@ -84,11 +84,12 @@ def _summarize_card_update(
         )
     if card_type == "checklist":
         checked_ids_raw = state.get("checkedIds")
+        has_checked_ids = isinstance(checked_ids_raw, list)
         checked_ids = {
             str(item)
             for item in (
                 checked_ids_raw
-                if isinstance(checked_ids_raw, list)
+                if has_checked_ids
                 else []
             )
         }
@@ -97,7 +98,12 @@ def _summarize_card_update(
             if not isinstance(item, Mapping):
                 continue
             item_id = str(item.get("id") or "").strip()
-            if item.get("checked") is True or item_id in checked_ids:
+            item_checked = (
+                item_id in checked_ids
+                if has_checked_ids
+                else item.get("checked") is True
+            )
+            if item_checked:
                 label = str(
                     item.get("text")
                     or item.get("label")

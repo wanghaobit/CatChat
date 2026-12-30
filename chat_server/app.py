@@ -86,8 +86,8 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
                     application.state.db.close()
 
     app = FastAPI(
-        title="CatChat v2.2",
-        version="2.2.0",
+        title="CatChat v2.3",
+        version="2.3.0",
         lifespan=lifespan,
     )
     app.state.config = config

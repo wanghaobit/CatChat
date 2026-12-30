@@ -318,7 +318,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "service": "catchat",
-        "version": "2.2.0",
+        "version": "2.3.0",
         "time": int(time.time() * 1000),
     }
 

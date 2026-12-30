@@ -169,7 +169,7 @@ def test_health_reports_catchat_service(tmp_path: Path) -> None:
     body = response.json()
     assert body["ok"] is True
     assert body["service"] == "catchat"
-    assert body["version"] == "2.2.0"
+    assert body["version"] == "2.3.0"
 
 
 def test_runtime_config_primary_legacy_and_yaml_placeholder_fallback(

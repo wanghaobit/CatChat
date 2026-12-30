@@ -289,6 +289,54 @@ class _Stage3E2ELLM:
                     ],
                     usage=usage,
                 )
+            if "发个出行清单" in last_user:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="call-checklist",
+                            name="send_card",
+                            arguments_json=json.dumps(
+                                {
+                                    "card_type": "checklist",
+                                    "title": "出行清单",
+                                    "description": "出门前检查",
+                                    "items": [
+                                        {
+                                            "id": "idcard",
+                                            "text": "身份证",
+                                            "checked": True,
+                                        },
+                                        {
+                                            "id": "charger",
+                                            "text": "充电宝",
+                                            "checked": False,
+                                        },
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    ],
+                    usage=usage,
+                )
+            if "[SKILL TRIGGER]" in last_user or "先问口味" in last_user:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="call-skill-reply",
+                            name="send_reply",
+                            arguments_json=json.dumps(
+                                {
+                                    "text": "探店技能已执行：先问口味再推荐"
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    ],
+                    usage=usage,
+                )
             if "混合任务" in last_user:
                 return LLMResponse(
                     content="",
@@ -428,6 +476,12 @@ async def test_v23_end_to_end_cards_status_mentions_slash_and_kv_cache(
     )
     manager: AgentRuntimeManager | None = None
     try:
+        health_resp = await http.get("/health")
+        assert health_resp.status_code == 200, health_resp.text
+        health_body = health_resp.json()
+        assert health_body["service"] == "catchat"
+        assert health_body["version"] == "2.3.0"
+
         admin_login = await http.post(
             "/api/auth/login",
             json={"username": "admin", "password": "admin-pass"},
@@ -669,6 +723,82 @@ async def test_v23_end_to_end_cards_status_mentions_slash_and_kv_cache(
         assert "拉面 1 票" in latest_phase2_prompt
         assert "更新了投票" in latest_phase2_prompt
         await _settle_actor(actor, store)
+
+        # Shared checklist card: initial checked item respected, then a user
+        # unchecks it and Bot's passive summary must not keep reporting it.
+        checklist_req = await http.post(
+            f"/api/conversations/{admin_conv_id}/messages",
+            headers=admin_headers,
+            json={"type": "text", "text": "发个出行清单吧"},
+        )
+        assert checklist_req.status_code == 201, checklist_req.text
+
+        async def find_checklist_card() -> dict[str, Any] | None:
+            for message in reversed(
+                await conversation_messages(admin_conv_id)
+            ):
+                if (
+                    message.get("senderType") == "bot"
+                    and message.get("type") == "card"
+                    and isinstance(message.get("card"), dict)
+                    and message["card"].get("title") == "出行清单"
+                ):
+                    return message
+            return None
+
+        checklist_message = await _wait_value(
+            find_checklist_card,
+            timeout=12.0,
+            label="bot checklist card message",
+        )
+        checklist_message_id = checklist_message["id"]
+        checklist_card = checklist_message["card"]
+        assert checklist_card["cardType"] == "checklist"
+        assert checklist_card["items"][0]["checked"] is True
+        assert checklist_card["items"][1]["checked"] is False
+        assert "idcard" in checklist_card["state"]["checkedIds"]
+        await _settle_actor(actor, store)
+
+        checklist_phase2_before = len(llm.phase2_calls)
+        checklist_triage_before = llm.triage_calls
+        uncheck_resp = await http.post(
+            f"/api/messages/{checklist_message_id}/card-action",
+            headers=admin_headers,
+            json={"action": "toggle", "itemId": "idcard"},
+        )
+        assert uncheck_resp.status_code == 200, uncheck_resp.text
+        unchecked_card = uncheck_resp.json()["card"]
+        assert unchecked_card["items"][0]["checked"] is False
+        assert unchecked_card["state"]["checkedIds"] == []
+
+        async def checklist_update_event() -> Any:
+            for event in store.fetch_unprocessed(0):
+                meta = event.meta if isinstance(event.meta, dict) else {}
+                if (
+                    meta.get("event") == "message.card.updated"
+                    and meta.get("passive_only") is True
+                    and meta.get("message_id") == checklist_message_id
+                    and "更新了清单「出行清单」" in str(event.content or "")
+                ):
+                    return event
+            return None
+
+        checklist_event = await _wait_value(
+            checklist_update_event,
+            timeout=10.0,
+            label="passive checklist card update event",
+        )
+        assert "身份证" not in str(checklist_event.content or "")
+        assert "暂无勾选项" in str(checklist_event.content or "")
+        await _wait_until(
+            lambda: int(store.get_last_processed_seq())
+            >= int(checklist_event.seq),
+            timeout=8.0,
+            label="passive checklist event processed",
+        )
+        await _settle_actor(actor, store)
+        assert len(llm.phase2_calls) == checklist_phase2_before
+        assert llm.triage_calls == checklist_triage_before
 
         # ------------------------------------------------------------------
         # 2) Feed @mention bypasses triage; unmentioned still Default-No
@@ -963,7 +1093,27 @@ async def test_v23_end_to_end_cards_status_mentions_slash_and_kv_cache(
         command_body = command_resp.json()
         assert command_body["ok"] is True
         assert command_body["data"]["skillSlug"] == "weekend-food"
+        assert command_body["data"]["woken"] is True
+        assert "已唤醒" in str(command_body.get("message") or "")
         assert "先问口味" in command_body["data"]["content"]
+        skill_reply = await _wait_value(
+            lambda: bot_message_with(
+                admin_conv_id, "探店技能已执行"
+            ),
+            timeout=15.0,
+            label="bot skill command conversation reply",
+        )
+        assert "先问口味再推荐" in str(skill_reply.get("text") or "")
+        await _wait_until(
+            lambda: any(
+                isinstance(event.meta, dict)
+                and event.meta.get("skill_slug") == "weekend-food"
+                for event in store.fetch_unprocessed(0)
+            ),
+            timeout=8.0,
+            label="skill trigger event injected",
+        )
+        await _settle_actor(actor, store)
 
         # Final KV cache invariant after all mixed actions.
         final_epoch = store.get_current_epoch()
