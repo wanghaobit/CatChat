@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .cards import build_card_view
 from .db import ChatDatabase
 from .serializers import (
     bot_profile,
@@ -165,16 +166,58 @@ async def broadcast_user_updated(
 
 
 async def broadcast_bot_updated(
-    hub: WebSocketHub, bot_row: dict[str, Any]
+    hub: WebSocketHub,
+    bot_row: dict[str, Any],
+    *,
+    status_source: str | None = None,
 ) -> None:
     online = (
         hub.is_bot_online(bot_row["id"])
         if hasattr(hub, "is_bot_online")
         else False
     )
-    payload = {
+    payload: dict[str, Any] = {
         "type": "bot.updated",
         "bot": bot_profile(bot_row, online),
     }
+    if status_source is not None:
+        payload["statusSource"] = status_source
     await hub.broadcast_to_all_users(payload)
     await hub.send_to_bot(bot_row["id"], payload)
+
+
+async def broadcast_card_updated(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    message_row: dict[str, Any],
+    card_data: dict[str, Any],
+    actor: dict[str, Any],
+    updated_at: int,
+) -> None:
+    conv_id = str(message_row["conversation_id"])
+    message_id = str(message_row["id"])
+    user_ids, bot_ids = conversation_member_ids(db, conv_id)
+    actions = db.get_card_actions(message_id)
+
+    def payload_for(
+        viewer_type: str, viewer_id: str
+    ) -> dict[str, Any]:
+        return {
+            "type": "message.card.updated",
+            "conversationId": conv_id,
+            "messageId": message_id,
+            "actor": actor,
+            "card": build_card_view(
+                card_data, actions, viewer_type, viewer_id
+            ),
+            "updatedAt": int(updated_at),
+        }
+
+    for user_id in user_ids:
+        await hub.send_to_user(
+            user_id, payload_for("user", user_id)
+        )
+    for bot_id in bot_ids:
+        await hub.send_to_bot(
+            bot_id, payload_for("bot", bot_id)
+        )

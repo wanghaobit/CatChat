@@ -35,12 +35,14 @@ class RuntimeBusBridge:
         path: str,
         *,
         json_body: Any = None,
+        params: Mapping[str, str] | None = None,
     ) -> Any:
         try:
             response = await self._client.request(
                 method.upper(),
                 self._url(path),
                 json=json_body,
+                params=params,
             )
         except httpx.HTTPError as exc:
             raise ApiError(
@@ -100,6 +102,16 @@ class RuntimeBusBridge:
             "POST",
             f"/local/bots/{account}/slash",
             json_body=payload,
+        )
+
+    async def get_slash_commands(
+        self, bot_id: str, is_admin: bool
+    ) -> Any:
+        account = quote(str(bot_id), safe="")
+        return await self.request(
+            "GET",
+            f"/local/bots/{account}/slash-commands",
+            params={"isAdmin": "true" if is_admin else "false"},
         )
 
     async def get_config(self) -> Any:

@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import re
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
@@ -14,11 +15,266 @@ from .errors import forbidden, not_found, validation_error
 from .schemas import (
     CreateFeedPostRequest,
     CreateFeedReplyRequest,
+    MarkNotificationsReadRequest,
 )
-from .serializers import feed_post_view, feed_reply_view
+from .serializers import (
+    feed_notification_view,
+    feed_post_view,
+    feed_reply_view,
+)
 from .ws_hub import WebSocketHub
 
 router = APIRouter()
+
+_FEED_MENTION_RE = re.compile(
+    r"@([^\s@，,。.!！?？:：;；()（）\[\]【】\"'<>]+)"
+)
+
+
+def _notification_preview(text: Any, fallback: str = "") -> str:
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:120]
+
+
+def resolve_feed_mentions(
+    db: ChatDatabase,
+    content: str,
+    mentioned_bot_ids: Iterable[str] | None = None,
+    mentioned_user_ids: Iterable[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Merge explicit mention IDs with @displayName matches, ignoring invalid."""
+
+    bot_ids: list[str] = []
+    user_ids: list[str] = []
+
+    def add_bot(bot_id: str) -> None:
+        if bot_id and bot_id not in bot_ids:
+            bot_ids.append(bot_id)
+
+    def add_user(user_id: str) -> None:
+        if user_id and user_id not in user_ids:
+            user_ids.append(user_id)
+
+    for raw in mentioned_bot_ids or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        bot = db.get_bot(value) or db.get_bot_by_account(value)
+        if bot is not None:
+            add_bot(str(bot["id"]))
+    for raw in mentioned_user_ids or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        user = db.get_user(value)
+        if user is not None:
+            add_user(str(user["id"]))
+
+    text = str(content or "")
+    if text:
+        bot_names = {
+            str(bot.get("display_name") or "").strip().casefold(): bot
+            for bot in db.list_bots()
+            if str(bot.get("display_name") or "").strip()
+        }
+        user_names = {
+            str(user.get("display_name") or "").strip().casefold(): user
+            for user in db.list_users()
+            if str(user.get("display_name") or "").strip()
+        }
+        for token in _FEED_MENTION_RE.findall(text):
+            name = token.strip().casefold()
+            if not name:
+                continue
+            bot = bot_names.get(name)
+            if bot is not None:
+                add_bot(str(bot["id"]))
+            user = user_names.get(name)
+            if user is not None:
+                add_user(str(user["id"]))
+    return bot_ids, user_ids
+
+
+def _mentioned_bot_ids(row: Mapping[str, Any]) -> list[str]:
+    return [
+        str(item)
+        for item in ChatDatabase.parse_json_list(
+            row.get("mentioned_bot_ids_json")
+        )
+    ]
+
+
+def _mentioned_user_ids(row: Mapping[str, Any]) -> list[str]:
+    return [
+        str(item)
+        for item in ChatDatabase.parse_json_list(
+            row.get("mentioned_user_ids_json")
+        )
+    ]
+
+
+async def _create_notification_and_push(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    *,
+    recipient_user_id: str,
+    actor_type: str,
+    actor_id: str,
+    kind: str,
+    post_id: str,
+    reply_id: str | None = None,
+    preview: str = "",
+    dedupe: bool = False,
+) -> None:
+    if not recipient_user_id:
+        return
+    if actor_type == "user" and recipient_user_id == actor_id:
+        return
+    if db.get_user(recipient_user_id) is None:
+        return
+    notification = await db.write_transaction(
+        db.create_feed_notification,
+        recipient_user_id,
+        actor_type,
+        actor_id,
+        kind,
+        post_id,
+        reply_id=reply_id,
+        preview=preview,
+        dedupe=dedupe,
+    )
+    if notification is None:
+        return
+    unread_count = db.count_unread_feed_notifications(recipient_user_id)
+    await hub.send_to_user(
+        recipient_user_id,
+        {
+            "type": "feed.notification.created",
+            "notification": feed_notification_view(db, hub, notification),
+            "unreadCount": unread_count,
+        },
+    )
+
+
+async def notify_feed_post_mentions(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    post_row: Mapping[str, Any],
+    mentioned_user_ids: Iterable[str],
+) -> None:
+    actor_type = str(post_row["author_type"])
+    actor_id = str(post_row["author_id"])
+    preview = _notification_preview(post_row.get("content"), "[动态]")
+    for user_id in _unique(str(uid) for uid in mentioned_user_ids):
+        await _create_notification_and_push(
+            db,
+            hub,
+            recipient_user_id=user_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            kind="mention",
+            post_id=str(post_row["id"]),
+            preview=preview,
+        )
+
+
+async def notify_feed_like_created(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    post_row: Mapping[str, Any],
+    *,
+    actor_type: str,
+    actor_id: str,
+) -> None:
+    if post_row["author_type"] != "user":
+        return
+    recipient = str(post_row["author_id"])
+    preview = _notification_preview(post_row.get("content"), "[动态]")
+    await _create_notification_and_push(
+        db,
+        hub,
+        recipient_user_id=recipient,
+        actor_type=actor_type,
+        actor_id=actor_id,
+        kind="like",
+        post_id=str(post_row["id"]),
+        preview=preview,
+        dedupe=True,
+    )
+
+
+async def notify_feed_reply_created(
+    db: ChatDatabase,
+    hub: WebSocketHub,
+    post_row: Mapping[str, Any],
+    reply_row: Mapping[str, Any],
+    parent_reply: Mapping[str, Any] | None,
+    mentioned_user_ids: Iterable[str],
+) -> None:
+    actor_type = str(reply_row["author_type"])
+    actor_id = str(reply_row["author_id"])
+    preview = _notification_preview(reply_row.get("content"), "[评论]")
+    recipients: list[str] = []
+
+    def add_reply_recipient(user_id: str) -> None:
+        if user_id and user_id not in recipients:
+            recipients.append(user_id)
+
+    if post_row["author_type"] == "user":
+        add_reply_recipient(str(post_row["author_id"]))
+    if (
+        parent_reply is not None
+        and parent_reply["author_type"] == "user"
+    ):
+        add_reply_recipient(str(parent_reply["author_id"]))
+    for user_id in recipients:
+        await _create_notification_and_push(
+            db,
+            hub,
+            recipient_user_id=user_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            kind="reply",
+            post_id=str(post_row["id"]),
+            reply_id=str(reply_row["id"]),
+            preview=preview,
+        )
+    for user_id in _unique(str(uid) for uid in mentioned_user_ids):
+        await _create_notification_and_push(
+            db,
+            hub,
+            recipient_user_id=user_id,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            kind="mention",
+            post_id=str(post_row["id"]),
+            reply_id=str(reply_row["id"]),
+            preview=preview,
+        )
+
+
+async def _broadcast_feed_payload_to_bots(
+    hub: WebSocketHub,
+    payload: Mapping[str, Any],
+    mentioned_bot_ids: Iterable[str],
+    *,
+    exclude_bot_id: str | None,
+) -> None:
+    mentioned = {str(item) for item in mentioned_bot_ids}
+    online_ids = getattr(hub, "online_bot_ids", None)
+    if callable(online_ids) and hasattr(hub, "send_to_bot"):
+        for bot_id in sorted(online_ids()):
+            if exclude_bot_id and bot_id == exclude_bot_id:
+                continue
+            frame = dict(payload)
+            frame["wasMentioned"] = bot_id in mentioned
+            await hub.send_to_bot(bot_id, frame)
+        return
+    await hub.broadcast_to_bots(
+        dict(payload), exclude_bot_id=exclude_bot_id
+    )
 
 
 def _unique(values: Iterable[str]) -> list[str]:
@@ -76,7 +332,12 @@ async def broadcast_feed_post_created(
     exclude_bot_id = (
         post_row["author_id"] if post_row["author_type"] == "bot" else None
     )
-    await hub.broadcast_to_bots(payload, exclude_bot_id=exclude_bot_id)
+    await _broadcast_feed_payload_to_bots(
+        hub,
+        payload,
+        _mentioned_bot_ids(post_row),
+        exclude_bot_id=exclude_bot_id,
+    )
 
 
 async def broadcast_feed_reply_created(
@@ -101,7 +362,12 @@ async def broadcast_feed_reply_created(
     exclude_bot_id = (
         reply_row["author_id"] if reply_row["author_type"] == "bot" else None
     )
-    await hub.broadcast_to_bots(bot_payload, exclude_bot_id=exclude_bot_id)
+    await _broadcast_feed_payload_to_bots(
+        hub,
+        bot_payload,
+        _mentioned_bot_ids(reply_row),
+        exclude_bot_id=exclude_bot_id,
+    )
 
 
 async def broadcast_feed_like_updated(
@@ -152,16 +418,22 @@ async def list_feed_posts(
     limit: int = Query(default=20, ge=1),
     tag: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    author_type: str | None = Query(default=None, alias="authorType"),
+    author_id: str | None = Query(default=None, alias="authorId"),
     user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
+    if author_type is not None and author_type not in {"user", "bot"}:
+        raise validation_error("authorType 必须为 user 或 bot")
     rows, has_more = db.list_feed_posts(
         limit=limit,
         before=before,
         before_id=before_id,
         tag=tag,
         q=q,
+        author_type=author_type,
+        author_id=author_id,
     )
     return {
         "posts": [
@@ -188,6 +460,12 @@ async def create_feed_post(
     upload_ids = validate_feed_uploads(
         db, payload.upload_ids, owner_type="user", owner_id=user["id"]
     )
+    mentioned_bots, mentioned_users = resolve_feed_mentions(
+        db,
+        payload.content,
+        payload.mentioned_bot_ids,
+        payload.mentioned_user_ids,
+    )
     post = await db.write_transaction(
         db.create_feed_post,
         "user",
@@ -195,8 +473,13 @@ async def create_feed_post(
         payload.content,
         payload.tags,
         upload_ids,
+        mentioned_bot_ids=mentioned_bots,
+        mentioned_user_ids=mentioned_users,
     )
     await broadcast_feed_post_created(db, hub, post)
+    await notify_feed_post_mentions(
+        db, hub, post, mentioned_users
+    )
     return {
         "post": feed_post_view(
             db, hub, post, viewer_type="user", viewer_id=user["id"]
@@ -250,7 +533,7 @@ async def like_feed_post(
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
-    _get_post_or_404(db, post_id)
+    post = _get_post_or_404(db, post_id)
     result = await db.write_transaction(
         db.like_feed_post, post_id, "user", user["id"]
     )
@@ -265,6 +548,13 @@ async def like_feed_post(
             actor_type="user",
             actor_id=user["id"],
             liked=True,
+        )
+        await notify_feed_like_created(
+            db,
+            hub,
+            post,
+            actor_type="user",
+            actor_id=user["id"],
         )
     return {"postId": post_id, "likeCount": like_count, "likedByMe": True}
 
@@ -321,12 +611,19 @@ async def create_feed_reply(
     upload_ids = validate_feed_uploads(
         db, payload.upload_ids, owner_type="user", owner_id=user["id"]
     )
+    parent_reply: dict[str, Any] | None = None
     if payload.parent_reply_id:
-        parent = db.get_feed_reply(payload.parent_reply_id)
-        if parent is None:
+        parent_reply = db.get_feed_reply(payload.parent_reply_id)
+        if parent_reply is None:
             raise not_found("上级评论不存在")
-        if parent["post_id"] != post_id:
+        if parent_reply["post_id"] != post_id:
             raise validation_error("上级评论不属于该动态")
+    mentioned_bots, mentioned_users = resolve_feed_mentions(
+        db,
+        payload.content,
+        payload.mentioned_bot_ids,
+        payload.mentioned_user_ids,
+    )
     reply = await db.write_transaction(
         db.create_feed_reply,
         post_id,
@@ -335,9 +632,19 @@ async def create_feed_reply(
         payload.content,
         parent_reply_id=payload.parent_reply_id,
         upload_ids=upload_ids,
+        mentioned_bot_ids=mentioned_bots,
+        mentioned_user_ids=mentioned_users,
     )
     updated_post = db.get_feed_post(post_id) or post
     await broadcast_feed_reply_created(db, hub, updated_post, reply)
+    await notify_feed_reply_created(
+        db,
+        hub,
+        updated_post,
+        reply,
+        parent_reply,
+        mentioned_users,
+    )
     return {"reply": feed_reply_view(db, hub, reply)}
 
 
@@ -366,3 +673,65 @@ async def delete_feed_reply(
         reply_id=reply_id,
     )
     return {"replyId": reply_id, "deleted": True}
+
+
+# ---------------------------------------------------------------------------
+# Feed interaction notifications
+# ---------------------------------------------------------------------------
+@router.get("/api/feed/notifications")
+async def get_feed_notifications(
+    limit: int = Query(default=30, ge=1, le=100),
+    before: int | None = Query(default=None, ge=0),
+    before_id: str = Query(default="", alias="beforeId"),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    rows, has_more = db.list_feed_notifications(
+        user["id"],
+        limit=limit,
+        before=before,
+        before_id=before_id,
+    )
+    return {
+        "notifications": [
+            feed_notification_view(db, hub, row) for row in rows
+        ],
+        "unreadCount": db.count_unread_feed_notifications(user["id"]),
+        "hasMore": has_more,
+    }
+
+
+@router.get("/api/feed/notifications/unread-count")
+async def get_feed_notifications_unread_count(
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> dict[str, Any]:
+    return {
+        "unreadCount": db.count_unread_feed_notifications(user["id"])
+    }
+
+
+@router.post("/api/feed/notifications/mark-read")
+async def mark_feed_notifications_read(
+    payload: MarkNotificationsReadRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> dict[str, Any]:
+    if payload.all:
+        await db.write_transaction(
+            db.mark_feed_notifications_read,
+            user["id"],
+            all_read=True,
+        )
+    elif payload.ids:
+        await db.write_transaction(
+            db.mark_feed_notifications_read,
+            user["id"],
+            all_read=False,
+            ids=payload.ids,
+        )
+    return {
+        "ok": True,
+        "unreadCount": db.count_unread_feed_notifications(user["id"]),
+    }

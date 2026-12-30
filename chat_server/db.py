@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS bots (
     avatar_upload_id TEXT,
     profile_source TEXT NOT NULL DEFAULT 'config',
     bio_source TEXT NOT NULL DEFAULT 'config',
+    status_emoji TEXT NOT NULL DEFAULT '',
+    status_text TEXT NOT NULL DEFAULT '',
+    status_updated_at INTEGER,
     created_at INTEGER NOT NULL
 );
 
@@ -92,11 +95,12 @@ CREATE TABLE IF NOT EXISTS messages (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     sender_type TEXT NOT NULL CHECK(sender_type IN ('user', 'bot')),
     sender_id TEXT NOT NULL,
-    message_type TEXT NOT NULL CHECK(message_type IN ('text', 'image', 'file', 'audio')),
+    message_type TEXT NOT NULL CHECK(message_type IN ('text', 'image', 'file', 'audio', 'card')),
     text TEXT,
     upload_id TEXT REFERENCES uploads(id),
     reply_to_id TEXT REFERENCES messages(id),
     mentioned_bot_ids TEXT NOT NULL DEFAULT '[]',
+    card_json TEXT,
     client_nonce TEXT,
     deleted_at INTEGER,
     deleted_by_type TEXT,
@@ -116,6 +120,8 @@ CREATE TABLE IF NOT EXISTS feed_posts (
     content TEXT NOT NULL,
     tags TEXT NOT NULL DEFAULT '[]',
     upload_ids TEXT NOT NULL DEFAULT '[]',
+    mentioned_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+    mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]',
     like_count INTEGER NOT NULL DEFAULT 0,
     reply_count INTEGER NOT NULL DEFAULT 0,
     last_reply_at INTEGER,
@@ -142,11 +148,69 @@ CREATE TABLE IF NOT EXISTS feed_replies (
     parent_reply_id TEXT REFERENCES feed_replies(id),
     content TEXT NOT NULL,
     upload_ids TEXT NOT NULL DEFAULT '[]',
+    mentioned_bot_ids_json TEXT NOT NULL DEFAULT '[]',
+    mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]',
     deleted_at INTEGER,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_feed_replies_post
     ON feed_replies(post_id, created_at ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS card_actions (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot')),
+    actor_id TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(message_id, actor_type, actor_id, action_key)
+);
+CREATE INDEX IF NOT EXISTS idx_card_actions_msg
+    ON card_actions(message_id);
+
+CREATE TABLE IF NOT EXISTS feed_notifications (
+    id TEXT PRIMARY KEY,
+    recipient_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot')),
+    actor_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('like', 'reply', 'mention')),
+    post_id TEXT NOT NULL REFERENCES feed_posts(id) ON DELETE CASCADE,
+    reply_id TEXT,
+    preview TEXT NOT NULL DEFAULT '',
+    read_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feed_notif_recipient
+    ON feed_notifications(recipient_user_id, created_at DESC, id DESC);
+"""
+
+_MESSAGES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    sender_type TEXT NOT NULL CHECK(sender_type IN ('user', 'bot')),
+    sender_id TEXT NOT NULL,
+    message_type TEXT NOT NULL CHECK(message_type IN ('text', 'image', 'file', 'audio', 'card')),
+    text TEXT,
+    upload_id TEXT REFERENCES uploads(id),
+    reply_to_id TEXT REFERENCES messages(id),
+    mentioned_bot_ids TEXT NOT NULL DEFAULT '[]',
+    card_json TEXT,
+    client_nonce TEXT,
+    deleted_at INTEGER,
+    deleted_by_type TEXT,
+    deleted_by_id TEXT,
+    created_at INTEGER NOT NULL
+);
+"""
+
+_MESSAGES_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_nonce
+    ON messages(sender_type, sender_id, client_nonce)
+    WHERE client_nonce IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_cursor
+    ON messages(conversation_id, created_at, id);
 """
 
 _TAG_RE = re.compile(r"#([^\s#]+)")
@@ -230,6 +294,7 @@ class ChatDatabase:
             self.conn.execute("PRAGMA foreign_keys = ON")
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA busy_timeout = 5000")
+            self._migrate_messages_table_for_card_support()
             self.conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
             self.conn.commit()
@@ -238,6 +303,85 @@ class ChatDatabase:
     def _table_columns(self, table: str) -> set[str]:
         rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {str(row["name"]) for row in rows}
+
+    def _migrate_messages_table_for_card_support(self) -> None:
+        """Rebuild old messages tables whose CHECK excludes ``type='card'``."""
+
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'messages'"
+        ).fetchone()
+        if row is None:
+            return
+        table_sql = str(row["sql"] or "")
+        old_columns = self._table_columns("messages")
+        has_card_type = "'card'" in table_sql or '"card"' in table_sql
+        if has_card_type and "card_json" in old_columns:
+            return
+
+        def col(name: str, fallback: str) -> str:
+            return name if name in old_columns else fallback
+
+        target_columns = [
+            "id",
+            "conversation_id",
+            "sender_type",
+            "sender_id",
+            "message_type",
+            "text",
+            "upload_id",
+            "reply_to_id",
+            "mentioned_bot_ids",
+            "card_json",
+            "client_nonce",
+            "deleted_at",
+            "deleted_by_type",
+            "deleted_by_id",
+            "created_at",
+        ]
+        selects = [
+            col("id", "NULL"),
+            col("conversation_id", "NULL"),
+            col("sender_type", "'user'"),
+            col("sender_id", "''"),
+            col("message_type", "'text'"),
+            col("text", "NULL"),
+            col("upload_id", "NULL"),
+            col("reply_to_id", "NULL"),
+            col("mentioned_bot_ids", "'[]'"),
+            col("card_json", "NULL"),
+            col("client_nonce", "NULL"),
+            col("deleted_at", "NULL"),
+            col("deleted_by_type", "NULL"),
+            col("deleted_by_id", "NULL"),
+            col("created_at", "0"),
+        ]
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        self.conn.execute("PRAGMA legacy_alter_table = ON")
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "DROP TABLE IF EXISTS messages_legacy_migration"
+                )
+                self.conn.execute(
+                    "ALTER TABLE messages RENAME TO messages_legacy_migration"
+                )
+                self.conn.execute(
+                    _MESSAGES_TABLE_SQL.strip().rstrip(";")
+                )
+                self.conn.execute(
+                    f"INSERT INTO messages ({', '.join(target_columns)}) "
+                    f"SELECT {', '.join(selects)} "
+                    "FROM messages_legacy_migration"
+                )
+                self.conn.execute(
+                    "DROP TABLE messages_legacy_migration"
+                )
+                self.conn.executescript(_MESSAGES_INDEX_SQL)
+        finally:
+            self.conn.execute("PRAGMA legacy_alter_table = OFF")
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def _migrate_schema(self) -> None:
         """Additive, backwards-compatible column migrations for old databases."""
@@ -258,6 +402,32 @@ class ChatDatabase:
                 "ALTER TABLE bots ADD COLUMN bio_source "
                 "TEXT NOT NULL DEFAULT 'config'"
             )
+        for column, definition in (
+            ("status_emoji", "TEXT NOT NULL DEFAULT ''"),
+            ("status_text", "TEXT NOT NULL DEFAULT ''"),
+            ("status_updated_at", "INTEGER"),
+        ):
+            if column not in bot_columns:
+                self.conn.execute(
+                    f"ALTER TABLE bots ADD COLUMN {column} {definition}"
+                )
+        message_columns = self._table_columns("messages")
+        if "card_json" not in message_columns:
+            self.conn.execute(
+                "ALTER TABLE messages ADD COLUMN card_json TEXT"
+            )
+        for table in ("feed_posts", "feed_replies"):
+            columns = self._table_columns(table)
+            if "mentioned_bot_ids_json" not in columns:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN "
+                    "mentioned_bot_ids_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "mentioned_user_ids_json" not in columns:
+                self.conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN "
+                    "mentioned_user_ids_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     # Backwards-friendly alias.
     init_schema = initialize
@@ -508,6 +678,9 @@ class ChatDatabase:
         avatar_upload_id: Any = UNSET,
         profile_source: Any = UNSET,
         bio_source: Any = UNSET,
+        status_emoji: Any = UNSET,
+        status_text: Any = UNSET,
+        status_updated_at: Any = UNSET,
     ) -> dict[str, Any] | None:
         fields: list[str] = []
         values: list[Any] = []
@@ -526,6 +699,15 @@ class ChatDatabase:
         if bio_source is not UNSET:
             fields.append("bio_source = ?")
             values.append(bio_source)
+        if status_emoji is not UNSET:
+            fields.append("status_emoji = ?")
+            values.append(status_emoji)
+        if status_text is not UNSET:
+            fields.append("status_text = ?")
+            values.append(status_text)
+        if status_updated_at is not UNSET:
+            fields.append("status_updated_at = ?")
+            values.append(status_updated_at)
         if not fields:
             return self.get_bot(bot_id)
         values.append(bot_id)
@@ -536,6 +718,20 @@ class ChatDatabase:
             if cur.rowcount == 0:
                 return None
         return self.get_bot(bot_id)
+
+    def update_bot_status(
+        self,
+        bot_id: str,
+        status_emoji: str,
+        status_text: str,
+        status_updated_at: int | None,
+    ) -> dict[str, Any] | None:
+        return self.update_bot_profile(
+            bot_id,
+            status_emoji=status_emoji,
+            status_text=status_text,
+            status_updated_at=status_updated_at,
+        )
 
     def reset_bot_token(self, bot_id: str) -> str | None:
         if self.get_bot(bot_id) is None:
@@ -573,6 +769,17 @@ class ChatDatabase:
             """,
             (conversation_id, member_type, member_id, role, joined_at),
         )
+
+    def get_direct_conversation(
+        self, creator_id: str, target_type: str, target_id: str
+    ) -> dict[str, Any] | None:
+        direct_key = self._direct_key(creator_id, target_type, target_id)
+        with self._db_lock:
+            row = self.conn.execute(
+                "SELECT * FROM conversations WHERE direct_key = ?",
+                (direct_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
 
     def get_or_create_direct(
         self, creator_id: str, target_type: str, target_id: str
@@ -699,6 +906,18 @@ class ChatDatabase:
                 (bot_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_bot_member_ids_ordered(self, conv_id: str) -> list[str]:
+        with self._db_lock:
+            rows = self.conn.execute(
+                """
+                SELECT member_id FROM conversation_members
+                WHERE conversation_id = ? AND member_type = 'bot'
+                ORDER BY rowid ASC
+                """,
+                (conv_id,),
+            ).fetchall()
+        return [str(row["member_id"]) for row in rows]
 
     def get_members(self, conv_id: str) -> list[dict[str, Any]]:
         with self._db_lock:
@@ -977,6 +1196,7 @@ class ChatDatabase:
         upload_id: str | None = None,
         reply_to_id: str | None = None,
         mentioned_bot_ids: Iterable[str] | None = None,
+        card_json: str | None = None,
         client_nonce: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         mentioned = list(dict.fromkeys(mentioned_bot_ids or []))
@@ -1001,9 +1221,10 @@ class ChatDatabase:
                         INSERT INTO messages
                             (id, conversation_id, sender_type, sender_id,
                              message_type, text, upload_id, reply_to_id,
-                             mentioned_bot_ids, client_nonce, deleted_at,
-                             deleted_by_type, deleted_by_id, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL,
+                             mentioned_bot_ids, card_json, client_nonce,
+                             deleted_at, deleted_by_type, deleted_by_id,
+                             created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL,
                                 NULL, ?)
                         """,
                         (
@@ -1016,6 +1237,7 @@ class ChatDatabase:
                             upload_id,
                             reply_to_id,
                             json.dumps(mentioned, ensure_ascii=False),
+                            card_json,
                             client_nonce,
                             ts,
                         ),
@@ -1180,6 +1402,82 @@ class ChatDatabase:
             return self.get_message(message_id)
 
     # ------------------------------------------------------------------
+    # Card actions
+    # ------------------------------------------------------------------
+    def get_card_actions(self, message_id: str) -> list[dict[str, Any]]:
+        with self._db_lock:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM card_actions
+                WHERE message_id = ?
+                ORDER BY updated_at ASC, rowid ASC
+                """,
+                (message_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def apply_card_action(
+        self,
+        message_id: str,
+        actor_type: str,
+        actor_id: str,
+        action_key: str,
+        *,
+        mode: str = "toggle",
+    ) -> bool:
+        """Atomically toggle/select one card action and return selected state."""
+
+        ts = self._next_timestamp()
+        with self._db_lock, self.conn:
+            existing = self.conn.execute(
+                """
+                SELECT 1 FROM card_actions
+                WHERE message_id = ? AND actor_type = ? AND actor_id = ?
+                  AND action_key = ? AND value = '1'
+                """,
+                (message_id, actor_type, actor_id, action_key),
+            ).fetchone()
+            if existing is not None:
+                self.conn.execute(
+                    """
+                    DELETE FROM card_actions
+                    WHERE message_id = ? AND actor_type = ?
+                      AND actor_id = ? AND action_key = ?
+                    """,
+                    (message_id, actor_type, actor_id, action_key),
+                )
+                return False
+            if mode == "single":
+                self.conn.execute(
+                    """
+                    DELETE FROM card_actions
+                    WHERE message_id = ? AND actor_type = ?
+                      AND actor_id = ?
+                    """,
+                    (message_id, actor_type, actor_id),
+                )
+            action_id = _new_id()
+            self.conn.execute(
+                """
+                INSERT INTO card_actions
+                    (id, message_id, actor_type, actor_id, action_key,
+                     value, updated_at)
+                VALUES (?, ?, ?, ?, ?, '1', ?)
+                ON CONFLICT(message_id, actor_type, actor_id, action_key)
+                DO UPDATE SET value = '1', updated_at = excluded.updated_at
+                """,
+                (
+                    action_id,
+                    message_id,
+                    actor_type,
+                    actor_id,
+                    action_key,
+                    ts,
+                ),
+            )
+        return True
+
+    # ------------------------------------------------------------------
     # Uploads
     # ------------------------------------------------------------------
     def create_upload(
@@ -1282,19 +1580,24 @@ class ChatDatabase:
         content: str,
         tags: Iterable[str] | None = None,
         upload_ids: Iterable[str] | None = None,
+        mentioned_bot_ids: Iterable[str] | None = None,
+        mentioned_user_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         post_id = _new_id()
         ts = self._next_timestamp()
         normalized_tags = normalize_tags(tags, content)
         normalized_uploads = list(dict.fromkeys(upload_ids or []))
+        normalized_bots = list(dict.fromkeys(mentioned_bot_ids or []))
+        normalized_users = list(dict.fromkeys(mentioned_user_ids or []))
         with self._db_lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO feed_posts
                     (id, author_type, author_id, content, tags, upload_ids,
+                     mentioned_bot_ids_json, mentioned_user_ids_json,
                      like_count, reply_count, last_reply_at, deleted_at,
                      created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, NULL, ?)
                 """,
                 (
                     post_id,
@@ -1303,6 +1606,8 @@ class ChatDatabase:
                     content,
                     json.dumps(normalized_tags, ensure_ascii=False),
                     json.dumps(normalized_uploads, ensure_ascii=False),
+                    json.dumps(normalized_bots, ensure_ascii=False),
+                    json.dumps(normalized_users, ensure_ascii=False),
                     ts,
                 ),
             )
@@ -1331,10 +1636,13 @@ class ChatDatabase:
         before_id: str = "",
         tag: str | None = None,
         q: str | None = None,
+        author_type: str | None = None,
+        author_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         limit = max(1, min(int(limit), 100))
         tag_filter = tag.strip().lstrip("#") if tag else ""
         query = q.strip().lower() if q else ""
+        author_id_filter = str(author_id).strip() if author_id else ""
         with self._db_lock:
             rows = self.conn.execute(
                 """
@@ -1358,6 +1666,10 @@ class ChatDatabase:
                         continue
                 elif created_at >= int(before):
                     continue
+            if author_type and row["author_type"] != author_type:
+                continue
+            if author_id_filter and row["author_id"] != author_id_filter:
+                continue
             if tag_filter and tag_filter not in _json_list(row["tags"]):
                 continue
             if query and query not in str(row["content"]).lower():
@@ -1479,17 +1791,22 @@ class ChatDatabase:
         *,
         parent_reply_id: str | None = None,
         upload_ids: Iterable[str] | None = None,
+        mentioned_bot_ids: Iterable[str] | None = None,
+        mentioned_user_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         reply_id = _new_id()
         ts = self._next_timestamp()
         normalized_uploads = list(dict.fromkeys(upload_ids or []))
+        normalized_bots = list(dict.fromkeys(mentioned_bot_ids or []))
+        normalized_users = list(dict.fromkeys(mentioned_user_ids or []))
         with self._db_lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO feed_replies
                     (id, post_id, author_type, author_id, parent_reply_id,
-                     content, upload_ids, deleted_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                     content, upload_ids, mentioned_bot_ids_json,
+                     mentioned_user_ids_json, deleted_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
                 """,
                 (
                     reply_id,
@@ -1499,6 +1816,8 @@ class ChatDatabase:
                     parent_reply_id,
                     content,
                     json.dumps(normalized_uploads, ensure_ascii=False),
+                    json.dumps(normalized_bots, ensure_ascii=False),
+                    json.dumps(normalized_users, ensure_ascii=False),
                     ts,
                 ),
             )
@@ -1602,6 +1921,168 @@ class ChatDatabase:
                 (author_type, author_id, int(since_ms)),
             ).fetchone()
         return int(row["n"])
+
+    def count_feed_posts_by_author(
+        self, author_type: str, author_id: str
+    ) -> int:
+        with self._db_lock:
+            row = self.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM feed_posts
+                WHERE author_type = ? AND author_id = ?
+                  AND deleted_at IS NULL
+                """,
+                (author_type, author_id),
+            ).fetchone()
+        return int(row["n"])
+
+    # ------------------------------------------------------------------
+    # Feed notifications
+    # ------------------------------------------------------------------
+    def create_feed_notification(
+        self,
+        recipient_user_id: str,
+        actor_type: str,
+        actor_id: str,
+        kind: str,
+        post_id: str,
+        *,
+        reply_id: str | None = None,
+        preview: str = "",
+        dedupe: bool = False,
+    ) -> dict[str, Any] | None:
+        with self._db_lock:
+            if dedupe:
+                existing = self.conn.execute(
+                    """
+                    SELECT * FROM feed_notifications
+                    WHERE recipient_user_id = ? AND actor_type = ?
+                      AND actor_id = ? AND kind = ? AND post_id = ?
+                      AND (reply_id IS ? OR (reply_id IS NULL AND ? IS NULL))
+                    ORDER BY created_at ASC LIMIT 1
+                    """,
+                    (
+                        recipient_user_id,
+                        actor_type,
+                        actor_id,
+                        kind,
+                        post_id,
+                        reply_id,
+                        reply_id,
+                    ),
+                ).fetchone()
+                if existing is not None:
+                    return None
+            notification_id = _new_id()
+            ts = self._next_timestamp()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO feed_notifications
+                        (id, recipient_user_id, actor_type, actor_id, kind,
+                         post_id, reply_id, preview, read_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        notification_id,
+                        recipient_user_id,
+                        actor_type,
+                        actor_id,
+                        kind,
+                        post_id,
+                        reply_id,
+                        preview,
+                        ts,
+                    ),
+                )
+        return self.get_feed_notification(notification_id)
+
+    def get_feed_notification(
+        self, notification_id: str
+    ) -> dict[str, Any] | None:
+        with self._db_lock:
+            return self._row(
+                self.conn.execute(
+                    "SELECT * FROM feed_notifications WHERE id = ?",
+                    (notification_id,),
+                ).fetchone()
+            )
+
+    def list_feed_notifications(
+        self,
+        recipient_user_id: str,
+        *,
+        limit: int = 30,
+        before: int | None = None,
+        before_id: str = "",
+    ) -> tuple[list[dict[str, Any]], bool]:
+        limit = max(1, min(int(limit), 100))
+        where = ["recipient_user_id = ?"]
+        params: list[Any] = [recipient_user_id]
+        if before is not None:
+            if before_id:
+                where.append(
+                    "(created_at < ? OR (created_at = ? AND id < ?))"
+                )
+                params.extend([int(before), int(before), before_id])
+            else:
+                where.append("created_at < ?")
+                params.append(int(before))
+        with self._db_lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT * FROM feed_notifications
+                WHERE {' AND '.join(where)}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                [*params, limit + 1],
+            ).fetchall()
+        has_more = len(rows) > limit
+        return [dict(row) for row in rows[:limit]], has_more
+
+    def count_unread_feed_notifications(self, recipient_user_id: str) -> int:
+        with self._db_lock:
+            row = self.conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM feed_notifications
+                WHERE recipient_user_id = ? AND read_at IS NULL
+                """,
+                (recipient_user_id,),
+            ).fetchone()
+        return int(row["n"])
+
+    def mark_feed_notifications_read(
+        self,
+        recipient_user_id: str,
+        *,
+        all_read: bool = False,
+        ids: Iterable[str] | None = None,
+    ) -> int:
+        target_ids = list(dict.fromkeys(ids or []))
+        if not all_read and not target_ids:
+            return 0
+        ts = self._next_timestamp()
+        with self._db_lock, self.conn:
+            if all_read:
+                cur = self.conn.execute(
+                    """
+                    UPDATE feed_notifications SET read_at = ?
+                    WHERE recipient_user_id = ? AND read_at IS NULL
+                    """,
+                    (ts, recipient_user_id),
+                )
+            else:
+                placeholders = ",".join("?" for _ in target_ids)
+                cur = self.conn.execute(
+                    f"""
+                    UPDATE feed_notifications SET read_at = ?
+                    WHERE recipient_user_id = ? AND read_at IS NULL
+                      AND id IN ({placeholders})
+                    """,
+                    [ts, recipient_user_id, *target_ids],
+                )
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # Small helpers used by serializers

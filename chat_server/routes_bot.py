@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import json
+import time
 from collections.abc import Iterable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
+from .cards import card_summary, validate_card
 from .config import ServerConfig
 from .db import ChatDatabase
 from .delivery import (
@@ -35,12 +38,17 @@ from .routes_feed import (
     broadcast_feed_like_updated,
     broadcast_feed_post_created,
     broadcast_feed_reply_created,
+    notify_feed_like_created,
+    notify_feed_post_mentions,
+    notify_feed_reply_created,
+    resolve_feed_mentions,
     validate_feed_uploads,
 )
 from .schemas import (
     BotProfileUpdateRequest,
     BotSendMessageRequest,
     BotSignatureUpdateRequest,
+    BotStatusUpdateRequest,
     CreateFeedPostRequest,
     CreateFeedReplyRequest,
     TypingRequest,
@@ -152,6 +160,39 @@ async def update_bot_signature(
     return {"bot": bot_profile(updated, hub.is_bot_online(updated["id"]))}
 
 
+@router.put("/internal/bots/status")
+async def update_bot_status(
+    payload: BotStatusUpdateRequest,
+    bot: dict[str, Any] = Depends(get_current_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    emoji = payload.status_emoji.strip()
+    if "\n" in emoji or "\r" in emoji:
+        raise validation_error("statusEmoji 不能包含换行")
+    if len(emoji) > 8:
+        raise validation_error("statusEmoji 不能超过 8 个字符")
+    text = payload.status_text.strip()
+    if "\n" in text or "\r" in text:
+        raise validation_error("statusText 不能包含换行")
+    if len(text) > 16:
+        raise validation_error("statusText 不能超过 16 个字符")
+    updated_at = int(time.time() * 1000) if text else None
+    if not text:
+        emoji = ""
+    updated = await db.write_transaction(
+        db.update_bot_status,
+        bot["id"],
+        emoji,
+        text,
+        updated_at,
+    )
+    if updated is None:
+        raise not_found("Bot 不存在")
+    await broadcast_bot_updated(hub, updated, status_source="bot")
+    return {"bot": bot_profile(updated, hub.is_bot_online(updated["id"]))}
+
+
 @router.get("/internal/conversations")
 async def list_bot_conversations(
     bot: dict[str, Any] = Depends(get_current_bot),
@@ -231,8 +272,23 @@ async def post_bot_message(
             if existing["conversation_id"] != conv_id:
                 raise conflict("clientNonce 已在其他会话中使用")
             response.status_code = 200
-            return {"message": message_view(db, hub, existing)}
+            return {
+                "message": message_view(
+                    db, hub, existing, viewer_type="bot", viewer_id=bot["id"]
+                )
+            }
+    card_data: dict[str, Any] | None = None
+    effective_text = payload.text
+    if payload.type == "card":
+        try:
+            card_data = validate_card(payload.card)
+        except ValueError as exc:
+            raise validation_error(str(exc)) from exc
+        if not str(effective_text or "").strip():
+            effective_text = card_summary(card_data)
     if payload.upload_id:
+        if payload.type == "card":
+            raise validation_error("卡片消息不支持 uploadId")
         upload = db.get_upload(payload.upload_id)
         if upload is None:
             raise not_found("附件不存在")
@@ -252,7 +308,9 @@ async def post_bot_message(
 
     settings = db.get_settings(conv_id)
     loop_text = (
-        payload.text if payload.text is not None else f"<{payload.type}>"
+        effective_text
+        if effective_text is not None
+        else f"<{payload.type}>"
     )
     breaker_error = coord.check_emergency_breaker(
         conv_id,
@@ -271,23 +329,36 @@ async def post_bot_message(
         "bot",
         bot["id"],
         payload.type,
-        text=payload.text,
+        text=effective_text,
         upload_id=payload.upload_id,
         reply_to_id=payload.reply_to_id,
         mentioned_bot_ids=mentioned,
+        card_json=(
+            json.dumps(card_data, ensure_ascii=False)
+            if card_data is not None
+            else None
+        ),
         client_nonce=payload.client_nonce,
     )
     if not created:
         if row["conversation_id"] != conv_id:
             raise conflict("clientNonce 已在其他会话中使用")
         response.status_code = 200
-        return {"message": message_view(db, hub, row)}
+        return {
+            "message": message_view(
+                db, hub, row, viewer_type="bot", viewer_id=bot["id"]
+            )
+        }
     coord.record_bot_message(conv_id, bot["id"], loop_text)
     conv = db.get_conversation(conv_id) or conv
     await broadcast_message_created(db, hub, conv_id, row)
     await notify_message_inbound(db, hub, coord, conv, row)
     response.status_code = 201
-    return {"message": message_view(db, hub, row)}
+    return {
+        "message": message_view(
+            db, hub, row, viewer_type="bot", viewer_id=bot["id"]
+        )
+    }
 
 
 @router.delete("/internal/conversations/{conv_id}/messages/{msg_id}")
@@ -405,6 +476,12 @@ async def create_feed_post_internal(
     upload_ids = validate_feed_uploads(
         db, payload.upload_ids, owner_type="bot", owner_id=bot["id"]
     )
+    mentioned_bots, mentioned_users = resolve_feed_mentions(
+        db,
+        payload.content,
+        payload.mentioned_bot_ids,
+        payload.mentioned_user_ids,
+    )
     post = await db.write_transaction(
         db.create_feed_post,
         "bot",
@@ -412,9 +489,12 @@ async def create_feed_post_internal(
         payload.content,
         payload.tags,
         upload_ids,
+        mentioned_bot_ids=mentioned_bots,
+        mentioned_user_ids=mentioned_users,
     )
     coord.record_feed_post(bot["id"])
     await broadcast_feed_post_created(db, hub, post)
+    await notify_feed_post_mentions(db, hub, post, mentioned_users)
     return {
         "post": feed_post_view(
             db, hub, post, viewer_type="bot", viewer_id=bot["id"]
@@ -446,7 +526,7 @@ async def like_feed_post_internal(
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
-    _get_feed_post_or_404(db, post_id)
+    post = _get_feed_post_or_404(db, post_id)
     result = await db.write_transaction(
         db.like_feed_post, post_id, "bot", bot["id"]
     )
@@ -461,6 +541,13 @@ async def like_feed_post_internal(
             actor_type="bot",
             actor_id=bot["id"],
             liked=True,
+        )
+        await notify_feed_like_created(
+            db,
+            hub,
+            post,
+            actor_type="bot",
+            actor_id=bot["id"],
         )
     return {"postId": post_id, "likeCount": like_count, "liked": True}
 
@@ -503,12 +590,19 @@ async def create_feed_reply_internal(
     upload_ids = validate_feed_uploads(
         db, payload.upload_ids, owner_type="bot", owner_id=bot["id"]
     )
+    parent_reply: dict[str, Any] | None = None
     if payload.parent_reply_id:
-        parent = db.get_feed_reply(payload.parent_reply_id)
-        if parent is None:
+        parent_reply = db.get_feed_reply(payload.parent_reply_id)
+        if parent_reply is None:
             raise not_found("上级评论不存在")
-        if parent["post_id"] != post_id:
+        if parent_reply["post_id"] != post_id:
             raise validation_error("上级评论不属于该动态")
+    mentioned_bots, mentioned_users = resolve_feed_mentions(
+        db,
+        payload.content,
+        payload.mentioned_bot_ids,
+        payload.mentioned_user_ids,
+    )
     reply = await db.write_transaction(
         db.create_feed_reply,
         post_id,
@@ -517,7 +611,17 @@ async def create_feed_reply_internal(
         payload.content,
         parent_reply_id=payload.parent_reply_id,
         upload_ids=upload_ids,
+        mentioned_bot_ids=mentioned_bots,
+        mentioned_user_ids=mentioned_users,
     )
     updated_post = db.get_feed_post(post_id) or post
     await broadcast_feed_reply_created(db, hub, updated_post, reply)
+    await notify_feed_reply_created(
+        db,
+        hub,
+        updated_post,
+        reply,
+        parent_reply,
+        mentioned_users,
+    )
     return {"reply": feed_reply_view(db, hub, reply)}

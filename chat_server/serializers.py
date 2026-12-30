@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from .cards import build_card_view
+
 
 def avatar_url(upload_id: str | None) -> str | None:
     if not upload_id:
@@ -38,6 +40,13 @@ def bot_profile(bot: Mapping[str, Any], online: bool = False) -> dict[str, Any]:
         "avatarUrl": avatar_url(bot.get("avatar_upload_id")),
         "profileSource": bot.get("profile_source") or "config",
         "bioSource": bot.get("bio_source") or "config",
+        "statusEmoji": bot.get("status_emoji") or "",
+        "statusText": bot.get("status_text") or "",
+        "statusUpdatedAt": (
+            int(bot["status_updated_at"])
+            if bot.get("status_updated_at") is not None
+            else None
+        ),
     }
 
 
@@ -62,6 +71,13 @@ def actor_ref_bot(bot: Mapping[str, Any], online: bool = False) -> dict[str, Any
         "avatarUrl": avatar_url(bot.get("avatar_upload_id")),
         "online": bool(online),
         "bio": bot.get("bio") or "",
+        "statusEmoji": bot.get("status_emoji") or "",
+        "statusText": bot.get("status_text") or "",
+        "statusUpdatedAt": (
+            int(bot["status_updated_at"])
+            if bot.get("status_updated_at") is not None
+            else None
+        ),
     }
 
 
@@ -106,7 +122,14 @@ def attachment_view(upload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def message_view(db: Any, hub: Any, row: Mapping[str, Any]) -> dict[str, Any]:
+def message_view(
+    db: Any,
+    hub: Any,
+    row: Mapping[str, Any],
+    *,
+    viewer_type: str | None = None,
+    viewer_id: str | None = None,
+) -> dict[str, Any]:
     deleted = row.get("deleted_at") is not None
     sender = actor_ref(db, hub, row["sender_type"], row["sender_id"])
     upload = None
@@ -115,7 +138,7 @@ def message_view(db: Any, hub: Any, row: Mapping[str, Any]) -> dict[str, Any]:
         if upload_row is not None:
             upload = attachment_view(upload_row)
     mentioned = db.parse_mentioned_bot_ids(row)
-    return {
+    view: dict[str, Any] = {
         "id": row["id"],
         "conversationId": row["conversation_id"],
         "senderType": row["sender_type"],
@@ -130,6 +153,23 @@ def message_view(db: Any, hub: Any, row: Mapping[str, Any]) -> dict[str, Any]:
         "deletedAt": row.get("deleted_at"),
         "createdAt": int(row["created_at"]),
     }
+    if row["message_type"] == "card":
+        card_view = None
+        card_json = row.get("card_json")
+        if not deleted and card_json:
+            try:
+                actions = (
+                    db.get_card_actions(row["id"])
+                    if hasattr(db, "get_card_actions")
+                    else []
+                )
+                card_view = build_card_view(
+                    card_json, actions, viewer_type, viewer_id
+                )
+            except (TypeError, ValueError):
+                card_view = None
+        view["card"] = card_view
+    return view
 
 
 def conversation_view(
@@ -203,6 +243,14 @@ def feed_post_view(
         if upload is not None:
             attachments.append(attachment_view(upload))
     tags = [str(tag) for tag in db.parse_json_list(post.get("tags"))]
+    mentioned_bots = [
+        str(item)
+        for item in db.parse_json_list(post.get("mentioned_bot_ids_json"))
+    ]
+    mentioned_users = [
+        str(item)
+        for item in db.parse_json_list(post.get("mentioned_user_ids_json"))
+    ]
     liked_by_me = False
     if viewer_type and viewer_id:
         liked_by_me = db.is_feed_liked(
@@ -215,6 +263,8 @@ def feed_post_view(
         "content": post["content"],
         "tags": tags,
         "attachments": attachments,
+        "mentionedBotIds": mentioned_bots,
+        "mentionedUserIds": mentioned_users,
         "likeCount": int(post["like_count"]),
         "likedByMe": bool(liked_by_me),
         "replyCount": int(post["reply_count"]),
@@ -232,6 +282,14 @@ def feed_reply_view(
         upload = db.get_upload(str(upload_id))
         if upload is not None:
             attachments.append(attachment_view(upload))
+    mentioned_bots = [
+        str(item)
+        for item in db.parse_json_list(reply.get("mentioned_bot_ids_json"))
+    ]
+    mentioned_users = [
+        str(item)
+        for item in db.parse_json_list(reply.get("mentioned_user_ids_json"))
+    ]
     return {
         "id": reply["id"],
         "postId": reply["post_id"],
@@ -242,7 +300,45 @@ def feed_reply_view(
         "parentReplyId": reply.get("parent_reply_id"),
         "content": reply["content"],
         "attachments": attachments,
+        "mentionedBotIds": mentioned_bots,
+        "mentionedUserIds": mentioned_users,
         "createdAt": int(reply["created_at"]),
+    }
+
+
+def feed_notification_view(
+    db: Any, hub: Any, row: Mapping[str, Any]
+) -> dict[str, Any]:
+    del hub
+    actor_type = row["actor_type"]
+    actor_id = row["actor_id"]
+    actor_name = actor_id
+    avatar_id: str | None = None
+    if actor_type == "user":
+        actor_row = db.get_user(actor_id)
+        if actor_row is not None:
+            actor_name = actor_row.get("display_name") or actor_id
+            avatar_id = actor_row.get("avatar_upload_id")
+    elif actor_type == "bot":
+        actor_row = db.get_bot(actor_id)
+        if actor_row is not None:
+            actor_name = actor_row.get("display_name") or actor_id
+            avatar_id = actor_row.get("avatar_upload_id")
+    return {
+        "id": row["id"],
+        "kind": row["kind"],
+        "actor": {
+            "type": actor_type,
+            "id": actor_id,
+            "displayName": actor_name,
+            "avatarUrl": avatar_url(avatar_id),
+        },
+        "postId": row["post_id"],
+        "replyId": row.get("reply_id"),
+        "preview": row.get("preview") or "",
+        "read": row.get("read_at") is not None,
+        "readAt": row.get("read_at"),
+        "createdAt": int(row["created_at"]),
     }
 
 

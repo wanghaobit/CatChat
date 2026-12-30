@@ -943,8 +943,7 @@ def test_bot_feed_broadcast_excludes_self_echo(
         )
         assert marker_reply_resp.status_code == 201
         marker_reply_id = marker_reply_resp.json()["reply"]["id"]
-        client_event = client_ws.receive_json()
-        assert client_event["type"] == "feed.reply.created"
+        client_event = _recv_type(client_ws, "feed.reply.created")
         assert client_event["reply"]["id"] == marker_reply_id
         bot_event = bot_ws.receive_json()
         assert bot_event["type"] == "feed.reply.created"

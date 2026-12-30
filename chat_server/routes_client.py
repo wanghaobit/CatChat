@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sqlite3
@@ -17,10 +18,12 @@ from .auth import (
     create_access_token,
     verify_password,
 )
+from .cards import build_card_view, card_summary, validate_card
 from .config import ServerConfig
 from .db import ChatDatabase
 from .delivery import (
     broadcast_bot_updated,
+    broadcast_card_updated,
     broadcast_conversation_updated,
     broadcast_message_created,
     broadcast_message_deleted,
@@ -48,6 +51,7 @@ from .schemas import (
     AddMembersRequest,
     AdminUpdateBotRequest,
     AvatarUpdateRequest,
+    CardActionRequest,
     CreateBotRequest,
     CreateConversationRequest,
     CreateUserRequest,
@@ -76,6 +80,87 @@ logger = logging.getLogger("chat_server.routes_client")
 
 _BOT_FLAG_RE = re.compile(r"(?:^|\s)--bot(?:=|\s+)([^\s]+)")
 _MENTION_RE = re.compile(r"@([^\s@，,。.!！?？:：;；]+)")
+
+_STATIC_SLASH_COMMANDS: tuple[dict[str, Any], ...] = (
+    {
+        "command": "/status",
+        "title": "查看状态",
+        "description": "查看当前会话、模型与缓存命中率",
+        "usage": "/status",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/model",
+        "title": "切换模型",
+        "description": "查看或切换当前 Bot 使用的模型",
+        "usage": "/model [default|<provider>/<model>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/skills",
+        "title": "技能列表",
+        "description": "查看当前 Bot 的活跃技能",
+        "usage": "/skills [list|show <slug>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/reminders",
+        "title": "定时提醒",
+        "description": "查看或取消定时提醒",
+        "usage": "/reminders [cancel <id>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/jobs",
+        "title": "后台任务",
+        "description": "查看或取消后台任务",
+        "usage": "/jobs [cancel <job_id>]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/curate",
+        "title": "整理记忆",
+        "description": "手动触发一次今日记忆整理",
+        "usage": "/curate [YYYY-MM-DD]",
+        "source": "builtin",
+        "adminOnly": False,
+        "requiresConfirm": False,
+        "skillSlug": None,
+    },
+    {
+        "command": "/reset",
+        "title": "重置上下文",
+        "description": "重置当前会话上下文（需确认）",
+        "usage": "/reset [confirm <code>]",
+        "source": "builtin",
+        "adminOnly": True,
+        "requiresConfirm": True,
+        "skillSlug": None,
+    },
+)
+
+
+def _fallback_slash_commands(is_admin: bool) -> list[dict[str, Any]]:
+    return [
+        dict(command)
+        for command in _STATIC_SLASH_COMMANDS
+        if is_admin or not command.get("adminOnly")
+    ]
 
 
 def _match_bot(
@@ -382,6 +467,56 @@ async def list_bots(
             bot_profile(bot, hub.is_bot_online(bot["id"]))
             for bot in db.list_bots()
         ]
+    }
+
+
+@router.get("/api/profiles/{actor_type}/{actor_id}")
+async def get_actor_profile(
+    actor_type: str,
+    actor_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    if actor_type not in {"user", "bot"}:
+        raise validation_error("actorType 必须为 user 或 bot")
+    actor: dict[str, Any] | None
+    if actor_type == "user":
+        actor = db.get_user(actor_id)
+        if actor is None:
+            raise not_found("用户不存在")
+        profile = user_profile(
+            actor, hub.is_user_online(actor["id"])
+        )
+    else:
+        actor = db.get_bot(actor_id) or db.get_bot_by_account(actor_id)
+        if actor is None:
+            raise not_found("Bot 不存在")
+        profile = bot_profile(
+            actor, hub.is_bot_online(actor["id"])
+        )
+        profile["role"] = None
+    real_id = str(actor["id"])
+    is_self = actor_type == "user" and real_id == user["id"]
+    direct_conversation_id = None
+    if not is_self:
+        direct = db.get_direct_conversation(
+            user["id"], actor_type, real_id
+        )
+        if direct is not None:
+            direct_conversation_id = str(direct["id"])
+    return {
+        "profile": profile,
+        "stats": {
+            "feedPostCount": db.count_feed_posts_by_author(
+                actor_type, real_id
+            )
+        },
+        "canEditProfile": bool(is_self),
+        "canAdminConfigureBot": bool(
+            actor_type == "bot" and user.get("role") == "admin"
+        ),
+        "directConversationId": direct_conversation_id,
     }
 
 
@@ -756,9 +891,9 @@ async def list_messages(
     before_id: str = Query(default="", alias="beforeId"),
     limit: int = Query(default=50, ge=1, le=200),
     q: str | None = Query(default=None),
-    message_type: Literal["text", "image", "file", "audio"] | None = Query(
-        default=None, alias="type"
-    ),
+    message_type: Literal[
+        "text", "image", "file", "audio", "card"
+    ] | None = Query(default=None, alias="type"),
     user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
@@ -776,7 +911,16 @@ async def list_messages(
         message_type=message_type,
     )
     return {
-        "messages": [message_view(db, hub, row) for row in rows],
+        "messages": [
+            message_view(
+                db,
+                hub,
+                row,
+                viewer_type="user",
+                viewer_id=user["id"],
+            )
+            for row in rows
+        ],
         "hasMore": has_more,
     }
 
@@ -821,6 +965,85 @@ async def execute_conversation_command(
     return response_data
 
 
+def _select_slash_commands_bot(
+    db: ChatDatabase,
+    conv: dict[str, Any],
+    bot_id: str | None,
+) -> dict[str, Any] | None:
+    bot_rows: list[dict[str, Any]] = []
+    for bot_member_id in db.get_bot_member_ids_ordered(conv["id"]):
+        bot = db.get_bot(bot_member_id)
+        if bot is not None:
+            bot_rows.append(bot)
+    if conv["type"] == "direct":
+        return bot_rows[0] if bot_rows else None
+    requested = str(bot_id or "").strip()
+    if requested:
+        target = _match_bot(bot_rows, requested)
+        if target is None:
+            raise validation_error("目标 Bot 不在该群聊中")
+        return target
+    return bot_rows[0] if bot_rows else None
+
+
+@router.get("/api/conversations/{conv_id}/slash-commands")
+async def list_conversation_slash_commands(
+    conv_id: str,
+    bot_id: str | None = Query(default=None, alias="botId"),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    bridge: Any = Depends(get_runtime_bridge),
+) -> dict[str, Any]:
+    conv = _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    is_admin = user.get("role") == "admin"
+    target = _select_slash_commands_bot(db, conv, bot_id)
+
+    def fallback_payload() -> dict[str, Any]:
+        return {
+            "botId": target["account_id"] if target is not None else "",
+            "botDisplayName": (
+                target["display_name"] if target is not None else ""
+            ),
+            "fallback": True,
+            "commands": _fallback_slash_commands(is_admin),
+        }
+
+    if target is None:
+        return fallback_payload()
+    try:
+        result = await bridge.get_slash_commands(
+            target["account_id"], is_admin
+        )
+    except Exception as exc:  # noqa: BLE001 - graceful offline fallback
+        logger.warning("slash-commands proxy failed: %s", exc)
+        return fallback_payload()
+    if not isinstance(result, Mapping):
+        return fallback_payload()
+    commands = result.get("commands")
+    if not isinstance(commands, list):
+        return fallback_payload()
+    filtered_commands: list[Any] = []
+    for command in commands:
+        if (
+            not is_admin
+            and isinstance(command, Mapping)
+            and bool(command.get("adminOnly"))
+        ):
+            continue
+        filtered_commands.append(command)
+    response_data: dict[str, Any] = dict(result)
+    response_data["botId"] = str(
+        result.get("botId") or target["account_id"]
+    )
+    response_data["botDisplayName"] = str(
+        result.get("botDisplayName") or target["display_name"]
+    )
+    response_data["fallback"] = bool(result.get("fallback", False))
+    response_data["commands"] = filtered_commands
+    return response_data
+
+
 @router.post("/api/conversations/{conv_id}/messages")
 async def post_message(
     conv_id: str,
@@ -841,8 +1064,27 @@ async def post_message(
             if existing["conversation_id"] != conv_id:
                 raise conflict("clientNonce 已在其他会话中使用")
             response.status_code = 200
-            return {"message": message_view(db, hub, existing)}
+            return {
+                "message": message_view(
+                    db,
+                    hub,
+                    existing,
+                    viewer_type="user",
+                    viewer_id=user["id"],
+                )
+            }
+    card_data: dict[str, Any] | None = None
+    effective_text = payload.text
+    if payload.type == "card":
+        try:
+            card_data = validate_card(payload.card)
+        except ValueError as exc:
+            raise validation_error(str(exc)) from exc
+        if not str(effective_text or "").strip():
+            effective_text = card_summary(card_data)
     if payload.upload_id:
+        if payload.type == "card":
+            raise validation_error("卡片消息不支持 uploadId")
         upload = _validate_owned_upload(
             db, payload.upload_id, "user", user["id"]
         )
@@ -861,10 +1103,15 @@ async def post_message(
         "user",
         user["id"],
         payload.type,
-        text=payload.text,
+        text=effective_text,
         upload_id=payload.upload_id,
         reply_to_id=payload.reply_to_id,
         mentioned_bot_ids=mentioned,
+        card_json=(
+            json.dumps(card_data, ensure_ascii=False)
+            if card_data is not None
+            else None
+        ),
         client_nonce=payload.client_nonce,
     )
     if created:
@@ -875,7 +1122,102 @@ async def post_message(
     elif row["conversation_id"] != conv_id:
         raise conflict("clientNonce 已在其他会话中使用")
     response.status_code = 201 if created else 200
-    return {"message": message_view(db, hub, row)}
+    return {
+        "message": message_view(
+            db,
+            hub,
+            row,
+            viewer_type="user",
+            viewer_id=user["id"],
+        )
+    }
+
+
+@router.post("/api/messages/{message_id}/card-action")
+async def apply_message_card_action(
+    message_id: str,
+    payload: CardActionRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    message = db.get_message(message_id)
+    if message is None:
+        raise not_found("消息不存在")
+    conv_id = str(message["conversation_id"])
+    _get_conversation_or_404(db, conv_id)
+    _require_member(db, conv_id, user["id"])
+    if message["message_type"] != "card" or not message.get("card_json"):
+        raise validation_error("该消息不是卡片消息")
+    try:
+        card_data = validate_card(
+            json.loads(str(message["card_json"]))
+        )
+    except (TypeError, ValueError) as exc:
+        raise validation_error("卡片数据无效") from exc
+
+    card_type = card_data["cardType"]
+    if card_type == "poll":
+        if payload.action not in {None, "vote"}:
+            raise validation_error("投票卡不支持该操作")
+        option_id = str(payload.option_id or "").strip()
+        valid_ids = {
+            str(option["id"]) for option in card_data["options"]
+        }
+        if not option_id or option_id not in valid_ids:
+            raise validation_error("无效的投票选项")
+        mode = "toggle" if card_data.get("multiSelect") else "single"
+        await db.write_transaction(
+            db.apply_card_action,
+            message_id,
+            "user",
+            user["id"],
+            option_id,
+            mode=mode,
+        )
+    elif card_type == "checklist":
+        if payload.action not in {None, "toggle"}:
+            raise validation_error("清单卡不支持该操作")
+        item_id = str(payload.item_id or "").strip()
+        valid_ids = {
+            str(item["id"]) for item in card_data["items"]
+        }
+        if not item_id or item_id not in valid_ids:
+            raise validation_error("无效的清单项")
+        await db.write_transaction(
+            db.apply_card_action,
+            message_id,
+            "user",
+            user["id"],
+            item_id,
+            mode="toggle",
+        )
+    else:
+        raise validation_error("对比卡不支持互动")
+
+    actions = db.get_card_actions(message_id)
+    card_view = build_card_view(
+        card_data, actions, "user", user["id"]
+    )
+    updated_at = int(time.time() * 1000)
+    actor = {
+        "type": "user",
+        "id": user["id"],
+        "displayName": user["display_name"],
+    }
+    await broadcast_card_updated(
+        db,
+        hub,
+        message,
+        card_data,
+        actor,
+        updated_at,
+    )
+    return {
+        "messageId": message_id,
+        "conversationId": conv_id,
+        "card": card_view,
+    }
 
 
 @router.delete("/api/conversations/{conv_id}/messages/{msg_id}")

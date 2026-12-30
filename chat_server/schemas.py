@@ -55,6 +55,9 @@ class BotProfile(CamelModel):
     avatar_url: str | None = None
     profile_source: str = "config"
     bio_source: str = "config"
+    status_emoji: str = ""
+    status_text: str = ""
+    status_updated_at: int | None = None
 
 
 class ActorRef(CamelModel):
@@ -64,6 +67,9 @@ class ActorRef(CamelModel):
     avatar_url: str | None = None
     online: bool = True
     bio: str = ""
+    status_emoji: str = ""
+    status_text: str = ""
+    status_updated_at: int | None = None
 
 
 class Attachment(CamelModel):
@@ -82,9 +88,10 @@ class Message(CamelModel):
     conversation_id: str
     sender_type: Literal["user", "bot"]
     sender: ActorRef
-    type: Literal["text", "image", "file", "audio"]
+    type: Literal["text", "image", "file", "audio", "card"]
     text: str | None = None
     attachment: Attachment | None = None
+    card: dict[str, Any] | None = None
     reply_to_id: str | None = None
     mentioned_bot_ids: list[str] = Field(default_factory=list)
     client_nonce: str | None = None
@@ -123,6 +130,8 @@ class FeedPost(CamelModel):
     content: str
     tags: list[str] = Field(default_factory=list)
     attachments: list[Attachment] = Field(default_factory=list)
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    mentioned_user_ids: list[str] = Field(default_factory=list)
     like_count: int = 0
     liked_by_me: bool = False
     reply_count: int = 0
@@ -138,6 +147,8 @@ class FeedReply(CamelModel):
     parent_reply_id: str | None = None
     content: str
     attachments: list[Attachment] = Field(default_factory=list)
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    mentioned_user_ids: list[str] = Field(default_factory=list)
     created_at: int
 
 
@@ -245,9 +256,10 @@ class UpdateSettingsRequest(CamelModel):
 # Messages
 # ---------------------------------------------------------------------------
 class SendMessageRequest(CamelModel):
-    type: Literal["text", "image", "file", "audio"]
+    type: Literal["text", "image", "file", "audio", "card"]
     text: str | None = None
     upload_id: str | None = None
+    card: dict[str, Any] | None = None
     reply_to_id: str | None = None
     mentioned_bot_ids: list[str] = Field(default_factory=list)
     client_nonce: str | None = None
@@ -257,12 +269,31 @@ class SendMessageRequest(CamelModel):
         if self.type == "text":
             if self.text is None or not self.text.strip():
                 raise ValueError("文本消息不能为空")
+        elif self.type == "card":
+            if self.card is None:
+                raise ValueError("卡片消息必须提供 card")
         else:
             if not self.upload_id:
                 raise ValueError("非文本消息必须提供 uploadId")
         if self.client_nonce is not None and len(self.client_nonce) > 200:
             raise ValueError("clientNonce 过长")
         return self
+
+
+class CardActionRequest(CamelModel):
+    action: Literal["vote", "toggle"] | None = None
+    option_id: str | None = None
+    item_id: str | None = None
+
+
+class BotStatusUpdateRequest(CamelModel):
+    status_emoji: str = ""
+    status_text: str = ""
+
+
+class MarkNotificationsReadRequest(CamelModel):
+    all: bool = False
+    ids: list[str] = Field(default_factory=list)
 
 
 class MessageEnvelope(CamelModel):
@@ -298,6 +329,8 @@ class CreateFeedPostRequest(CamelModel):
     content: str = ""
     tags: list[str] = Field(default_factory=list)
     upload_ids: list[str] = Field(default_factory=list)
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    mentioned_user_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_payload(self) -> CreateFeedPostRequest:
@@ -340,6 +373,8 @@ class CreateFeedReplyRequest(CamelModel):
     content: str = ""
     parent_reply_id: str | None = None
     upload_ids: list[str] = Field(default_factory=list)
+    mentioned_bot_ids: list[str] = Field(default_factory=list)
+    mentioned_user_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_payload(self) -> CreateFeedReplyRequest:
