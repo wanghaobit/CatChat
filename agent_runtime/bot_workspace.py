@@ -25,6 +25,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .config import BotConfig
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+SUPPORTED_LANGUAGES = ("zh-CN", "zh-TW", "en")
+DEFAULT_LANGUAGE = "zh-CN"
+DEFAULT_SOUL_PRESET = "casual_friend"
 MAX_MEMORY_CHARS = 12_000
 MAX_USER_CHARS = 6_000
 MAX_DIARY_CHARS = 3_000
@@ -33,6 +36,19 @@ DEFAULT_BIO = "一个住在聊天软件里、认真过日子的普通朋友。"
 
 _SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 _DIARY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def normalize_language(value: Any) -> str:
+    """Normalize template language codes; unsupported values fallback zh-CN."""
+
+    raw = str(value or "").strip().replace("_", "-").lower()
+    if raw in {"zh-cn", "zh-hans", "zh-sg"}:
+        return "zh-CN"
+    if raw in {"zh-tw", "zh-hant", "zh-hk", "zh-mo"}:
+        return "zh-TW"
+    if raw in {"en", "en-us", "en-gb", "en-au", "en-ca"}:
+        return "en"
+    return DEFAULT_LANGUAGE
 
 
 def _validate_diary_date(value: Any) -> str:
@@ -89,11 +105,14 @@ class BotWorkspace:
         *,
         bots_dir: str | Path | None = None,
         bot_dir: str | Path | None = None,
-        persona_template: str = "tech_friend",
+        persona_template: str | None = None,
         display_name: str | None = None,
         bio: str | None = None,
         initialize: bool = True,
         timezone: str | None = None,
+        language: str = DEFAULT_LANGUAGE,
+        soul_preset: str = DEFAULT_SOUL_PRESET,
+        custom_soul: str | None = None,
     ) -> None:
         if path is None:
             path = bot_dir if bot_dir is not None else bots_dir
@@ -106,7 +125,14 @@ class BotWorkspace:
         else:
             self.root = base
             self.bot_id = base.name
-        self.persona_template = persona_template or "tech_friend"
+        self.language = normalize_language(language)
+        if persona_template is not None:
+            resolved_preset = str(persona_template).strip()
+        else:
+            resolved_preset = str(soul_preset or "").strip()
+        self.soul_preset = resolved_preset or DEFAULT_SOUL_PRESET
+        self.persona_template = self.soul_preset
+        self.custom_soul = custom_soul
         self.display_name = display_name or self.bot_id
         self.bio = bio or DEFAULT_BIO
         self.timezone = str(timezone or "")
@@ -175,9 +201,19 @@ class BotWorkspace:
     def from_bot_config(
         cls, bots_dir: str | Path, bot: BotConfig, *, initialize: bool = True
     ) -> BotWorkspace:
+        configured_preset = str(
+            getattr(bot, "soul_preset", "") or ""
+        ).strip()
+        legacy_template = (
+            None if configured_preset else getattr(bot, "persona_template", None)
+        )
         return cls(
             Path(bots_dir) / bot.id,
-            persona_template=bot.persona_template,
+            persona_template=legacy_template,
+            soul_preset=configured_preset or DEFAULT_SOUL_PRESET,
+            custom_soul=getattr(bot, "custom_soul", None),
+            language=getattr(bot, "language", DEFAULT_LANGUAGE)
+            or DEFAULT_LANGUAGE,
             display_name=bot.display_name,
             bio=bot.bio,
             initialize=initialize,
@@ -187,6 +223,27 @@ class BotWorkspace:
     # ------------------------------------------------------------------
     # Initialisation
     # ------------------------------------------------------------------
+    def ensure_initialized(
+        self,
+        language: str | None = None,
+        soul_preset: str | None = None,
+        custom_soul: str | None = None,
+        display_name: str | None = None,
+    ) -> None:
+        """Update template options and create only missing workspace files."""
+
+        if language is not None:
+            self.language = normalize_language(language)
+        if soul_preset is not None:
+            cleaned = str(soul_preset).strip()
+            self.soul_preset = cleaned or DEFAULT_SOUL_PRESET
+            self.persona_template = self.soul_preset
+        if custom_soul is not None:
+            self.custom_soul = custom_soul
+        if display_name is not None:
+            self.display_name = display_name or self.bot_id
+        self.initialize()
+
     def initialize(self) -> None:
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
@@ -197,22 +254,36 @@ class BotWorkspace:
             if not self.agent_path.exists():
                 _atomic_write(
                     self.agent_path,
-                    self._render_template(TEMPLATES_DIR / "AGENT.md", persona=False),
+                    self._render_template(
+                        self._template_path("AGENT.md"), persona=False
+                    ),
                 )
             if not self.soul_path.exists():
-                _atomic_write(
-                    self.soul_path,
-                    self._render_template(self._soul_template_path(), persona=True),
-                )
+                if (
+                    isinstance(self.custom_soul, str)
+                    and self.custom_soul.strip()
+                ):
+                    soul_text = self._render_text(
+                        self.custom_soul, persona=True
+                    )
+                else:
+                    soul_text = self._render_template(
+                        self._soul_template_path(), persona=True
+                    )
+                _atomic_write(self.soul_path, soul_text)
             if not self.memory_path.exists():
                 _atomic_write(
                     self.memory_path,
-                    self._render_template(TEMPLATES_DIR / "MEMORY.md", persona=False),
+                    self._render_template(
+                        self._template_path("MEMORY.md"), persona=False
+                    ),
                 )
             if not self.user_path.exists():
                 _atomic_write(
                     self.user_path,
-                    self._render_template(TEMPLATES_DIR / "USER.md", persona=False),
+                    self._render_template(
+                        self._template_path("USER.md"), persona=False
+                    ),
                 )
             if not self.registry_path.exists():
                 _atomic_write(
@@ -220,21 +291,44 @@ class BotWorkspace:
                     '{\n  "schemaVersion": 1,\n  "skills": {}\n}\n',
                 )
 
-    def _soul_template_path(self) -> Path:
-        candidate = TEMPLATES_DIR / f"SOUL_{self.persona_template}.md"
-        if candidate.is_file():
+    def _language_templates_dir(self) -> Path:
+        candidate = TEMPLATES_DIR / self.language
+        if candidate.is_dir():
             return candidate
-        fallback = TEMPLATES_DIR / "SOUL_casual_friend.md"
+        return TEMPLATES_DIR
+
+    def _template_path(self, filename: str) -> Path:
+        language_dir = self._language_templates_dir()
+        primary = language_dir / filename
+        if primary.is_file():
+            return primary
+        fallback = TEMPLATES_DIR / filename
         if fallback.is_file():
             return fallback
-        return TEMPLATES_DIR / "SOUL_tech_friend.md"
+        return primary
 
-    def _render_template(self, path: Path, *, persona: bool) -> str:
-        text = path.read_text(encoding="utf-8")
+    def _soul_template_path(self) -> Path:
+        language_dir = self._language_templates_dir()
+        candidates = [
+            language_dir / f"SOUL_{self.soul_preset}.md",
+            language_dir / f"SOUL_{DEFAULT_SOUL_PRESET}.md",
+            TEMPLATES_DIR / f"SOUL_{self.soul_preset}.md",
+            TEMPLATES_DIR / f"SOUL_{DEFAULT_SOUL_PRESET}.md",
+            TEMPLATES_DIR / "SOUL_tech_friend.md",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return candidates[-1]
+
+    def _render_text(self, text: str, *, persona: bool) -> str:
         if persona:
             text = text.replace("{{bot_name}}", self.display_name or "朋友")
             text = text.replace("{{bio}}", self.bio or DEFAULT_BIO)
         return text
+
+    def _render_template(self, path: Path, *, persona: bool) -> str:
+        return self._render_text(path.read_text(encoding="utf-8"), persona=persona)
 
     # ------------------------------------------------------------------
     # Readers
@@ -742,10 +836,14 @@ def create_bot_workspace(
 
 
 __all__ = [
+    "DEFAULT_LANGUAGE",
+    "DEFAULT_SOUL_PRESET",
     "MAX_DIARY_CHARS",
     "MAX_MEMORY_CHARS",
     "MAX_USER_CHARS",
+    "SUPPORTED_LANGUAGES",
     "TEMPLATES_DIR",
     "BotWorkspace",
     "create_bot_workspace",
+    "normalize_language",
 ]

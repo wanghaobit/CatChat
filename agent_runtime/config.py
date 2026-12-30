@@ -500,6 +500,10 @@ class BotConfig(BaseModel):
     bot_token: str = ""
     bio: str = ""
     persona_template: str = "tech_friend"
+    enabled: bool = True
+    language: str = "zh-CN"
+    soul_preset: str = ""
+    custom_soul: str | None = None
     group_interest_threshold: int = Field(default=55, ge=0, le=100)
     feed_interest_threshold: int = Field(default=58, ge=0, le=100)
     social: SocialDriveConfig = Field(default_factory=SocialDriveConfig)
@@ -522,8 +526,20 @@ class BotConfig(BaseModel):
         if not isinstance(value, Mapping):
             return value
         raw = dict(value)
-        if "enableWeb" in raw and "enable_web" not in raw:
-            raw["enable_web"] = raw.pop("enableWeb")
+        for camel, snake in (
+            ("accountId", "account_id"),
+            ("displayName", "display_name"),
+            ("enableWeb", "enable_web"),
+            ("enableShell", "enable_shell"),
+            ("useCustomLlm", "use_custom_llm"),
+            ("token", "bot_token"),
+            ("botToken", "bot_token"),
+            ("soulPreset", "soul_preset"),
+            ("customSoul", "custom_soul"),
+            ("personaTemplate", "persona_template"),
+        ):
+            if camel in raw and snake not in raw:
+                raw[snake] = raw.pop(camel)
         old_group = raw.get("group_interest_threshold", 55)
         old_feed = raw.get("feed_interest_threshold", 58)
         for key, old_value in (
@@ -801,6 +817,8 @@ class RuntimeConfig(BaseModel):
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
 
+    _source_path: Path | None = PrivateAttr(default=None)
+
     @field_validator("bots_dir", mode="before")
     @classmethod
     def _coerce_bots_dir(cls, value: Any) -> Path:
@@ -902,6 +920,10 @@ class RuntimeConfig(BaseModel):
             )
         merged["timezone"] = str(timezone_value or "").strip()
         config = cls.model_validate(merged)
+        try:
+            config._source_path = config_path.resolve()
+        except OSError:
+            config._source_path = config_path
         raw_web = defaults_section.get("web")
         explicit_web_fields: set[str] = set()
         if isinstance(raw_web, Mapping):

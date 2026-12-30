@@ -709,6 +709,29 @@ class ChatDatabase:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def set_bot_enabled(
+        self, identifier: str, enabled: bool
+    ) -> dict[str, Any] | None:
+        """Update a bot's enabled flag by id or account_id."""
+
+        key = str(identifier or "").strip()
+        if not key:
+            return None
+        value = 1 if enabled else 0
+        with self._db_lock, self.conn:
+            row = self.conn.execute(
+                "SELECT id FROM bots WHERE id = ? OR account_id = ? LIMIT 1",
+                (key, key),
+            ).fetchone()
+            if row is None:
+                return None
+            bot_id = str(row["id"])
+            self.conn.execute(
+                "UPDATE bots SET enabled = ? WHERE id = ?",
+                (value, bot_id),
+            )
+        return self.get_bot(bot_id)
+
     def update_bot(
         self,
         bot_id: str,

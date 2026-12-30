@@ -458,14 +458,21 @@ async def admin_create_user(
 
 @router.get("/api/bots")
 async def list_bots(
-    _user: dict[str, Any] = Depends(get_current_user),
+    include_disabled: bool = Query(
+        default=False, alias="includeDisabled"
+    ),
+    user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
+    show_disabled = bool(
+        include_disabled and user.get("role") == "admin"
+    )
     return {
         "bots": [
             bot_profile(bot, hub.is_bot_online(bot["id"]))
             for bot in db.list_bots()
+            if show_disabled or bool(bot.get("enabled"))
         ]
     }
 

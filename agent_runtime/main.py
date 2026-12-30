@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import inspect
+import logging
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,12 @@ from .channels.base import (
     CLIChannelAdapter,
 )
 from .channels.catchat_adapter import CatChatAdapter
-from .config import RuntimeConfig, load_config, load_dotenv_if_present
+from .config import (
+    BotConfig,
+    RuntimeConfig,
+    load_config,
+    load_dotenv_if_present,
+)
 from .llm_client import OpenAICompatibleClient
 from .runtime_overrides import (
     apply_overrides_to_config,
@@ -39,6 +45,10 @@ from .slash_commands import (
     SlashCommandEngine,
     build_slash_commands_catalog,
 )
+from .trash_manager import purge_expired_trash
+
+logger = logging.getLogger("agent_runtime.main")
+TRASH_PURGE_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 def _error_json(status_code: int, code: str, message: str) -> JSONResponse:
@@ -107,6 +117,7 @@ class AgentRuntimeManager:
         self.control_port = int(self.config.control_port)
         self._control_server: uvicorn.Server | None = None
         self._control_task: asyncio.Task[Any] | None = None
+        self._trash_purge_task: asyncio.Task[Any] | None = None
         self._started = False
 
     # ------------------------------------------------------------------
@@ -132,6 +143,200 @@ class AgentRuntimeManager:
     # ------------------------------------------------------------------
     # Start / stop
     # ------------------------------------------------------------------
+    async def _purge_expired_trash_once(self) -> Any:
+        home = Path(self.config.bots_dir).parent
+        result = purge_expired_trash(home)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def _trash_cleanup_loop(self) -> None:
+        while True:
+            await asyncio.sleep(TRASH_PURGE_INTERVAL_SECONDS)
+            try:
+                await self._purge_expired_trash_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - periodic best effort
+                logger.warning("trash purge failed: %s", exc)
+
+    def _start_trash_purge_loop(self) -> None:
+        task = self._trash_purge_task
+        if task is not None and not task.done():
+            return
+        self._trash_purge_task = asyncio.create_task(
+            self._trash_cleanup_loop(), name="catchat-trash-purge"
+        )
+
+    async def _stop_trash_purge_loop(self) -> None:
+        task = self._trash_purge_task
+        self._trash_purge_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+            pass
+
+    async def _cleanup_bot_runtime(self, bot_id: str) -> BotActor | None:
+        actor = self.actors.pop(bot_id, None)
+        if actor is not None:
+            try:
+                await actor.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("actor stop failed for %s: %s", bot_id, exc)
+        for registry in (
+            self.reminder_schedulers,
+            self.job_managers,
+            self.heartbeat_engines,
+            self.memory_curators,
+            self.adapters,
+            self.cli_adapters,
+            self.workspaces,
+            self.skill_managers,
+        ):
+            registry.pop(bot_id, None)
+        llm_client = self.llm_clients.pop(bot_id, None)
+        if llm_client is not None and not any(
+            other is llm_client for other in self.llm_clients.values()
+        ):
+            closer = getattr(llm_client, "aclose", None)
+            if callable(closer):
+                try:
+                    await _maybe_await(closer())
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        store = self.stores.pop(bot_id, None)
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        lock = self.locks.pop(bot_id, None)
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return actor
+
+    async def _start_bot_actor(self, bot: BotConfig) -> BotActor:
+        existing = self.actors.get(bot.id)
+        if existing is not None:
+            loop_task = getattr(existing, "_loop_task", None)
+            if (
+                getattr(existing, "_started", False)
+                and loop_task is not None
+                and not loop_task.done()
+            ):
+                return existing
+            await self._cleanup_bot_runtime(bot.id)
+        workspace = BotWorkspace.from_bot_config(self.config.bots_dir, bot)
+        lock = SessionFileLock(workspace.session_lock_path)
+        try:
+            lock.acquire()
+        except SessionLockError as exc:
+            raise SessionLockError(
+                f"Bot '{bot.id}' 正在终端独立运行或已被其他进程占用，"
+                f"无法启动运行时守护进程: {exc}"
+            ) from exc
+        self.workspaces[bot.id] = workspace
+        self.locks[bot.id] = lock
+        try:
+            store = SessionStore(workspace.root)
+            self.stores[bot.id] = store
+            skill_manager = SkillManager(
+                workspace,
+                policy=self.config.defaults.skills,
+                store=store,
+            )
+            self.skill_managers[bot.id] = skill_manager
+            resolved_llm = bot.resolved_llm(self.config)
+            if self.llm_factory is not None:
+                llm_client = await self._call_factory(
+                    self.llm_factory, bot, resolved_llm
+                )
+            else:
+                llm_client = OpenAICompatibleClient(resolved_llm)
+            if llm_client is None:
+                llm_client = OpenAICompatibleClient(resolved_llm)
+            self.llm_clients[bot.id] = llm_client
+            actor_params: dict[str, Any] = {}
+            if self.read_delay_range is not None:
+                actor_params["read_delay_range"] = self.read_delay_range
+            if self.in_flight_wait_sec is not None:
+                actor_params["in_flight_wait_sec"] = self.in_flight_wait_sec
+            if self.feed_read_delay_range is not None:
+                actor_params["feed_read_delay_range"] = (
+                    self.feed_read_delay_range
+                )
+            actor_params.setdefault("runtime_config", self.config)
+            actor_params.setdefault(
+                "web_config", self.config.defaults.web
+            )
+            actor_params.setdefault(
+                "enable_web",
+                bool(getattr(bot, "enable_web", True)),
+            )
+            actor_params.update(self.actor_kwargs)
+            actor = BotActor(
+                bot_config=bot,
+                workspace=workspace,
+                store=store,
+                skill_manager=skill_manager,
+                llm_client=llm_client,
+                adapters={},
+                **actor_params,
+            )
+            self.actors[bot.id] = actor
+            for attr, registry in (
+                ("reminder_scheduler", self.reminder_schedulers),
+                ("job_manager", self.job_managers),
+                ("heartbeat_engine", self.heartbeat_engines),
+                ("memory_curator", self.memory_curators),
+            ):
+                engine = getattr(actor, attr, None)
+                if engine is not None:
+                    registry[bot.id] = engine
+            cli_adapter = CLIChannelAdapter()
+            self.cli_adapters[bot.id] = cli_adapter
+            if self.adapter_factory is not None:
+                adapter = await self._call_factory(
+                    self.adapter_factory, bot, actor, self.config
+                )
+            else:
+                adapter = CatChatAdapter(
+                    bot_config=bot,
+                    chat_server_url=self.config.chat_server_url,
+                    actor=actor,
+                )
+            binder = getattr(adapter, "bind_actor", None)
+            if callable(binder):
+                binder(actor)
+            self.adapters[bot.id] = adapter
+            actor.adapters.update(
+                {
+                    "cli": cli_adapter,
+                    CHANNEL_DIRECT: adapter,
+                    CHANNEL_GROUP: adapter,
+                    "catchat_direct": adapter,
+                    "catchat_group": adapter,
+                    "catchat": adapter,
+                    "clawchat_dm": adapter,
+                    "clawchat_direct": adapter,
+                    "clawchat_group": adapter,
+                    "clawchat": adapter,
+                    "feed": adapter,
+                }
+            )
+            await actor.start()
+            return actor
+        except Exception:
+            await self._cleanup_bot_runtime(bot.id)
+            raise
+
     async def start(self) -> AgentRuntimeManager:
         if self._started:
             return self
@@ -140,109 +345,17 @@ class AgentRuntimeManager:
             if raw_overrides:
                 apply_overrides_to_config(self.config, raw_overrides)
                 self.runtime_overrides = raw_overrides
-            for bot in self.config.bots:
-                workspace = BotWorkspace.from_bot_config(
-                    self.config.bots_dir, bot
-                )
-                lock = SessionFileLock(workspace.session_lock_path)
-                try:
-                    lock.acquire()
-                except SessionLockError as exc:
-                    raise SessionLockError(
-                        f"Bot '{bot.id}' 正在终端独立运行或已被其他进程占用，"
-                        f"无法启动运行时守护进程: {exc}"
-                    ) from exc
-                self.workspaces[bot.id] = workspace
-                self.locks[bot.id] = lock
-                store = SessionStore(workspace.root)
-                self.stores[bot.id] = store
-                skill_manager = SkillManager(
-                    workspace,
-                    policy=self.config.defaults.skills,
-                    store=store,
-                )
-                self.skill_managers[bot.id] = skill_manager
-                resolved_llm = bot.resolved_llm(self.config)
-                if self.llm_factory is not None:
-                    llm_client = await self._call_factory(
-                        self.llm_factory, bot, resolved_llm
-                    )
-                else:
-                    llm_client = OpenAICompatibleClient(resolved_llm)
-                if llm_client is None:
-                    llm_client = OpenAICompatibleClient(resolved_llm)
-                self.llm_clients[bot.id] = llm_client
-                actor_params: dict[str, Any] = {}
-                if self.read_delay_range is not None:
-                    actor_params["read_delay_range"] = self.read_delay_range
-                if self.in_flight_wait_sec is not None:
-                    actor_params["in_flight_wait_sec"] = self.in_flight_wait_sec
-                if self.feed_read_delay_range is not None:
-                    actor_params["feed_read_delay_range"] = (
-                        self.feed_read_delay_range
-                    )
-                actor_params.setdefault("runtime_config", self.config)
-                actor_params.setdefault(
-                    "web_config", self.config.defaults.web
-                )
-                actor_params.setdefault(
-                    "enable_web",
-                    bool(getattr(bot, "enable_web", True)),
-                )
-                actor_params.update(self.actor_kwargs)
-                actor = BotActor(
-                    bot_config=bot,
-                    workspace=workspace,
-                    store=store,
-                    skill_manager=skill_manager,
-                    llm_client=llm_client,
-                    adapters={},
-                    **actor_params,
-                )
-                self.actors[bot.id] = actor
-                for attr, registry in (
-                    ("reminder_scheduler", self.reminder_schedulers),
-                    ("job_manager", self.job_managers),
-                    ("heartbeat_engine", self.heartbeat_engines),
-                    ("memory_curator", self.memory_curators),
-                ):
-                    engine = getattr(actor, attr, None)
-                    if engine is not None:
-                        registry[bot.id] = engine
-                cli_adapter = CLIChannelAdapter()
-                self.cli_adapters[bot.id] = cli_adapter
-                if self.adapter_factory is not None:
-                    adapter = await self._call_factory(
-                        self.adapter_factory, bot, actor, self.config
-                    )
-                else:
-                    adapter = CatChatAdapter(
-                        bot_config=bot,
-                        chat_server_url=self.config.chat_server_url,
-                        actor=actor,
-                    )
-                binder = getattr(adapter, "bind_actor", None)
-                if callable(binder):
-                    binder(actor)
-                self.adapters[bot.id] = adapter
-                actor.adapters.update(
-                    {
-                        "cli": cli_adapter,
-                        CHANNEL_DIRECT: adapter,
-                        CHANNEL_GROUP: adapter,
-                        "catchat_direct": adapter,
-                        "catchat_group": adapter,
-                        "catchat": adapter,
-                        "clawchat_dm": adapter,
-                        "clawchat_direct": adapter,
-                        "clawchat_group": adapter,
-                        "clawchat": adapter,
-                        "feed": adapter,
-                    }
-                )
-                await actor.start()
+            try:
+                await self._purge_expired_trash_once()
+            except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+                logger.warning("initial trash purge failed: %s", exc)
+            for bot in list(self.config.bots):
+                if not bool(getattr(bot, "enabled", True)):
+                    continue
+                await self._start_bot_actor(bot)
             if self.start_control_bus:
                 await self._start_control_bus()
+            self._start_trash_purge_loop()
             self._started = True
             return self
         except Exception:
@@ -280,6 +393,7 @@ class AgentRuntimeManager:
                 pass
 
     async def stop(self) -> None:
+        await self._stop_trash_purge_loop()
         server = self._control_server
         task = self._control_task
         self._control_server = None
@@ -296,9 +410,9 @@ class AgentRuntimeManager:
                             await task
                         except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
                             pass
-        for actor in list(self.actors.values()):
+        for bot_id in list(self.actors.keys()):
             try:
-                await actor.stop()
+                await self._cleanup_bot_runtime(bot_id)
             except Exception:  # noqa: BLE001, S110
                 pass
         for llm in list(self.llm_clients.values()):
@@ -318,7 +432,174 @@ class AgentRuntimeManager:
                 lock.release()
             except Exception:  # noqa: BLE001, S110
                 pass
+        for registry in (
+            self.actors,
+            self.adapters,
+            self.cli_adapters,
+            self.locks,
+            self.stores,
+            self.llm_clients,
+            self.workspaces,
+            self.skill_managers,
+            self.reminder_schedulers,
+            self.job_managers,
+            self.heartbeat_engines,
+            self.memory_curators,
+        ):
+            registry.clear()
         self._started = False
+
+    # ------------------------------------------------------------------
+    # Hot bot lifecycle helpers
+    # ------------------------------------------------------------------
+    def find_bot_config(self, identifier: str) -> BotConfig | None:
+        key = str(identifier or "").strip()
+        if not key:
+            return None
+        for bot in self.config.bots:
+            if bot.id == key:
+                return bot
+        for bot in self.config.bots:
+            if bot.account_id == key:
+                return bot
+        return None
+
+    def _resolve_bot_target(
+        self, identifier: str
+    ) -> tuple[str | None, BotConfig | None, BotActor | None]:
+        key = str(identifier or "").strip()
+        if not key:
+            return None, None, None
+        if key in self.actors:
+            actor = self.actors[key]
+            cfg = getattr(actor, "bot_config", None)
+            if not isinstance(cfg, BotConfig):
+                cfg = self.find_bot_config(key)
+            return key, cfg, actor
+        for registered_id, actor in self.actors.items():
+            cfg = getattr(actor, "bot_config", None)
+            if cfg is not None and (
+                str(getattr(cfg, "id", "")) == key
+                or str(getattr(cfg, "account_id", "")) == key
+            ):
+                return registered_id, cfg, actor
+        cfg = self.find_bot_config(key)
+        if cfg is not None:
+            return cfg.id, cfg, self.actors.get(cfg.id)
+        return None, None, None
+
+    @staticmethod
+    def _normalize_bot_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+        data = dict(raw)
+        aliases = {
+            "botId": "id",
+            "bot_id": "id",
+            "accountId": "account_id",
+            "displayName": "display_name",
+            "token": "bot_token",
+            "botToken": "bot_token",
+            "enableShell": "enable_shell",
+            "enableWeb": "enable_web",
+            "useCustomLlm": "use_custom_llm",
+            "soulPreset": "soul_preset",
+            "customSoul": "custom_soul",
+            "personaTemplate": "persona_template",
+        }
+        for source, target in aliases.items():
+            if source in data and target not in data:
+                data[target] = data.pop(source)
+        if "id" not in data and "account_id" in data:
+            data["id"] = data["account_id"]
+        if "account_id" not in data and "id" in data:
+            data["account_id"] = data["id"]
+        if "display_name" not in data and "id" in data:
+            data["display_name"] = data["id"]
+        return data
+
+    def _register_bot_config(self, bot: BotConfig) -> None:
+        filtered: list[BotConfig] = []
+        replaced = False
+        for existing in self.config.bots:
+            if existing.id == bot.id:
+                if not replaced:
+                    filtered.append(bot)
+                    replaced = True
+                continue
+            if existing.account_id == bot.account_id:
+                continue
+            filtered.append(existing)
+        if not replaced:
+            filtered.append(bot)
+        self.config.bots = filtered
+        self.config.refresh_links()
+
+    def _remove_bot_config(self, identifier: str) -> str | None:
+        key = str(identifier or "").strip()
+        removed_ids: set[str] = {key}
+        target = self.find_bot_config(key)
+        if target is not None:
+            removed_ids.update({target.id, target.account_id})
+        remaining: list[BotConfig] = []
+        removed_primary: str | None = None
+        for existing in self.config.bots:
+            if existing.id in removed_ids or existing.account_id in removed_ids:
+                if removed_primary is None:
+                    removed_primary = existing.id
+                removed_ids.update({existing.id, existing.account_id})
+                continue
+            remaining.append(existing)
+        self.config.bots = remaining
+        self.config.refresh_links()
+        if removed_primary is None and target is not None:
+            removed_primary = target.id
+        if isinstance(self.runtime_overrides, dict):
+            bots_section = self.runtime_overrides.get("bots")
+            if isinstance(bots_section, Mapping):
+                mutable = (
+                    bots_section
+                    if isinstance(bots_section, dict)
+                    else dict(bots_section)
+                )
+                for candidate in list(mutable.keys()):
+                    if str(candidate) in removed_ids:
+                        mutable.pop(candidate, None)
+                if mutable is not bots_section:
+                    self.runtime_overrides["bots"] = mutable
+        return removed_primary
+
+    def _resolve_config_file_path(self) -> Path | None:
+        source = getattr(self.config, "_source_path", None)
+        if source is not None:
+            source_path = Path(source)
+            if source_path.is_file():
+                return source_path
+        candidate = Path(self.config.bots_dir).parent / "bots.yaml"
+        if candidate.is_file():
+            return candidate
+        for env_key in ("CATCHAT_BOTS_CONFIG", "CLAWCHAT_BOTS_CONFIG"):
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                env_path = Path(raw)
+                if env_path.is_file():
+                    return env_path
+        return None
+
+    def _load_bot_from_disk(self, identifier: str) -> BotConfig | None:
+        key = str(identifier or "").strip()
+        if not key:
+            return None
+        path = self._resolve_config_file_path()
+        if path is None:
+            return None
+        try:
+            disk_config = RuntimeConfig.from_yaml(path)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("failed to reload bots config %s: %s", path, exc)
+            return None
+        for bot in disk_config.bots:
+            if bot.id == key or bot.account_id == key:
+                return bot
+        return None
 
     # ------------------------------------------------------------------
     # Local control bus app
@@ -331,11 +612,20 @@ class AgentRuntimeManager:
 
         @app.get("/local/health")
         async def health() -> dict[str, Any]:
+            running = sorted(self.actors.keys())
+            stopped = sorted(
+                {
+                    bot.id
+                    for bot in self.config.bots
+                    if bot.id not in self.actors
+                }
+            )
             return {
                 "ok": True,
                 "pid": os.getpid(),
-                "bots": sorted(self.actors.keys())
-                or [bot.id for bot in self.config.bots],
+                "bots": running,
+                "stoppedBots": stopped,
+                "botCount": len(running),
             }
 
         @app.get("/local/bots")
@@ -435,6 +725,174 @@ class AgentRuntimeManager:
                     400, "VALIDATION_ERROR", "body must be an object"
                 )
             return payload, None
+
+        @app.post("/local/bots/add")
+        async def add_bot(request: Request) -> Any:
+            payload, error = await _read_object(request)
+            if error is not None:
+                return error
+            assert payload is not None
+            reload_from_disk = bool(
+                payload.get(
+                    "reloadFromDisk",
+                    payload.get("reload_from_disk", False),
+                )
+            )
+            raw_bot = payload.get("bot")
+            bot: BotConfig | None = None
+            if reload_from_disk and raw_bot is None:
+                bot_key = str(
+                    payload.get("botId")
+                    or payload.get("bot_id")
+                    or payload.get("id")
+                    or ""
+                ).strip()
+                if not bot_key:
+                    return _error_json(
+                        400, "VALIDATION_ERROR", "botId is required"
+                    )
+                bot = self._load_bot_from_disk(bot_key)
+                if bot is None:
+                    return _error_json(
+                        404,
+                        "NOT_FOUND",
+                        f"bot not found in bots.yaml: {bot_key}",
+                    )
+            else:
+                if isinstance(raw_bot, Mapping):
+                    bot_payload = dict(raw_bot)
+                elif raw_bot is None and any(
+                    key in payload
+                    for key in (
+                        "id",
+                        "botId",
+                        "bot_id",
+                        "accountId",
+                        "account_id",
+                    )
+                ):
+                    bot_payload = {
+                        key: value
+                        for key, value in payload.items()
+                        if key not in {"reloadFromDisk", "reload_from_disk"}
+                    }
+                else:
+                    return _error_json(
+                        400,
+                        "VALIDATION_ERROR",
+                        "bot object is required",
+                    )
+                normalized = self._normalize_bot_payload(bot_payload)
+                try:
+                    bot = BotConfig.model_validate(normalized)
+                except Exception as exc:  # noqa: BLE001
+                    return _error_json(
+                        400, "VALIDATION_ERROR", str(exc)
+                    )
+            if not isinstance(bot, BotConfig):
+                return _error_json(
+                    400, "VALIDATION_ERROR", "invalid bot config"
+                )
+            bot.enabled = True
+            existing_cfg = self.find_bot_config(
+                bot.id
+            ) or self.find_bot_config(bot.account_id)
+            old_key = (
+                existing_cfg.id if existing_cfg is not None else bot.id
+            )
+            if old_key in self.actors:
+                await self._cleanup_bot_runtime(old_key)
+            self._register_bot_config(bot)
+            try:
+                await self._start_bot_actor(bot)
+            except SessionLockError as exc:
+                return _error_json(409, "CONFLICT", str(exc))
+            except Exception as exc:
+                logger.exception("hot add failed for bot %s", bot.id)
+                return _error_json(500, "INTERNAL_ERROR", str(exc))
+            return {"ok": True, "botId": bot.id, "status": "running"}
+
+        @app.post("/local/bots/{bot_id}/stop")
+        async def stop_bot(bot_id: str) -> Any:
+            canonical, cfg, actor = self._resolve_bot_target(bot_id)
+            if canonical is None and cfg is None and actor is None:
+                return _error_json(
+                    404, "NOT_FOUND", f"bot not found: {bot_id}"
+                )
+            canonical_id = (
+                canonical
+                or (cfg.id if cfg is not None else bot_id)
+            )
+            await self._cleanup_bot_runtime(canonical_id)
+            if cfg is not None:
+                cfg.enabled = False
+            return {
+                "ok": True,
+                "botId": canonical_id,
+                "status": "stopped",
+            }
+
+        @app.post("/local/bots/{bot_id}/start")
+        async def start_bot(bot_id: str) -> Any:
+            canonical, cfg, actor = self._resolve_bot_target(bot_id)
+            if cfg is None:
+                if actor is not None:
+                    return {
+                        "ok": True,
+                        "botId": canonical or bot_id,
+                        "status": "running",
+                    }
+                return _error_json(
+                    404, "NOT_FOUND", f"bot not found: {bot_id}"
+                )
+            canonical_id = cfg.id
+            cfg.enabled = True
+            if actor is not None:
+                loop_task = getattr(actor, "_loop_task", None)
+                if (
+                    getattr(actor, "_started", False)
+                    and loop_task is not None
+                    and not loop_task.done()
+                ):
+                    return {
+                        "ok": True,
+                        "botId": canonical_id,
+                        "status": "running",
+                    }
+                await self._cleanup_bot_runtime(canonical_id)
+            try:
+                await self._start_bot_actor(cfg)
+            except SessionLockError as exc:
+                return _error_json(409, "CONFLICT", str(exc))
+            except Exception as exc:
+                logger.exception(
+                    "hot start failed for bot %s", canonical_id
+                )
+                return _error_json(500, "INTERNAL_ERROR", str(exc))
+            return {
+                "ok": True,
+                "botId": canonical_id,
+                "status": "running",
+            }
+
+        @app.post("/local/bots/{bot_id}/remove")
+        async def remove_bot(bot_id: str) -> Any:
+            canonical, cfg, actor = self._resolve_bot_target(bot_id)
+            if canonical is None and cfg is None and actor is None:
+                return _error_json(
+                    404, "NOT_FOUND", f"bot not found: {bot_id}"
+                )
+            canonical_id = (
+                canonical
+                or (cfg.id if cfg is not None else bot_id)
+            )
+            await self._cleanup_bot_runtime(canonical_id)
+            removed_id = self._remove_bot_config(canonical_id)
+            return {
+                "ok": True,
+                "botId": removed_id or canonical_id,
+                "status": "removed",
+            }
 
         @app.get("/local/bots/{bot_id}/slash-commands")
         async def bot_slash_commands(
