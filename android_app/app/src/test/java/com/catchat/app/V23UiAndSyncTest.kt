@@ -7,11 +7,16 @@ import com.catchat.app.data.local.ConversationEntity
 import com.catchat.app.data.local.MessageCursor
 import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.local.UserEntity
+import com.catchat.app.data.remote.ActorRef
 import com.catchat.app.data.remote.ApiClient
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.CardChecklistItem
+import com.catchat.app.data.remote.CardOption
 import com.catchat.app.data.remote.CardPayload
+import com.catchat.app.data.remote.CardState
 import com.catchat.app.data.remote.Conversation
+import com.catchat.app.data.remote.Message
 import com.catchat.app.data.remote.RealtimeClient
 import com.catchat.app.data.remote.SessionStore
 import com.catchat.app.data.remote.UserProfile
@@ -26,6 +31,8 @@ import com.catchat.app.ui.common.formatDraftPreview
 import com.catchat.app.ui.common.resolveMentionedIds
 import com.catchat.app.ui.common.skillSlashCommands
 import com.catchat.app.ui.common.slashCommandFillText
+import com.catchat.app.ui.room.isChecklistItemChecked
+import com.catchat.app.ui.room.shouldAutoScrollToBottom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CoroutineScope
@@ -346,7 +353,8 @@ private class InMemoryChatDao : ChatDao {
                     value.copy(
                         deletedOnServer = true,
                         text = null,
-                        attachmentJson = null
+                        attachmentJson = null,
+                        cardJson = null
                     )
                 )
             }
@@ -964,6 +972,186 @@ class V23UiAndSyncTest {
             )
         )
     }
+
+    @Test
+    fun autoScrollAndChecklistAuthorityPureLogic() {
+        assertTrue(
+            shouldAutoScrollToBottom(
+                firstScrollDone = false,
+                highlightMessageId = null,
+                previousLastMessageId = null,
+                currentLastMessageId = "m1",
+                isAtBottom = false,
+                isOwnLastMessage = false
+            )
+        )
+        assertFalse(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = null,
+                previousLastMessageId = "m-last",
+                currentLastMessageId = "m-last",
+                isAtBottom = false,
+                isOwnLastMessage = true
+            )
+        )
+        assertFalse(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = null,
+                previousLastMessageId = "m-last",
+                currentLastMessageId = "m-last",
+                isAtBottom = true,
+                isOwnLastMessage = true
+            )
+        )
+        assertTrue(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = null,
+                previousLastMessageId = "m1",
+                currentLastMessageId = "m2",
+                isAtBottom = true,
+                isOwnLastMessage = false
+            )
+        )
+        assertTrue(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = null,
+                previousLastMessageId = "m1",
+                currentLastMessageId = "m2",
+                isAtBottom = false,
+                isOwnLastMessage = true
+            )
+        )
+        assertFalse(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = null,
+                previousLastMessageId = "m1",
+                currentLastMessageId = "m2",
+                isAtBottom = false,
+                isOwnLastMessage = false
+            )
+        )
+        assertFalse(
+            shouldAutoScrollToBottom(
+                firstScrollDone = true,
+                highlightMessageId = "m2",
+                previousLastMessageId = "m1",
+                currentLastMessageId = "m2",
+                isAtBottom = true,
+                isOwnLastMessage = true
+            )
+        )
+
+        val item = CardChecklistItem(
+            id = "i1",
+            text = "身份证",
+            checked = true
+        )
+        assertTrue(isChecklistItemChecked(item, null))
+        assertFalse(
+            isChecklistItemChecked(
+                item,
+                CardState(checkedIds = emptyList())
+            )
+        )
+        assertTrue(
+            isChecklistItemChecked(
+                item,
+                CardState(checkedIds = listOf("i1"))
+            )
+        )
+        assertFalse(
+            isChecklistItemChecked(
+                CardChecklistItem(
+                    id = "i2",
+                    text = "充电宝",
+                    checked = true
+                ),
+                CardState(checkedIds = listOf("i1"))
+            )
+        )
+    }
+
+    @Test
+    fun mergeIncomingDeletedCardClearsLocalCardJson() = runBlocking {
+        val dao = InMemoryChatDao()
+        val repo = repository(dao)
+        val liveCard = Message(
+            id = "card-srv-1",
+            conversationId = "c1",
+            senderType = "bot",
+            sender = ActorRef(
+                id = "bot-1",
+                type = "bot",
+                displayName = "小禾"
+            ),
+            type = "card",
+            text = "[投票] 周末去哪吃",
+            card = CardPayload(
+                cardType = "poll",
+                title = "周末去哪吃",
+                options = listOf(
+                    CardOption(id = "o1", label = "拉面"),
+                    CardOption(id = "o2", label = "火锅")
+                )
+            ),
+            createdAt = 1000L
+        )
+        repo.mergeIncomingMessage(liveCard, incrementUnreadIfNew = false)
+        val before = dao.findByServerId("card-srv-1")
+        assertNotNull(before?.cardJson)
+        repo.mergeIncomingMessage(
+            liveCard.copy(deleted = true),
+            incrementUnreadIfNew = false
+        )
+        val after = dao.findByServerId("card-srv-1")
+        assertNotNull(after)
+        assertTrue(after?.deletedOnServer == true)
+        assertNull(after?.cardJson)
+        dao.markDeletedOnServer("card-srv-1")
+        assertNull(dao.findByServerId("card-srv-1")?.cardJson)
+    }
+
+    @Test
+    fun syncOnReconnectCoversInactiveConversationAndIncrementsUnread() =
+        runBlocking {
+            val dao = InMemoryChatDao()
+            val repo = repository(dao)
+            enqueueJson(
+                """
+                {
+                  "conversations": [{
+                    "id": "c-bg",
+                    "type": "group",
+                    "title": "后台群",
+                    "updatedAt": 1000,
+                    "members": []
+                  }]
+                }
+                """.trimIndent()
+            )
+            enqueueJson(
+                """{"messages":[${messageJson("m-bg", 2000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
+            )
+            repo.syncOnReconnect()
+            val conversation = dao.getConversation("c-bg")
+            assertNotNull(conversation)
+            assertEquals(1, conversation?.unreadCount)
+            assertNotNull(dao.findByServerId("m-bg"))
+            val firstRequest = server.takeRequest()
+            val secondRequest = server.takeRequest()
+            assertTrue(
+                firstRequest.path.orEmpty().startsWith("/api/conversations")
+            )
+            assertTrue(
+                secondRequest.path.orEmpty()
+                    .startsWith("/api/conversations/c-bg/messages")
+            )
+        }
 
     @Test
     fun apiClientSupportsV23CardProfileNotificationsAndSlashEndpoints() =

@@ -144,6 +144,29 @@ private fun formatRecordingElapsed(elapsedMs: Long): String {
     return String.format(java.util.Locale.US, "%02d:%02d", minutes, rem)
 }
 
+fun shouldAutoScrollToBottom(
+    firstScrollDone: Boolean,
+    highlightMessageId: String?,
+    previousLastMessageId: String?,
+    currentLastMessageId: String?,
+    isAtBottom: Boolean,
+    isOwnLastMessage: Boolean
+): Boolean {
+    if (!firstScrollDone) {
+        return highlightMessageId.isNullOrBlank()
+    }
+    if (!highlightMessageId.isNullOrBlank()) {
+        return false
+    }
+    if (
+        currentLastMessageId == null ||
+        currentLastMessageId == previousLastMessageId
+    ) {
+        return false
+    }
+    return isAtBottom || isOwnLastMessage
+}
+
 @Composable
 fun ChatRoomScreen(
     container: AppContainer,
@@ -222,6 +245,9 @@ fun ChatRoomScreen(
 
     val listState = rememberLazyListState()
     var firstScrollDone by remember(conversationId) { mutableStateOf(false) }
+    var previousLastMessageId by remember(conversationId) {
+        mutableStateOf<String?>(null)
+    }
     var selectedMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var viewerMessage by remember { mutableStateOf<MessageEntity?>(null) }
@@ -258,6 +284,7 @@ fun ChatRoomScreen(
         mutableStateOf(false)
     }
     val latestInputText by rememberUpdatedState(inputText)
+    val latestDraftRestored by rememberUpdatedState(draftRestored)
 
     val mentionCandidates = remember(members, currentUserId, isGroup) {
         if (!isGroup) {
@@ -350,12 +377,14 @@ fun ChatRoomScreen(
 
     DisposableEffect(conversationId) {
         onDispose {
-            container.applicationScope.launch {
-                runCatching {
-                    container.chatRepository.saveDraft(
-                        conversationId,
-                        latestInputText
-                    )
+            if (latestDraftRestored) {
+                container.applicationScope.launch {
+                    runCatching {
+                        container.chatRepository.saveDraft(
+                            conversationId,
+                            latestInputText
+                        )
+                    }
                 }
             }
             container.chatRepository.markConversationClosed(conversationId)
@@ -364,20 +393,29 @@ fun ChatRoomScreen(
         }
     }
 
-    LaunchedEffect(conversationId, messages.size) {
+    LaunchedEffect(conversationId, messages.size, messages.lastOrNull()?.id) {
         if (messages.isEmpty()) return@LaunchedEffect
         val last = messages.last()
-        if (!firstScrollDone) {
-            if (highlightMessageId.isNullOrBlank()) {
+        val currentLastMessageId = last.id
+        val shouldScroll = shouldAutoScrollToBottom(
+            firstScrollDone = firstScrollDone,
+            highlightMessageId = highlightMessageId,
+            previousLastMessageId = previousLastMessageId,
+            currentLastMessageId = currentLastMessageId,
+            isAtBottom = isAtBottom,
+            isOwnLastMessage = isOwnMessage(last, currentUserId)
+        )
+        if (shouldScroll) {
+            if (!firstScrollDone) {
                 listState.scrollToItem(messages.lastIndex)
+            } else {
+                listState.animateScrollToItem(messages.lastIndex)
             }
-            firstScrollDone = true
-        } else if (
-            highlightMessageId.isNullOrBlank() &&
-            (isAtBottom || isOwnMessage(last, currentUserId))
-        ) {
-            listState.animateScrollToItem(messages.lastIndex)
         }
+        if (!firstScrollDone) {
+            firstScrollDone = true
+        }
+        previousLastMessageId = currentLastMessageId
     }
 
     LaunchedEffect(highlightMessageId, messages) {

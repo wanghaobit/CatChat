@@ -23,14 +23,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.CardChecklistItem
 import com.catchat.app.data.remote.CardComparisonColumn
 import com.catchat.app.data.remote.CardPayload
+import com.catchat.app.data.remote.CardState
 import com.catchat.app.ui.common.cardActionForChecklistItem
 import com.catchat.app.ui.common.cardActionForPollOption
 import com.catchat.app.ui.common.cardPollFraction
+
+fun isChecklistItemChecked(
+    item: CardChecklistItem,
+    state: CardState?
+): Boolean = if (state != null) {
+    item.id in state.checkedIds
+} else {
+    item.checked
+}
 
 @Composable
 fun MiniCardBubble(
@@ -195,9 +207,8 @@ private fun ChecklistCardBody(
     card: CardPayload,
     onAction: (CardActionRequest) -> Unit
 ) {
-    val checkedIds = card.state?.checkedIds.orEmpty().toSet()
     card.items.forEach { item ->
-        val isChecked = item.checked || item.id in checkedIds
+        val isChecked = isChecklistItemChecked(item, card.state)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -220,6 +231,11 @@ private fun ChecklistCardBody(
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
                     MaterialTheme.colorScheme.onSurface
+                },
+                textDecoration = if (isChecked) {
+                    TextDecoration.LineThrough
+                } else {
+                    null
                 },
                 modifier = Modifier.weight(1f)
             )

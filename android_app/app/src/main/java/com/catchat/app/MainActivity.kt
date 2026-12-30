@@ -423,7 +423,9 @@ private fun MainShell(
                             onOpenChat = { conversationId ->
                                 navController.navigate(
                                     Routes.room(conversationId)
-                                )
+                                ) {
+                                    launchSingleTop = true
+                                }
                             },
                             onOpenAdminBot = { botId ->
                                 navController.navigate(Routes.adminBot(botId))

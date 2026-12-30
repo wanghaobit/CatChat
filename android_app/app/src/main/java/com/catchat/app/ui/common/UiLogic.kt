@@ -8,7 +8,9 @@ import com.catchat.app.data.local.UserEntity
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.data.remote.CardActionRequest
+import com.catchat.app.data.remote.CardChecklistItem
 import com.catchat.app.data.remote.CardPayload
+import com.catchat.app.data.remote.CardState
 import com.catchat.app.data.remote.ConversationMember
 import com.catchat.app.data.remote.ConversationSettings
 import com.catchat.app.data.remote.FeedNotification
@@ -39,6 +41,38 @@ data class FriendItem(
     val statusText: String = "",
     val statusUpdatedAt: Long? = null
 )
+
+fun isChecklistItemChecked(
+    item: CardChecklistItem,
+    state: CardState?
+): Boolean = if (state != null) {
+    item.id in state.checkedIds
+} else {
+    item.checked
+}
+
+fun shouldAutoScrollToBottom(
+    firstScrollDone: Boolean,
+    highlightMessageId: String?,
+    previousLastMessageId: String?,
+    currentLastMessageId: String?,
+    isAtBottom: Boolean,
+    isOwnLastMessage: Boolean
+): Boolean {
+    if (!firstScrollDone) {
+        return highlightMessageId.isNullOrBlank()
+    }
+    if (!highlightMessageId.isNullOrBlank()) {
+        return false
+    }
+    if (
+        currentLastMessageId == null ||
+        currentLastMessageId == previousLastMessageId
+    ) {
+        return false
+    }
+    return isAtBottom || isOwnLastMessage
+}
 
 fun formatBotStatusLabel(emoji: String, text: String): String {
     val cleanText = text.trim()

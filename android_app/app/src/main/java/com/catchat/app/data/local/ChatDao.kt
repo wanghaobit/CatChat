@@ -140,7 +140,7 @@ interface ChatDao {
         avatarUrl: String?
     ): Int
 
-    @Query("UPDATE messages SET deletedOnServer = 1, text = NULL, attachmentJson = NULL WHERE serverId = :serverId OR id = :serverId")
+    @Query("UPDATE messages SET deletedOnServer = 1, text = NULL, attachmentJson = NULL, cardJson = NULL WHERE serverId = :serverId OR id = :serverId")
     suspend fun markDeletedOnServer(serverId: String)
 
     @Query("UPDATE messages SET cardJson = :cardJson WHERE serverId = :serverId OR id = :serverId")

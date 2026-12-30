@@ -130,7 +130,9 @@ fun ProfileScreen(
 
     val liveBot = if (actorType == "bot") {
         bots.firstOrNull {
-            it.id == profile?.id || it.accountId == actorId
+            it.id == actorId ||
+                it.id == profile?.id ||
+                it.accountId == actorId
         }
     } else {
         null
@@ -216,7 +218,7 @@ fun ProfileScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = if (actorType == "bot") "Bot 主页" else "个人主页",
+                        text = "个人主页",
                         fontWeight = FontWeight.SemiBold
                     )
                 },

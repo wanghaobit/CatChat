@@ -533,10 +533,18 @@ class ChatRepository(
                 deletedOnServer = incoming.deletedOnServer,
                 createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
                 localMediaPath = existing.localMediaPath,
-                cardJson = incoming.cardJson ?: existing.cardJson
+                cardJson = if (incoming.deletedOnServer) {
+                    null
+                } else {
+                    incoming.cardJson ?: existing.cardJson
+                }
             )
         } else {
-            incoming
+            if (incoming.deletedOnServer) {
+                incoming.copy(cardJson = null)
+            } else {
+                incoming
+            }
         }
         chatDao.upsertMessage(merged)
         val conversation = chatDao.getConversation(merged.conversationId)
@@ -759,11 +767,14 @@ class ChatRepository(
         }
     }
 
-    private suspend fun syncOnReconnect() {
+    suspend fun syncOnReconnect() {
         runCatching { refreshConversations() }
-        for (conversationId in activeConversations.toList()) {
+        for (conversation in chatDao.getAllConversations()) {
             runCatching {
-                fetchNewMessages(conversationId, incrementUnreadIfNew = false)
+                fetchNewMessages(
+                    conversation.id,
+                    incrementUnreadIfNew = conversation.id !in activeConversations
+                )
             }
         }
     }
