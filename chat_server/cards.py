@@ -361,7 +361,8 @@ def build_card_view(
     card = validate_card(parsed)
 
     active: set[tuple[str, str, str]] = set()
-    for row in actions or []:
+    action_rows = list(actions or [])
+    for row in action_rows:
         if not isinstance(row, Mapping) or not _action_is_active(row):
             continue
         action_key = _card_value(row, "action_key", "actionKey")
@@ -412,22 +413,39 @@ def build_card_view(
 
     if card["cardType"] == "checklist":
         item_ids = [item["id"] for item in card["items"]]
-        active_keys = {
-            action_key
-            for _, _, action_key in active
-            if action_key in item_ids
-        }
+        shared_values: dict[str, bool] = {}
+        legacy_active_keys: set[str] = set()
+        for row in action_rows:
+            if not isinstance(row, Mapping):
+                continue
+            action_key = _card_value(row, "action_key", "actionKey")
+            actor_type = _card_value(row, "actor_type", "actorType")
+            if action_key is None or actor_type is None:
+                continue
+            key = str(action_key)
+            if key not in item_ids:
+                continue
+            if str(actor_type) == "shared":
+                shared_values[key] = _action_is_active(row)
+            elif _action_is_active(row):
+                legacy_active_keys.add(key)
         items: list[dict[str, Any]] = []
+        checked_ids: list[str] = []
         for item in card["items"]:
+            item_id = item["id"]
+            if item_id in shared_values:
+                checked = shared_values[item_id]
+            elif item_id in legacy_active_keys:
+                checked = True
+            else:
+                checked = bool(item.get("checked", False))
             item_copy = dict(item)
-            item_copy["checked"] = item["id"] in active_keys
+            item_copy["checked"] = checked
             items.append(item_copy)
+            if checked:
+                checked_ids.append(item_id)
         card["items"] = items
-        card["state"] = {
-            "checkedIds": [
-                item_id for item_id in item_ids if item_id in active_keys
-            ]
-        }
+        card["state"] = {"checkedIds": checked_ids}
         return card
 
     card["state"] = {}

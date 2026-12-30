@@ -4,8 +4,9 @@ import asyncio
 import json
 import sqlite3
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1032,3 +1033,50 @@ def test_shell_tool_descriptions_and_template_host_guidance() -> None:
         "确认",
     ):
         assert token in template
+
+
+async def test_curator_dynamically_follows_runtime_and_bot_timezone_hot_change() -> None:
+    bot = _bot(
+        timezone="",
+        heartbeat={"enabled": False},
+    )
+    runtime_config = SimpleNamespace(
+        timezone="UTC",
+        defaults=SimpleNamespace(timezone="UTC"),
+    )
+    curator = MemoryCurator(
+        bot_config=bot,
+        runtime_config=runtime_config,
+    )
+    aware_utc = datetime(2026, 12, 30, 20, 0, tzinfo=UTC)
+    assert curator._effective_timezone() == "UTC"
+    assert curator._normalize_now(aware_utc).date().isoformat() == (
+        "2026-12-30"
+    )
+    before = await curator.tick(now=aware_utc)
+    assert before["status"] == "outside_window"
+    assert before["date"] == "2026-12-29"
+
+    runtime_config.timezone = "Asia/Shanghai"
+    assert curator._effective_timezone() == "Asia/Shanghai"
+    localized = curator._normalize_now(aware_utc)
+    assert localized.date().isoformat() == "2026-12-31"
+    assert localized.hour == 4
+    after = await curator.tick(now=aware_utc)
+    assert after["status"] == "outside_window"
+    assert after["date"] == "2026-12-30"
+
+    bot.timezone = "America/New_York"
+    assert curator._effective_timezone() == "America/New_York"
+
+    explicit = MemoryCurator(
+        bot_config=bot,
+        runtime_config=runtime_config,
+        timezone="UTC",
+    )
+    runtime_config.timezone = "Asia/Tokyo"
+    bot.timezone = ""
+    assert explicit._effective_timezone() == "UTC"
+    assert explicit._normalize_now(aware_utc).date().isoformat() == (
+        "2026-12-30"
+    )

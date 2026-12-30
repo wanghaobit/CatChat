@@ -1501,3 +1501,256 @@ async def test_v23_runtime_bridge_get_slash_commands_query() -> None:
         assert captured[1].url.params["isAdmin"] == "false"
     finally:
         await bridge.close()
+
+
+def test_v23_checklist_initial_checked_and_shared_toggle_across_users(
+    client: TestClient,
+    app: Any,
+    make_user: Any,
+) -> None:
+    owner = make_user("checklist-owner", display_name="群主")
+    member = make_user("checklist-member", display_name="成员")
+    conv = _group(
+        client,
+        owner["headers"],
+        "共享清单群",
+        user_ids=[member["user"]["id"]],
+    )
+    conv_id = conv["id"]
+    created = client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers=owner["headers"],
+        json={
+            "type": "card",
+            "card": {
+                "cardType": "checklist",
+                "title": "出行清单",
+                "items": [
+                    {
+                        "id": "idcard",
+                        "text": "身份证",
+                        "checked": True,
+                    },
+                    {
+                        "id": "charger",
+                        "text": "充电宝",
+                        "checked": False,
+                    },
+                ],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    message = created.json()["message"]
+    message_id = message["id"]
+    card = message["card"]
+    assert card["items"][0]["checked"] is True
+    assert card["items"][1]["checked"] is False
+    assert card["state"]["checkedIds"] == ["idcard"]
+
+    # Re-reading the message keeps the initial checked=True item checked.
+    listed = client.get(
+        f"/api/conversations/{conv_id}/messages",
+        headers=member["headers"],
+    ).json()["messages"]
+    listed_card = next(
+        item["card"] for item in listed if item["id"] == message_id
+    )
+    assert listed_card["items"][0]["checked"] is True
+    assert listed_card["state"]["checkedIds"] == ["idcard"]
+
+    def toggle(headers: dict[str, str], item_id: str) -> dict[str, Any]:
+        response = client.post(
+            f"/api/messages/{message_id}/card-action",
+            headers=headers,
+            json={"action": "toggle", "itemId": item_id},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["card"]
+
+    # User A unchecks the initially checked item.
+    unchecked = toggle(member["headers"], "idcard")
+    assert unchecked["items"][0]["checked"] is False
+    assert unchecked["state"]["checkedIds"] == []
+    # User B can toggle it back on, and can also undo A's checks.
+    rechecked = toggle(owner["headers"], "idcard")
+    assert rechecked["items"][0]["checked"] is True
+    assert rechecked["state"]["checkedIds"] == ["idcard"]
+
+    checked_charger = toggle(owner["headers"], "charger")
+    assert checked_charger["items"][1]["checked"] is True
+    assert checked_charger["state"]["checkedIds"] == [
+        "idcard",
+        "charger",
+    ]
+    unchecked_charger = toggle(member["headers"], "charger")
+    assert unchecked_charger["items"][1]["checked"] is False
+    assert unchecked_charger["state"]["checkedIds"] == ["idcard"]
+    rechecked_charger = toggle(member["headers"], "charger")
+    assert rechecked_charger["items"][1]["checked"] is True
+
+    rows = app.state.db.conn.execute(
+        "SELECT actor_type, actor_id, action_key, value "
+        "FROM card_actions WHERE message_id = ? ORDER BY action_key",
+        (message_id,),
+    ).fetchall()
+    assert [(row["actor_type"], row["actor_id"]) for row in rows] == [
+        ("shared", "checklist"),
+        ("shared", "checklist"),
+    ]
+    assert {row["action_key"]: row["value"] for row in rows} == {
+        "charger": "1",
+        "idcard": "1",
+    }
+
+
+def test_v23_recalled_card_clears_card_state_and_rejects_actions(
+    client: TestClient,
+    app: Any,
+    make_user: Any,
+) -> None:
+    owner = make_user("recall-card-owner", display_name="群主")
+    member = make_user("recall-card-member", display_name="成员")
+    conv = _group(
+        client,
+        owner["headers"],
+        "撤回卡片群",
+        user_ids=[member["user"]["id"]],
+    )
+    conv_id = conv["id"]
+    created = client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers=owner["headers"],
+        json={
+            "type": "card",
+            "card": {
+                "cardType": "poll",
+                "title": "撤回测试",
+                "options": ["甲", "乙"],
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    message_id = created.json()["message"]["id"]
+    vote = client.post(
+        f"/api/messages/{message_id}/card-action",
+        headers=member["headers"],
+        json={"action": "vote", "optionId": "opt_1"},
+    )
+    assert vote.status_code == 200, vote.text
+    assert len(app.state.db.get_card_actions(message_id)) == 1
+
+    recalled = client.delete(
+        f"/api/conversations/{conv_id}/messages/{message_id}",
+        headers=owner["headers"],
+    )
+    assert recalled.status_code == 200, recalled.text
+    row = app.state.db.get_message(message_id)
+    assert row is not None
+    assert row["deleted_at"] is not None
+    assert row["card_json"] is None
+    assert app.state.db.get_card_actions(message_id) == []
+
+    listed = client.get(
+        f"/api/conversations/{conv_id}/messages",
+        headers=member["headers"],
+    ).json()["messages"]
+    recalled_view = next(
+        item for item in listed if item["id"] == message_id
+    )
+    assert recalled_view["deleted"] is True
+    assert recalled_view["card"] is None
+
+    action = client.post(
+        f"/api/messages/{message_id}/card-action",
+        headers=member["headers"],
+        json={"action": "vote", "optionId": "opt_1"},
+    )
+    assert action.status_code == 400
+    assert action.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert "已撤回的消息无法操作" in action.json()["error"]["message"]
+
+
+def test_v23_soft_delete_feed_post_and_reply_clears_notifications(
+    client: TestClient,
+    app: Any,
+    make_user: Any,
+) -> None:
+    author = make_user("notify-author", display_name="作者")
+    actor = make_user("notify-actor", display_name="互动者")
+
+    def notification_state(
+        headers: dict[str, str],
+    ) -> tuple[list[dict[str, Any]], int]:
+        body = client.get(
+            "/api/feed/notifications", headers=headers
+        ).json()
+        return body["notifications"], body["unreadCount"]
+
+    post_a = client.post(
+        "/api/feed/posts",
+        headers=author["headers"],
+        json={"content": "待删除动态"},
+    )
+    assert post_a.status_code == 201, post_a.text
+    post_a_id = post_a.json()["post"]["id"]
+    liked = client.post(
+        f"/api/feed/posts/{post_a_id}/like",
+        headers=actor["headers"],
+    )
+    assert liked.status_code == 200, liked.text
+    replied = client.post(
+        f"/api/feed/posts/{post_a_id}/replies",
+        headers=actor["headers"],
+        json={"content": "待删除动态下的评论"},
+    )
+    assert replied.status_code == 201, replied.text
+    notifications, unread = notification_state(author["headers"])
+    assert len(notifications) == 2
+    assert unread == 2
+
+    deleted_post = client.delete(
+        f"/api/feed/posts/{post_a_id}",
+        headers=author["headers"],
+    )
+    assert deleted_post.status_code == 200, deleted_post.text
+    notifications, unread = notification_state(author["headers"])
+    assert notifications == []
+    assert unread == 0
+    remaining_post_rows = app.state.db.conn.execute(
+        "SELECT COUNT(*) AS n FROM feed_notifications WHERE post_id = ?",
+        (post_a_id,),
+    ).fetchone()["n"]
+    assert remaining_post_rows == 0
+
+    post_b = client.post(
+        "/api/feed/posts",
+        headers=author["headers"],
+        json={"content": "待删除评论所在动态"},
+    )
+    assert post_b.status_code == 201, post_b.text
+    post_b_id = post_b.json()["post"]["id"]
+    reply_resp = client.post(
+        f"/api/feed/posts/{post_b_id}/replies",
+        headers=actor["headers"],
+        json={"content": "待删除的评论"},
+    )
+    assert reply_resp.status_code == 201, reply_resp.text
+    reply_id = reply_resp.json()["reply"]["id"]
+    notifications, unread = notification_state(author["headers"])
+    assert len(notifications) == 1
+    assert unread == 1
+
+    deleted_reply = client.delete(
+        f"/api/feed/replies/{reply_id}",
+        headers=actor["headers"],
+    )
+    assert deleted_reply.status_code == 200, deleted_reply.text
+    notifications, unread = notification_state(author["headers"])
+    assert notifications == []
+    assert unread == 0
+    remaining_reply_rows = app.state.db.conn.execute(
+        "SELECT COUNT(*) AS n FROM feed_notifications WHERE reply_id = ?",
+        (reply_id,),
+    ).fetchone()["n"]
+    assert remaining_reply_rows == 0

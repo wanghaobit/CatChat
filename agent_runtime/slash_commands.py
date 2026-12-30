@@ -1788,15 +1788,33 @@ class SlashCommandEngine:
                         content=content,
                         instructions=extra,
                         command=command,
+                        context=context,
                     )
                 except TypeError:
                     try:
-                        hook_result = hook(clean_slug, content, extra)
+                        hook_result = hook(
+                            slug=clean_slug,
+                            content=content,
+                            instructions=extra,
+                            command=command,
+                        )
                     except TypeError:
                         try:
-                            hook_result = hook(skill_prompt)
+                            hook_result = hook(
+                                clean_slug, content, extra
+                            )
                         except TypeError:
-                            hook_result = hook(clean_slug, extra)
+                            try:
+                                hook_result = hook(
+                                    clean_slug, content
+                                )
+                            except TypeError:
+                                try:
+                                    hook_result = hook(skill_prompt)
+                                except TypeError:
+                                    hook_result = hook(
+                                        clean_slug, extra
+                                    )
                 if inspect.isawaitable(hook_result):
                     hook_result = await hook_result
                 triggered = True
@@ -1822,7 +1840,9 @@ class SlashCommandEngine:
         if isinstance(execution, Mapping) and execution.get("ok") is False:
             execution_ok = False
         reply_text = ""
+        woken = False
         if isinstance(execution, Mapping):
+            woken = bool(execution.get("woken"))
             reply_text = str(
                 execution.get("reply")
                 or execution.get("summary")
@@ -1831,10 +1851,25 @@ class SlashCommandEngine:
             ).strip()
         elif isinstance(execution, str):
             reply_text = execution.strip()
+        bot_name = str(
+            getattr(actor, "display_name", None)
+            or getattr(
+                getattr(actor, "bot_config", None),
+                "display_name",
+                None,
+            )
+            or bot_id
+            or "Bot"
+        ).strip() or "Bot"
         if not execution_ok:
             message = (
                 reply_text
                 or f"技能「{skill_title}」执行失败"
+            )
+        elif woken:
+            message = (
+                f"已唤醒 {bot_name} 按技能「{skill_title}」执行，"
+                "请稍候查看回复"
             )
         elif reply_text:
             message = (
@@ -1857,6 +1892,7 @@ class SlashCommandEngine:
             "skillContent": content,
             "prompt": skill_prompt,
             "triggered": triggered,
+            "woken": woken,
         }
         if isinstance(execution, Mapping):
             data["result"] = dict(execution)

@@ -601,7 +601,7 @@ class _BingHtmlParser(HTMLParser):
         if tag == "h2":
             self._in_h2 += 1
             return
-        if tag == "a":
+        if tag == "a" and self._in_h2 > 0:
             href = attr_map.get("href", "").strip()
             if href and not self._current["url"]:
                 self._current["url"] = _decode_bing_result_url(href)

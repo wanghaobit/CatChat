@@ -37,6 +37,42 @@ _HEARTBEAT_SYSTEM_PROMPT = (
 )
 
 
+def _heartbeat_drive_guidance(feed_drive: int, dm_drive: int) -> str:
+    if feed_drive <= 35:
+        feed_text = (
+            "主动发帖驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
+            "不要为了刷存在感而发帖。"
+        )
+    elif feed_drive <= 64:
+        feed_text = (
+            "主动发帖驱动力适中（36–64）：均衡判断，只有确实有值得分享的"
+            "具体小事时才发帖。"
+        )
+    else:
+        feed_text = (
+            "主动发帖驱动力很高（≥65）：你平时挺爱分享日常小观察，"
+            "此刻脑海里如果冒出一个具体的小念头，就可以自然发一条动态；"
+            "但仍禁止为了交差硬编内容。"
+        )
+    if dm_drive <= 35:
+        dm_text = (
+            "主动私聊驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
+            "不要为了交差硬找熟人聊天。"
+        )
+    elif dm_drive <= 64:
+        dm_text = (
+            "主动私聊驱动力适中（36–64）：均衡判断，只有确实有具体想对"
+            "熟人说的话时再搭话。"
+        )
+    else:
+        dm_text = (
+            "主动私聊驱动力很高（≥65）：你平时挺爱找熟人聊两句，"
+            "此刻如果确实有具体的小念头或牵挂，就可以自然主动搭话；"
+            "仍禁止为了交差硬找话题。"
+        )
+    return f"{feed_text}\n{dm_text}"
+
+
 def _clamp_impulse(value: Any) -> int:
     try:
         if isinstance(value, bool):
@@ -552,7 +588,8 @@ class IdleHeartbeatEngine:
             f"今日已主动私聊：{dms_today}/{max_dms}\n"
             f"proactive_feed_post_drive={feed_drive}；"
             f"proactive_dm_drive={dm_drive}；"
-            f"feed_reply_threshold={feed_threshold}\n\n"
+            f"feed_reply_threshold={feed_threshold}\n"
+            f"{_heartbeat_drive_guidance(feed_drive, dm_drive)}\n\n"
             f"[SOUL 摘要]\n{soul_excerpt or '（无）'}\n\n"
             f"[MEMORY 近期挂念]\n{memory_excerpt or '（无）'}\n\n"
             f"[近期动态广场摘要]\n{feed_text}\n\n"
@@ -846,7 +883,7 @@ class IdleHeartbeatEngine:
         gate_reason: str | None = None
         dm_target: tuple[str, str] | None = None
         if action == "post_feed":
-            threshold = max(55, 100 - feed_drive)
+            threshold = max(25, 100 - feed_drive)
             if feed_drive <= 0:
                 gate_reason = "post_drive_disabled"
             elif posts_today >= max_posts:
@@ -854,7 +891,7 @@ class IdleHeartbeatEngine:
             elif impulse < threshold:
                 gate_reason = "impulse_below_threshold"
         elif action == "proactive_dm":
-            threshold = max(65, 100 - dm_drive)
+            threshold = max(35, 100 - dm_drive)
             dm_target = await self._resolve_dm_channel()
             if dm_drive <= 0:
                 gate_reason = "dm_drive_disabled"

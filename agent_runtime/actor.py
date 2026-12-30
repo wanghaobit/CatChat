@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from .channels.base import (
+    CHANNEL_DIRECT,
+    CHANNEL_GROUP,
     InboundEnvelope,
     is_chat_channel,
     is_direct_channel,
@@ -1958,6 +1960,128 @@ class BotActor:
     # ------------------------------------------------------------------
     # CLI / control-bus API
     # ------------------------------------------------------------------
+    async def run_skill_command(
+        self,
+        *,
+        slug: str,
+        content: str,
+        instructions: str = "",
+        command: str = "",
+        context: Any = None,
+    ) -> dict[str, Any]:
+        """Inject a real SKILL TRIGGER turn into the actor for a slash skill."""
+
+        ctx = dict(context) if isinstance(context, Mapping) else {}
+        conv_id = str(
+            ctx.get("conversationId")
+            or ctx.get("conversation_id")
+            or ctx.get("conv_id")
+            or ctx.get("convId")
+            or ""
+        ).strip()
+        conv_type = str(
+            ctx.get("conversationType")
+            or ctx.get("conversation_type")
+            or ctx.get("conv_type")
+            or ""
+        ).strip().lower()
+        sender_name = str(
+            ctx.get("senderName")
+            or ctx.get("sender_name")
+            or ctx.get("userDisplayName")
+            or ctx.get("user_display_name")
+            or ""
+        ).strip() or "主人"
+        sender_id = str(
+            ctx.get("userId")
+            or ctx.get("user_id")
+            or ctx.get("senderId")
+            or ctx.get("sender_id")
+            or sender_name
+        ).strip() or sender_name
+        explicit_label = str(
+            ctx.get("channelLabel")
+            or ctx.get("channel_label")
+            or ""
+        ).strip()
+        if conv_id and conv_type == "direct":
+            channel_type = CHANNEL_DIRECT
+            channel_id = conv_id
+            channel_label = explicit_label or f"私聊「{sender_name}」"
+        elif conv_id and conv_type == "group":
+            channel_type = CHANNEL_GROUP
+            channel_id = conv_id
+            channel_label = explicit_label or "群聊"
+        else:
+            channel_type = "cli"
+            channel_id = "terminal"
+            channel_label = explicit_label or "终端 CLI"
+        extra = str(instructions or "").strip()
+        skill_body = str(content or "").strip()
+        skill_prompt = (
+            "[SKILL TRIGGER]\n"
+            f"请严格按照技能「{slug}」的指引完成用户请求。\n\n"
+            f"{skill_body}\n\n"
+            f"用户补充说明：{extra or '（无补充说明）'}"
+        )
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=channel_id,
+            channel_label=channel_label,
+            external_msg_id=f"skill-{slug}-{uuid.uuid4().hex}",
+            sender_type="user",
+            sender_id=sender_id,
+            sender_name=sender_name,
+            text=skill_prompt,
+            was_mentioned=True,
+            is_mandatory_reply=True,
+            is_direct_addressed=True,
+            meta={"skill_slug": slug, "slash_skill": True},
+        )
+        ingest_result: Any = self.ingest_event(envelope)
+        if inspect.isawaitable(ingest_result):
+            ingest_result = await ingest_result
+        if isinstance(ingest_result, tuple) and len(ingest_result) >= 2:
+            seq = int(ingest_result[0] or 0)
+            inserted = bool(ingest_result[1])
+        elif isinstance(ingest_result, Mapping):
+            seq = int(
+                ingest_result.get("seq")
+                or ingest_result.get("event_seq")
+                or 0
+            )
+            inserted = bool(ingest_result.get("inserted", seq > 0))
+        else:
+            try:
+                seq = int(ingest_result or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            inserted = seq > 0
+        if self._loop_task is None or self._loop_task.done():
+            try:
+                await self._process_pending_batches()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep slash receipt usable
+                self._record_audit_error(
+                    "skill_command",
+                    exc,
+                    channel_type=channel_type,
+                    channel_id=channel_id,
+                )
+        return {
+            "ok": True,
+            "woken": True,
+            "queued": True,
+            "seq": seq,
+            "inserted": inserted,
+            "skillSlug": slug,
+            "channelType": channel_type,
+            "channelId": channel_id,
+            "channelLabel": channel_label,
+            "command": str(command or ""),
+        }
+
     async def run_cli_turn(
         self, text: str, sender_name: str = "owner"
     ) -> dict[str, Any]:

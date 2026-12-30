@@ -159,7 +159,7 @@ CREATE INDEX IF NOT EXISTS idx_feed_replies_post
 CREATE TABLE IF NOT EXISTS card_actions (
     id TEXT PRIMARY KEY,
     message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot')),
+    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot', 'shared')),
     actor_id TEXT NOT NULL,
     action_key TEXT NOT NULL,
     value TEXT NOT NULL,
@@ -383,9 +383,64 @@ class ChatDatabase:
             self.conn.execute("PRAGMA legacy_alter_table = OFF")
             self.conn.execute("PRAGMA foreign_keys = ON")
 
+    def _migrate_card_actions_table_for_shared_support(self) -> None:
+        """Rebuild old card_actions tables whose CHECK excludes ``shared``."""
+
+        row = self.conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'card_actions'"
+        ).fetchone()
+        if row is None:
+            return
+        table_sql = str(row["sql"] or "")
+        if "'shared'" in table_sql or '"shared"' in table_sql:
+            return
+        with self.conn:
+            self.conn.execute(
+                "DROP TABLE IF EXISTS card_actions_legacy_migration"
+            )
+            self.conn.execute(
+                "ALTER TABLE card_actions RENAME TO card_actions_legacy_migration"
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE card_actions (
+                    id TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL REFERENCES messages(id)
+                        ON DELETE CASCADE,
+                    actor_type TEXT NOT NULL CHECK(
+                        actor_type IN ('user', 'bot', 'shared')
+                    ),
+                    actor_id TEXT NOT NULL,
+                    action_key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(message_id, actor_type, actor_id, action_key)
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                INSERT INTO card_actions
+                    (id, message_id, actor_type, actor_id, action_key,
+                     value, updated_at)
+                SELECT id, message_id, actor_type, actor_id, action_key,
+                       value, updated_at
+                FROM card_actions_legacy_migration
+                """
+            )
+            self.conn.execute(
+                "DROP TABLE card_actions_legacy_migration"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_card_actions_msg "
+                "ON card_actions(message_id)"
+            )
+
     def _migrate_schema(self) -> None:
         """Additive, backwards-compatible column migrations for old databases."""
 
+        self._migrate_card_actions_table_for_shared_support()
         user_columns = self._table_columns("users")
         if "timezone" not in user_columns:
             self.conn.execute(
@@ -1394,10 +1449,15 @@ class ChatDatabase:
                     """
                     UPDATE messages
                     SET deleted_at = ?, text = NULL, upload_id = NULL,
-                        deleted_by_type = ?, deleted_by_id = ?
+                        card_json = NULL, deleted_by_type = ?,
+                        deleted_by_id = ?
                     WHERE id = ?
                     """,
                     (deleted_at, deleted_by_type, deleted_by_id, message_id),
+                )
+                self.conn.execute(
+                    "DELETE FROM card_actions WHERE message_id = ?",
+                    (message_id,),
                 )
             return self.get_message(message_id)
 
@@ -1424,11 +1484,70 @@ class ChatDatabase:
         action_key: str,
         *,
         mode: str = "toggle",
+        initial_checked: bool = False,
     ) -> bool:
         """Atomically toggle/select one card action and return selected state."""
 
         ts = self._next_timestamp()
         with self._db_lock, self.conn:
+            if mode == "shared_toggle":
+                shared = self.conn.execute(
+                    """
+                    SELECT value FROM card_actions
+                    WHERE message_id = ? AND actor_type = 'shared'
+                      AND actor_id = 'checklist' AND action_key = ?
+                    LIMIT 1
+                    """,
+                    (message_id, action_key),
+                ).fetchone()
+                if shared is not None:
+                    current_checked = str(
+                        shared["value"] or ""
+                    ).strip().lower() in {"1", "true", "yes", "on"}
+                else:
+                    legacy = self.conn.execute(
+                        """
+                        SELECT 1 FROM card_actions
+                        WHERE message_id = ? AND action_key = ?
+                          AND actor_type != 'shared' AND value = '1'
+                        LIMIT 1
+                        """,
+                        (message_id, action_key),
+                    ).fetchone()
+                    current_checked = (
+                        legacy is not None or bool(initial_checked)
+                    )
+                new_checked = not current_checked
+                self.conn.execute(
+                    """
+                    DELETE FROM card_actions
+                    WHERE message_id = ? AND action_key = ?
+                      AND NOT (
+                          actor_type = 'shared'
+                          AND actor_id = 'checklist'
+                      )
+                    """,
+                    (message_id, action_key),
+                )
+                self.conn.execute(
+                    """
+                    INSERT INTO card_actions
+                        (id, message_id, actor_type, actor_id, action_key,
+                         value, updated_at)
+                    VALUES (?, ?, 'shared', 'checklist', ?, ?, ?)
+                    ON CONFLICT(message_id, actor_type, actor_id, action_key)
+                    DO UPDATE SET value = excluded.value,
+                                  updated_at = excluded.updated_at
+                    """,
+                    (
+                        _new_id(),
+                        message_id,
+                        action_key,
+                        "1" if new_checked else "0",
+                        ts,
+                    ),
+                )
+                return new_checked
             existing = self.conn.execute(
                 """
                 SELECT 1 FROM card_actions
@@ -1695,6 +1814,10 @@ class ChatDatabase:
                     "UPDATE feed_posts SET deleted_at = ? WHERE id = ?",
                     (ts, post_id),
                 )
+                self.conn.execute(
+                    "DELETE FROM feed_notifications WHERE post_id = ?",
+                    (post_id,),
+                )
             return self.get_feed_post(post_id, include_deleted=True)
 
     def is_feed_liked(
@@ -1885,6 +2008,10 @@ class ChatDatabase:
                 self.conn.execute(
                     "UPDATE feed_replies SET deleted_at = ? WHERE id = ?",
                     (ts, reply_id),
+                )
+                self.conn.execute(
+                    "DELETE FROM feed_notifications WHERE reply_id = ?",
+                    (reply_id,),
                 )
                 self.conn.execute(
                     """

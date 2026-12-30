@@ -1147,6 +1147,8 @@ async def apply_message_card_action(
     conv_id = str(message["conversation_id"])
     _get_conversation_or_404(db, conv_id)
     _require_member(db, conv_id, user["id"])
+    if message.get("deleted_at") is not None:
+        raise validation_error("已撤回的消息无法操作")
     if message["message_type"] != "card" or not message.get("card_json"):
         raise validation_error("该消息不是卡片消息")
     try:
@@ -1179,18 +1181,22 @@ async def apply_message_card_action(
         if payload.action not in {None, "toggle"}:
             raise validation_error("清单卡不支持该操作")
         item_id = str(payload.item_id or "").strip()
-        valid_ids = {
-            str(item["id"]) for item in card_data["items"]
+        valid_items = {
+            str(item["id"]): item for item in card_data["items"]
         }
-        if not item_id or item_id not in valid_ids:
+        if not item_id or item_id not in valid_items:
             raise validation_error("无效的清单项")
+        initial_checked = bool(
+            valid_items[item_id].get("checked", False)
+        )
         await db.write_transaction(
             db.apply_card_action,
             message_id,
             "user",
             user["id"],
             item_id,
-            mode="toggle",
+            mode="shared_toggle",
+            initial_checked=initial_checked,
         )
     else:
         raise validation_error("对比卡不支持互动")

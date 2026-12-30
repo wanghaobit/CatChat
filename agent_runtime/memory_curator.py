@@ -177,8 +177,10 @@ class MemoryCurator:
             interval = 600.0
         self.poll_interval_seconds = max(0.01, interval)
         if timezone is not None:
-            self.timezone = str(timezone).strip()
+            self._explicit_timezone: str | None = str(timezone).strip()
+            self.timezone = self._explicit_timezone
         else:
+            self._explicit_timezone = None
             self.timezone = self._resolve_timezone()
         self._task: asyncio.Task[Any] | None = None
         self._stopping = False
@@ -188,6 +190,18 @@ class MemoryCurator:
         if self.bot_config is not None:
             value = str(
                 getattr(self.bot_config, "timezone", "") or ""
+            ).strip()
+            if value:
+                return value
+        if self.runtime_config is not None:
+            value = str(
+                getattr(self.runtime_config, "timezone", "") or ""
+            ).strip()
+            if value:
+                return value
+            defaults = getattr(self.runtime_config, "defaults", None)
+            value = str(
+                getattr(defaults, "timezone", "") or ""
             ).strip()
             if value:
                 return value
@@ -205,19 +219,12 @@ class MemoryCurator:
             ).strip()
             if value:
                 return value
-        if self.runtime_config is not None:
-            value = str(
-                getattr(self.runtime_config, "timezone", "") or ""
-            ).strip()
-            if value:
-                return value
-            defaults = getattr(self.runtime_config, "defaults", None)
-            value = str(
-                getattr(defaults, "timezone", "") or ""
-            ).strip()
-            if value:
-                return value
         return ""
+
+    def _effective_timezone(self) -> str:
+        if self._explicit_timezone is not None:
+            return self._explicit_timezone
+        return self._resolve_timezone()
 
     @property
     def enabled(self) -> bool:
@@ -226,7 +233,8 @@ class MemoryCurator:
         return bool(getattr(self.config, "enabled", True))
 
     def _normalize_now(self, now: Any = None) -> datetime:
-        tz = resolve_timezone(self.timezone or None)
+        effective_timezone = self._effective_timezone()
+        tz = resolve_timezone(effective_timezone or None)
         if now is not None:
             if isinstance(now, datetime):
                 return (
@@ -258,7 +266,7 @@ class MemoryCurator:
                 )
                 return datetime.fromtimestamp(seconds, tz=tz)
             raise ValueError("now_func must return datetime or timestamp")
-        return now_in_timezone(self.timezone or None)
+        return now_in_timezone(effective_timezone or None)
 
     def curation_window(self) -> tuple[dt_time, dt_time]:
         return curation_window(self.bot_config)
@@ -359,7 +367,7 @@ class MemoryCurator:
     def _day_bounds_ms(
         self, date_value: date_cls
     ) -> tuple[int, int]:
-        tz = resolve_timezone(self.timezone or None)
+        tz = resolve_timezone(self._effective_timezone() or None)
         start = datetime.combine(date_value, dt_time.min, tzinfo=tz)
         end = start + timedelta(days=1)
         return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
@@ -395,7 +403,7 @@ class MemoryCurator:
     def _format_transcript(
         self, events: list[dict[str, Any]]
     ) -> str:
-        tz = resolve_timezone(self.timezone or None)
+        tz = resolve_timezone(self._effective_timezone() or None)
         entries: list[str] = []
         for event in events:
             try:
@@ -637,7 +645,7 @@ class MemoryCurator:
             else ""
         )
         user_prompt = (
-            f"整理日期（{self.timezone or '本地时区'}）：{date_text}\n\n"
+            f"整理日期（{self._effective_timezone() or '本地时区'}）：{date_text}\n\n"
             "请只输出严格 JSON：\n"
             '{"shouldWriteDiary": true, "diaryBullets": ["..."], '
             '"rememberedDetails": ["..."], "memoryAdditions": ["..."], '

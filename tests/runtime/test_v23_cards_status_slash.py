@@ -21,6 +21,7 @@ from agent_runtime.config import (
     RuntimeConfig,
     RuntimeDefaults,
     SkillsPolicyConfig,
+    SocialDriveConfig,
 )
 from agent_runtime.heartbeat import IdleHeartbeatEngine
 from agent_runtime.llm_client import LLMResponse, LLMToolCall, LLMUsage
@@ -1275,3 +1276,265 @@ def test_feed_mention_directive_constant_and_default_no_schemas() -> None:
     assert "自然回应" in FEED_MENTION_DIRECTIVE
     assert "Default-No" in TOOL_SCHEMAS["send_card"][0]
     assert "Default-No" in TOOL_SCHEMAS["update_status"][0]
+
+
+async def test_skill_slash_command_wakes_real_actor_and_injects_trigger(
+    tmp_path: Path,
+) -> None:
+    bot = _bot()
+    workspace = BotWorkspace.from_bot_config(tmp_path / "bots", bot)
+    store = SessionStore(workspace.root)
+    skill_manager = SkillManager(
+        workspace, policy=SkillsPolicyConfig(), store=store
+    )
+
+    class SkillWakeLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            json_mode: bool = False,
+            model_override: str | None = None,
+        ) -> LLMResponse:
+            del json_mode, model_override
+            self.calls += 1
+            if tools is None:
+                return LLMResponse(content="summary", usage=LLMUsage())
+            if messages and messages[-1].get("role") == "tool":
+                return LLMResponse(content="", usage=LLMUsage())
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="skill-reply",
+                        name="send_reply",
+                        arguments_json=json.dumps(
+                            {"text": "好的，这就按技能来泡茶"},
+                            ensure_ascii=False,
+                        ),
+                    )
+                ],
+                usage=LLMUsage(),
+            )
+
+    try:
+        created = skill_manager.upsert_skill(
+            action="create",
+            slug="tea-wake",
+            title="泡茶指南",
+            summary="按步骤泡一杯香气充足的红茶",
+            tags=["茶"],
+            triggers=["想喝茶"],
+            non_triggers=["咖啡"],
+            body="温杯、投茶、注水、静候。",
+            user_requested=True,
+        )
+        assert created["ok"] is True
+        llm = SkillWakeLLM()
+        adapter = _FeedAdapter()
+        actor = BotActor(
+            bot_config=bot,
+            workspace=workspace,
+            store=store,
+            skill_manager=skill_manager,
+            llm_client=llm,
+            adapters={
+                "catchat": adapter,
+                "clawchat": adapter,
+                "catchat_direct": adapter,
+                "cli": CLIChannelAdapter(),
+            },
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+        )
+        captured_envelopes: list[Any] = []
+        original_ingest = actor.ingest_event
+
+        def spy_ingest(envelope: Any) -> Any:
+            captured_envelopes.append(envelope)
+            return original_ingest(envelope)
+
+        actor.ingest_event = spy_ingest  # type: ignore[method-assign]
+        engine = SlashCommandEngine(actor=actor)
+        receipt = await engine.execute(
+            "xiaohe",
+            "/skill:tea-wake 少糖",
+            conv_id="conv-skill",
+            conversation_type="direct",
+            sender_name="王同学",
+            user_id="u1",
+        )
+        assert receipt["ok"] is True
+        assert receipt["data"]["triggered"] is True
+        assert receipt["data"]["woken"] is True
+        assert "已唤醒" in receipt["message"]
+        assert "小禾" in receipt["message"]
+        assert "按技能「泡茶指南」执行" in receipt["message"]
+        assert "请稍候查看回复" in receipt["message"]
+
+        assert captured_envelopes
+        envelope = captured_envelopes[0]
+        assert envelope.is_direct_addressed is True
+        assert envelope.is_mandatory_reply is True
+        assert envelope.was_mentioned is True
+        assert envelope.channel_type == "catchat_direct"
+        assert envelope.channel_id == "conv-skill"
+        assert envelope.sender_name == "王同学"
+        assert envelope.meta["skill_slug"] == "tea-wake"
+        assert envelope.meta["slash_skill"] is True
+        assert "[SKILL TRIGGER]" in envelope.text
+        assert "温杯、投茶、注水、静候。" in envelope.text
+        assert "少糖" in envelope.text
+
+        events = store.fetch_unprocessed(0)
+        skill_events = [
+            event
+            for event in events
+            if event.role == "user"
+            and isinstance(event.meta, dict)
+            and event.meta.get("skill_slug") == "tea-wake"
+        ]
+        assert len(skill_events) == 1
+        event = skill_events[0]
+        assert event.channel_type == "catchat_direct"
+        assert event.channel_id == "conv-skill"
+        assert event.visibility == "direct"
+        assert bool(event.was_mentioned) is True
+        assert "[SKILL TRIGGER]" in event.content
+        assert "少糖" in event.content
+        assert event.meta["slash_skill"] is True
+        assert llm.calls >= 2
+        assert any(
+            "好的，这就按技能来泡茶" in item["text"]
+            for item in adapter.sent
+        )
+    finally:
+        store.close()
+
+
+async def test_heartbeat_drive_slider_thresholds_and_adaptive_prompt(
+    tmp_path: Path,
+) -> None:
+    tz = ZoneInfo("UTC")
+    now_dt = datetime(2026, 1, 15, 12, 0, tzinfo=tz)
+
+    class HeartbeatActor:
+        def __init__(
+            self,
+            store: SessionStore,
+            workspace: BotWorkspace,
+            bot_config: BotConfig,
+        ) -> None:
+            self.store = store
+            self.workspace = workspace
+            self.bot_config = bot_config
+            self.llm_client = None
+            self.llm_config = bot_config.resolved_llm()
+            self.display_name = bot_config.display_name
+            self.timezone = "UTC"
+            self.adapters: dict[str, Any] = {}
+            self.current_turn_context = None
+            self._turn_lock = None
+            self._phase2_active = False
+            self.reminder_scheduler = None
+            self.job_manager = None
+            self.events: list[Any] = []
+
+        def effective_timezone(self) -> str:
+            return self.bot_config.timezone or self.timezone
+
+        def ingest_event(self, envelope: Any) -> tuple[int, bool]:
+            self.events.append(envelope)
+            return len(self.events), True
+
+    class CaptureLLM:
+        def __init__(self, action: str, impulse: int) -> None:
+            self.action = action
+            self.impulse = impulse
+            self.prompts: list[str] = []
+
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            **kwargs: Any,
+        ) -> LLMResponse:
+            del kwargs
+            self.prompts.append(
+                json.dumps(messages, ensure_ascii=False)
+            )
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "action": self.action,
+                        "impulse": self.impulse,
+                        "reason": "此刻有具体小念头",
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=LLMUsage(),
+            )
+
+    bot = _bot(
+        timezone="UTC",
+        heartbeat=HeartbeatConfig(
+            enabled=True,
+            quiet_hours_start="23:30",
+            quiet_hours_end="08:00",
+            max_daily_proactive_posts=5,
+            max_daily_proactive_dms=5,
+        ),
+        social=SocialDriveConfig(
+            feed_reply_threshold=60,
+            proactive_feed_post_drive=85,
+            proactive_dm_drive=65,
+        ),
+    )
+    workspace = BotWorkspace.from_bot_config(tmp_path / "bots", bot)
+    store = SessionStore(workspace.root)
+    try:
+        store.create_epoch("ZONE-A-HEARTBEAT", "", 0)
+        actor = HeartbeatActor(store, workspace, bot)
+        high_llm = CaptureLLM("post_feed", 35)
+        engine = IdleHeartbeatEngine(
+            actor=actor,
+            llm_client=high_llm,
+            recent_activity_cooldown_seconds=0.0,
+        )
+        high_result = await engine.run_once(now_dt=now_dt)
+        assert high_result["action"] == "post_feed"
+        assert high_result["executed"] is True
+        assert len(actor.events) == 1
+        high_prompt = "\n".join(high_llm.prompts)
+        assert "主动发帖驱动力很高" in high_prompt
+        assert "平时挺爱分享日常小观察" in high_prompt
+        assert "主动私聊驱动力很高" in high_prompt
+        assert "找熟人聊两句" in high_prompt
+
+        # With the default 25 drive, threshold stays 75 and impulse 60 is
+        # still blocked by the strict Default-No gate.
+        bot.social = SocialDriveConfig(
+            feed_reply_threshold=60,
+            proactive_feed_post_drive=25,
+            proactive_dm_drive=15,
+        )
+        actor.events.clear()
+        low_llm = CaptureLLM("post_feed", 60)
+        low_engine = IdleHeartbeatEngine(
+            actor=actor,
+            llm_client=low_llm,
+            recent_activity_cooldown_seconds=0.0,
+        )
+        low_result = await low_engine.run_once(now_dt=now_dt)
+        assert low_result["action"] == "do_nothing"
+        assert low_result["executed"] is False
+        assert low_result.get("gated") is True
+        assert low_result.get("gate_reason") == "impulse_below_threshold"
+        assert actor.events == []
+        low_prompt = "\n".join(low_llm.prompts)
+        assert "主动发帖驱动力偏低" in low_prompt
+        assert "保持克制" in low_prompt
+    finally:
+        store.close()

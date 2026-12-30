@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 from pathlib import Path
@@ -1444,3 +1445,41 @@ async def test_bing_html_parser_explicit_provider_and_auto_fallback() -> None:
         assert [request.url.host for request in seen] == [
             "html.duckduckgo.com"
         ]
+
+
+def test_parse_bing_html_skips_breadcrumb_and_unwraps_ck_redirect() -> None:
+    target_url = "https://example.com/real-article?from=bing"
+    token = "a1" + base64.urlsafe_b64encode(
+        target_url.encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    html = f"""
+    <html><body><ol id="b_results">
+      <li class="b_algo">
+        <div class="b_tpcn">
+          <a href="https://example.com/breadcrumb">
+            python.orghttps://example.com/breadcrumb
+          </a>
+        </div>
+        <h2>
+          <a href="https://www.bing.com/ck/a?u={token}&amp;ntb=1">
+            真正的标题
+          </a>
+        </h2>
+        <div class="b_caption">
+          <p class="b_lineclamp">干净的摘要内容</p>
+        </div>
+      </li>
+    </ol></body></html>
+    """
+    parsed = web_tools._parse_bing_html(html, 5)
+    assert len(parsed) == 1
+    assert parsed[0]["title"] == "真正的标题"
+    assert "python.org" not in parsed[0]["title"]
+    assert parsed[0]["url"] == target_url
+    assert parsed[0]["snippet"] == "干净的摘要内容"
+    assert (
+        web_tools._decode_bing_result_url(
+            f"https://www.bing.com/ck/a?u={token}&ntb=1"
+        )
+        == target_url
+    )
