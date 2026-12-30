@@ -796,6 +796,15 @@ class ToolRegistry:
     ) -> Any:
         return await self._feed_tools().like_feed_post(args.get("post_id", ""), ctx)
 
+    @staticmethod
+    def _normalize_web_search_limit(value: Any) -> int:
+        if isinstance(value, bool):
+            return 5
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 5
+
     async def _tool_web_search(
         self, args: dict[str, Any], ctx: TurnContext
     ) -> Any:
@@ -807,7 +816,9 @@ class ToolRegistry:
             }
         return await self._web_tools().web_search(
             args.get("query", ""),
-            limit=int(args.get("limit", 5) or 5),
+            limit=self._normalize_web_search_limit(
+                args.get("limit", 5)
+            ),
             ctx=ctx,
         )
 
@@ -1216,6 +1227,10 @@ class ToolRegistry:
             )
         try:
             args = self._parse_arguments(arguments)
+            if name == "web_search" and "limit" in args:
+                args["limit"] = self._normalize_web_search_limit(
+                    args.get("limit")
+                )
             args = self._coerce_arguments(args, tool["parameters"])
         except Exception as exc:  # noqa: BLE001 - bad args return JSON error
             return self._error_json(
@@ -1263,6 +1278,7 @@ class ToolRegistry:
 
     call_tool = execute
     run_tool = execute
+    execute_tool = execute
 
 
 __all__ = [

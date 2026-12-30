@@ -950,3 +950,266 @@ async def test_enable_web_hot_toggle_persist_and_reload(
     assert "tv-hot-secret" not in json.dumps(
         build_public_config_view(reloaded)
     )
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_reason"),
+    [
+        ("http://[64:ff9b::127.0.0.1]/", "nat64_private"),
+        ("http://[64:ff9b:1::1]/", "nat64_local"),
+        ("http://[2002:7f00:0001::1]/", None),
+        ("http://[2002:0a00:0001::1]/", None),
+        (
+            "http://[2001:0000:4136:e378:8000:0000:f5ff:fffe]/",
+            None,
+        ),
+    ],
+)
+async def test_validate_public_url_blocks_ipv6_transition_targets(
+    url: str, expected_reason: str | None
+) -> None:
+    result = await validate_public_url(url)
+    assert result["ok"] is False, url
+    assert result["error"] == "ssrf_blocked", url
+    if expected_reason is not None:
+        assert result["reason"] == expected_reason, url
+
+
+async def test_validate_public_url_credentials_and_public_ipv6() -> None:
+    store = FakeAuditStore()
+    credentials_result = await validate_public_url(
+        "https://user:pass@example.com/secret"
+    )
+    assert credentials_result["ok"] is False
+    assert credentials_result["error"] == "ssrf_blocked"
+    assert credentials_result["reason"] == "credentials_not_allowed"
+    assert "user:pass" not in json.dumps(
+        credentials_result, ensure_ascii=False
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"must not request credentialed URL: {request.url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client, store=store)
+        fetched = await tools.fetch_url(
+            "https://user:pass@example.com/secret"
+        )
+    assert fetched["ok"] is False
+    assert fetched["error"] == "ssrf_blocked"
+    assert fetched["reason"] == "credentials_not_allowed"
+    assert "user:pass" not in json.dumps(fetched, ensure_ascii=False)
+    assert "user:pass" not in json.dumps(store.audits, ensure_ascii=False)
+
+    public_v6 = await validate_public_url(
+        "https://[2606:4700:4700::1111]/"
+    )
+    assert public_v6["ok"] is True
+    assert public_v6["hostname"] == "2606:4700:4700::1111"
+    # Public embedded IPv4 transitions remain allowed.
+    assert (await validate_public_url("http://[64:ff9b::8.8.8.8]/"))[
+        "ok"
+    ] is True
+    assert (
+        await validate_public_url("http://[2002:0808:0808::1]/")
+    )["ok"] is True
+
+
+async def test_fetch_url_short_circuits_http_errors_without_streaming_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_public_dns(monkeypatch)
+
+    async def fail_read_body(self: Any, response: Any) -> Any:
+        del self, response
+        raise AssertionError("streaming body must not be consumed")
+
+    monkeypatch.setattr(WebTools, "_read_response_body", fail_read_body)
+
+    for status in (404, 500, 304):
+        def handler(
+            request: httpx.Request, status_code: int = status
+        ) -> httpx.Response:
+            del request
+            return httpx.Response(
+                status_code,
+                headers={"Content-Type": "application/octet-stream"},
+                content=b"X" * 4096,
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            tools = WebTools(WebToolsConfig(), client=client)
+            result = await tools.fetch_url("https://public.example/error")
+        assert result["ok"] is False, status
+        assert result["error"] == "http_error", status
+        assert result["status_code"] == status
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+        b"\xff\xd8\xff\xe0" + b"\x00" * 16,
+        b"GIF89a" + b"\x00" * 16,
+        b"%PDF-1.7\n" + b"\x00" * 16,
+        b"PK\x03\x04" + b"\x00" * 16,
+        b"plain-text\x00with-nul",
+    ],
+)
+async def test_fetch_url_sniffs_missing_content_type_binary(
+    payload: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_public_dns(monkeypatch)
+    store = FakeAuditStore()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content=payload)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client, store=store)
+        result = await tools.fetch_url("https://public.example/binary")
+    assert result["ok"] is False
+    assert result["error"] == "unsupported_content_type"
+    assert result["status_code"] == 200
+    assert any(
+        audit["event_type"] == "web_op"
+        and audit["detail"].get("error") == "unsupported_content_type"
+        for audit in store.audits
+    )
+
+
+async def test_fetch_url_allows_missing_content_type_utf8_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_public_dns(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, content="你好，世界".encode())
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        result = await tools.fetch_url("https://public.example/text")
+    assert result["ok"] is True
+    assert result["content"] == "你好，世界"
+
+
+@pytest.mark.parametrize(
+    "challenge_html",
+    [
+        (
+            '<html><body><div class="anomaly-modal">'
+            "Please complete the following challenge</div></body></html>"
+        ),
+        "<html><body>Bots use DuckDuckGo too; cc=botnet</body></html>",
+    ],
+)
+async def test_duckduckgo_detects_challenge_and_status_202(
+    challenge_html: str,
+) -> None:
+    def status_202_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            202,
+            headers={"Content-Type": "text/html"},
+            text="<html><body>challenge</body></html>",
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(status_202_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(provider="duckduckgo"), client=client
+        )
+        status_result = await tools.web_search("test")
+    assert status_result["ok"] is False
+    assert status_result["error"] == "rate_limited"
+    assert "Tavily" in status_result["message"]
+
+    def challenge_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text=challenge_html,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(challenge_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(provider="duckduckgo"), client=client
+        )
+        challenge_result = await tools.web_search("test")
+    assert challenge_result["ok"] is False
+    assert challenge_result["error"] == "rate_limited"
+    assert "Tavily" in challenge_result["message"]
+
+
+def test_duckduckgo_parser_matches_exact_class_tokens() -> None:
+    actions_html = (
+        '<a class="result__actions" href="https://example.com/actions">'
+        "Actions</a>"
+    )
+    assert web_tools._parse_duckduckgo_html(actions_html, 5) == []
+    valid_html = (
+        '<a class="result__a extra-class" '
+        'href="https://example.com/result">Exact Title</a>'
+    )
+    parsed = web_tools._parse_duckduckgo_html(valid_html, 5)
+    assert len(parsed) == 1
+    assert parsed[0]["title"] == "Exact Title"
+    assert parsed[0]["url"] == "https://example.com/result"
+
+
+async def test_tool_registry_execute_tool_tolerates_malformed_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[str, int]] = []
+
+    async def fake_web_search(
+        self: Any,
+        query: str,
+        limit: int = 5,
+        ctx: Any = None,
+    ) -> dict[str, Any]:
+        del self, ctx
+        captured.append((query, limit))
+        return {
+            "ok": True,
+            "provider": "duckduckgo",
+            "query": query,
+            "results": [],
+        }
+
+    monkeypatch.setattr(web_tools.WebTools, "web_search", fake_web_search)
+    registry = ToolRegistry(
+        web_config=WebToolsConfig(provider="duckduckgo"),
+        store=FakeAuditStore(),
+        enable_web=True,
+    )
+    ctx = TurnContext(
+        channel_type="cli",
+        channel_id="terminal",
+        channel_label="终端 CLI",
+    )
+    for arguments, expected_limit in (
+        ('{"query": "test", "limit": "not-a-number"}', 5),
+        ('{"query": "test", "limit": []}', 5),
+        ('{"query": "test", "limit": "7"}', 7),
+    ):
+        raw = await registry.execute_tool(
+            "web_search", arguments, ctx
+        )
+        result = json.loads(raw)
+        assert result["ok"] is True, arguments
+        assert captured[-1] == ("test", expected_limit), arguments

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -45,6 +45,22 @@ _BLOCKED_HOST_SUFFIXES = (
     ".localdomain",
 )
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_PUBLIC_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_BINARY_MAGIC_PREFIXES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"%PDF-",
+    b"PK\x03\x04",
+)
+_DDG_CHALLENGE_MARKERS = (
+    "anomaly-modal",
+    "bots use duckduckgo",
+    "please complete the following challenge",
+    "cc=botnet",
+)
 _EXCLUDED_HTML_TAGS = frozenset(
     {"script", "style", "noscript", "svg", "template", "iframe"}
 )
@@ -117,6 +133,19 @@ def _ssrf_blocked(message: str, *, url: str = "", reason: str = "") -> dict[str,
     return result
 
 
+def _sanitize_url_for_display(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url
+    if parsed.username is None and parsed.password is None:
+        return url
+    netloc = parsed.netloc.rsplit("@", 1)[-1]
+    return urlunsplit(
+        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+    )
+
+
 def _ip_block_reason(value: str) -> str | None:
     try:
         address = ipaddress.ip_address(value)
@@ -126,6 +155,29 @@ def _ip_block_reason(value: str) -> str | None:
         mapped = address.ipv4_mapped
         if mapped is not None:
             address = mapped
+        else:
+            if address in _NAT64_LOCAL_NETWORK:
+                return "nat64_local"
+            if address in _NAT64_PUBLIC_NETWORK:
+                embedded = ipaddress.IPv4Address(
+                    int(address) & 0xFFFFFFFF
+                )
+                if _ip_block_reason(str(embedded)) is not None:
+                    return "nat64_private"
+                return None
+            if address.sixtofour is not None:
+                embedded_reason = _ip_block_reason(
+                    str(address.sixtofour)
+                )
+                if embedded_reason is not None:
+                    return embedded_reason
+                return None
+            if address.teredo is not None:
+                for embedded in address.teredo:
+                    embedded_reason = _ip_block_reason(str(embedded))
+                    if embedded_reason is not None:
+                        return embedded_reason
+                return None
     if isinstance(address, ipaddress.IPv4Address) and address in _CGNAT_NETWORK:
         return "cgnat"
     if address.is_private:
@@ -157,6 +209,11 @@ async def validate_public_url(url: str) -> dict[str, Any]:
         return _ssrf_blocked("SSRF 防护：URL 不能为空")
     try:
         parsed = urlsplit(text)
+        if parsed.username is not None or parsed.password is not None:
+            return _ssrf_blocked(
+                "SSRF 防护：URL 不允许包含账号或密码",
+                reason="credentials_not_allowed",
+            )
         scheme = str(parsed.scheme or "").lower()
         if scheme not in {"http", "https"}:
             return _ssrf_blocked(
@@ -372,12 +429,14 @@ class _DuckDuckGoParser(HTMLParser):
             for key, value in attrs
         }
         class_name = attr_map.get("class", "").lower()
+        class_tokens = set(class_name.split())
         if self._capture_kind:
             if tag not in _VOID_HTML_TAGS:
                 self._capture_depth += 1
             return
         if tag in ("a", "div", "span") and (
-            "result__a" in class_name or "result-link" in class_name
+            "result__a" in class_tokens
+            or "result-link" in class_tokens
         ):
             href = attr_map.get("href", "")
             self.results.append(
@@ -393,7 +452,8 @@ class _DuckDuckGoParser(HTMLParser):
             self._buffer = []
             return
         if (
-            "result__snippet" in class_name or "result-snippet" in class_name
+            "result__snippet" in class_tokens
+            or "result-snippet" in class_tokens
         ) and self.results:
             self._snippet_index = len(self.results) - 1
             self._capture_kind = "snippet"
@@ -537,6 +597,15 @@ def _is_text_content_type(value: str) -> bool:
 def _is_html_content_type(value: str) -> bool:
     base = _content_type_base(value)
     return base in {"text/html", "application/xhtml+xml"}
+
+
+def _looks_like_binary_body(data: bytes) -> bool:
+    head = bytes(data[:4096])
+    if b"\x00" in head:
+        return True
+    return any(
+        head.startswith(prefix) for prefix in _BINARY_MAGIC_PREFIXES
+    )
 
 
 class WebTools:
@@ -1062,6 +1131,15 @@ class WebTools:
             return self._search_error(
                 "network_error", f"DuckDuckGo 搜索请求失败：{exc}"
             )
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status == 202:
+            return self._search_error(
+                "rate_limited",
+                (
+                    "DuckDuckGo 触发了反爬/限流校验（HTTP 202），"
+                    "建议配置 Tavily/Serper/Brave API Key 后重试"
+                ),
+            )
         failure = await self._check_search_response(response)
         if failure is not None:
             return failure
@@ -1074,6 +1152,19 @@ class WebTools:
             return self._search_error(
                 "parse_error", "DuckDuckGo 搜索结果解析失败"
             )
+        if not results:
+            lowered_html = html_text.lower()
+            if any(
+                marker in lowered_html
+                for marker in _DDG_CHALLENGE_MARKERS
+            ):
+                return self._search_error(
+                    "rate_limited",
+                    (
+                        "DuckDuckGo 触发了反爬/限流校验，"
+                        "建议配置 Tavily/Serper/Brave API Key 后重试"
+                    ),
+                )
         return {
             "ok": True,
             "provider": "duckduckgo",
@@ -1239,6 +1330,10 @@ class WebTools:
             if status in _REDIRECT_STATUSES and location:
                 base["redirect"] = True
                 return base
+            if status >= 400 or (
+                300 <= status < 400 and not base.get("redirect")
+            ):
+                return base
             if not _is_text_content_type(content_type):
                 base["unsupported"] = True
                 return base
@@ -1343,12 +1438,13 @@ class WebTools:
                 while True:
                     validation = await validate_public_url(current_url)
                     if not validation.get("ok"):
+                        safe_url = _sanitize_url_for_display(current_url)
                         result = _ssrf_blocked(
                             str(
                                 validation.get("message")
                                 or "SSRF 防护：目标地址不允许访问"
                             ),
-                            url=current_url,
+                            url=safe_url,
                             reason=str(
                                 validation.get("reason") or "blocked"
                             ),
@@ -1356,7 +1452,7 @@ class WebTools:
                         self._audit_web_op(
                             "fetch_url",
                             {
-                                "url": current_url,
+                                "url": safe_url,
                                 "ok": False,
                                 "error": "ssrf_blocked",
                                 "reason": result.get("reason"),
@@ -1482,6 +1578,30 @@ class WebTools:
                     content_type = str(hop.get("content_type") or "")
                     body = bytes(hop.get("body") or b"")
                     body_truncated = bool(hop.get("body_truncated"))
+                    if (
+                        not _content_type_base(content_type)
+                        and _looks_like_binary_body(body)
+                    ):
+                        result = {
+                            "ok": False,
+                            "error": "unsupported_content_type",
+                            "message": (
+                                "拒绝读取非文本二进制响应：binary"
+                            ),
+                            "url": current_url,
+                            "status_code": status,
+                        }
+                        self._audit_web_op(
+                            "fetch_url",
+                            {
+                                "url": current_url,
+                                "ok": False,
+                                "error": "unsupported_content_type",
+                                "status_code": status,
+                            },
+                            ctx,
+                        )
+                        return result
                     decoded = self._decode_body(
                         body, content_type, hop.get("encoding")
                     )
@@ -1529,7 +1649,7 @@ class WebTools:
             self._audit_web_op(
                 "fetch_url",
                 {
-                    "url": raw_url,
+                    "url": _sanitize_url_for_display(raw_url),
                     "ok": False,
                     "error": "network_error",
                 },
