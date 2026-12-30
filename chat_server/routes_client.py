@@ -232,7 +232,7 @@ def _settings_view(settings: dict[str, Any]) -> dict[str, Any]:
 async def health() -> dict[str, Any]:
     return {
         "ok": True,
-        "service": "clawchat",
+        "service": "catchat",
         "version": "2.2.0",
         "time": int(time.time() * 1000),
     }

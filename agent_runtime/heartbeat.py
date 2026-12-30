@@ -12,7 +12,12 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-from .channels.base import InboundEnvelope
+from .channels.base import (
+    CHANNEL_DIRECT,
+    DIRECT_CHANNEL_TYPES,
+    InboundEnvelope,
+    is_direct_channel,
+)
 from .timezone_utils import (
     format_local_datetime,
     is_in_quiet_hours,
@@ -413,7 +418,7 @@ class IdleHeartbeatEngine:
                     kind = str(
                         conv.get("type") or conv.get("channelType") or ""
                     ).lower()
-                    if kind in {"direct", "dm", "clawchat_dm"}:
+                    if kind in {"direct", "dm"} or is_direct_channel(kind):
                         conv_id = str(
                             conv.get("id") or conv.get("channelId") or ""
                         ).strip()
@@ -428,21 +433,25 @@ class IdleHeartbeatEngine:
             conn = getattr(self.store, "connection", None)
             if conn is not None:
                 try:
+                    direct_types = tuple(
+                        sorted(DIRECT_CHANNEL_TYPES | {"clawchat_dm"})
+                    )
+                    placeholders = ",".join("?" for _ in direct_types)
+                    query = (
+                        "SELECT channel_id, channel_label "
+                        "FROM session_events "
+                        f"WHERE channel_type IN ({placeholders}) "
+                        "ORDER BY seq DESC LIMIT 1"
+                    )
                     lock = getattr(self.store, "_lock", None)
                     if lock is not None:
                         with lock:
                             row = conn.execute(
-                                "SELECT channel_id, channel_label "
-                                "FROM session_events "
-                                "WHERE channel_type = 'clawchat_dm' "
-                                "ORDER BY seq DESC LIMIT 1"
+                                query, direct_types
                             ).fetchone()
                     else:
                         row = conn.execute(
-                            "SELECT channel_id, channel_label "
-                            "FROM session_events "
-                            "WHERE channel_type = 'clawchat_dm' "
-                            "ORDER BY seq DESC LIMIT 1"
+                            query, direct_types
                         ).fetchone()
                     if row is not None and row["channel_id"]:
                         return (
@@ -467,7 +476,11 @@ class IdleHeartbeatEngine:
         if adapter is None:
             adapters = getattr(actor, "adapters", None)
             if isinstance(adapters, Mapping):
-                adapter = adapters.get("feed") or adapters.get("clawchat")
+                adapter = (
+                    adapters.get("feed")
+                    or adapters.get("catchat")
+                    or adapters.get("clawchat")
+                )
         lister = getattr(adapter, "list_feed_posts", None) if adapter else None
         if not callable(lister):
             return []
@@ -903,7 +916,7 @@ class IdleHeartbeatEngine:
             channel_label = "动态广场"
         else:
             assert dm_target is not None
-            channel = "clawchat_dm"
+            channel = CHANNEL_DIRECT
             channel_id, channel_label = dm_target
         envelope = InboundEnvelope(
             channel=channel,

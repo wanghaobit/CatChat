@@ -1,4 +1,4 @@
-"""``clawchat-cli``: terminal client with Attach and Standalone dual modes."""
+"""``catchat-cli``: terminal client with Attach and Standalone dual modes."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ ATTACH_MODE = "attach"
 STANDALONE_MODE = "standalone"
 
 HELP_TEXT = (
-    "ClawChat CLI 内置命令：\n"
+    "CatChat CLI 内置命令：\n"
     "  /bots                    列出可用 Bot\n"
     "  /status                  查看当前 Epoch、水位线与 KV Cache 命中率\n"
     "  /memory                  查看 MEMORY.md 与 USER.md\n"
@@ -253,7 +253,7 @@ async def _run_attach_session(
             getattr(bot_config, "display_name", None) or bot_id
         )
         print_out(
-            f"[ClawChat CLI] Bot: {display_name} ({bot_id}) | "
+            f"[CatChat CLI] Bot: {display_name} ({bot_id}) | "
             "模式: Attach（热附着运行中服务，共享单 Session） | "
             "常用命令: /status /memory /skills /compact /exit"
         )
@@ -455,7 +455,7 @@ async def _run_standalone_session(
                 getattr(bot_config, "display_name", None) or bot_id
             )
             print_out(
-                f"[ClawChat CLI] Bot: {display_name} ({bot_id}) | "
+                f"[CatChat CLI] Bot: {display_name} ({bot_id}) | "
                 "模式: Standalone（独立直启，已持有 session.lock） | "
                 "常用命令: /status /memory /skills /compact /exit"
             )
@@ -625,13 +625,13 @@ async def run_cli_session(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="clawchat-cli")
+    parser = argparse.ArgumentParser(prog="catchat-cli")
     parser.add_argument("--bot", "-b", required=True, help="bot id")
     parser.add_argument(
         "--config",
         "-c",
         default=None,
-        help="bots.yaml path (default: CLAWCHAT_BOTS_CONFIG or ./bots.yaml)",
+        help="bots.yaml path (default: CATCHAT_BOTS_CONFIG or ./bots.yaml)",
     )
     args = parser.parse_args(argv)
     load_dotenv_if_present()
@@ -642,7 +642,7 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         print("\nbye")
     except Exception as exc:
-        print(f"clawchat-cli error: {exc}", file=sys.stderr)
+        print(f"catchat-cli error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
 
 

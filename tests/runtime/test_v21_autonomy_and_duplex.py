@@ -1371,7 +1371,7 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
         assert dm_ok["executed"] is True
         assert len(fake_actor.events) == 1
         dm_envelope = fake_actor.events[0]
-        assert dm_envelope.channel == "clawchat_dm"
+        assert dm_envelope.channel == "catchat_direct"
         assert dm_envelope.channel_id == "dm-owner"
         assert dm_envelope.event_type == "heartbeat.proactive_dm"
         assert dm_envelope.meta["heartbeat_action"] == "proactive_dm"

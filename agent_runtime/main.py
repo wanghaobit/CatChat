@@ -1,4 +1,4 @@
-"""Multi-bot runtime manager, local control bus and ``clawchat-runtime`` entry."""
+"""Multi-bot runtime manager, local control bus and ``catchat-runtime`` entry."""
 
 from __future__ import annotations
 
@@ -17,8 +17,12 @@ from fastapi.responses import JSONResponse
 
 from .actor import BotActor
 from .bot_workspace import BotWorkspace
-from .channels.base import CLIChannelAdapter
-from .channels.clawchat_adapter import ClawChatAdapter
+from .channels.base import (
+    CHANNEL_DIRECT,
+    CHANNEL_GROUP,
+    CLIChannelAdapter,
+)
+from .channels.catchat_adapter import CatChatAdapter
 from .config import RuntimeConfig, load_config, load_dotenv_if_present
 from .llm_client import OpenAICompatibleClient
 from .runtime_overrides import (
@@ -207,7 +211,7 @@ class AgentRuntimeManager:
                         self.adapter_factory, bot, actor, self.config
                     )
                 else:
-                    adapter = ClawChatAdapter(
+                    adapter = CatChatAdapter(
                         bot_config=bot,
                         chat_server_url=self.config.chat_server_url,
                         actor=actor,
@@ -219,10 +223,16 @@ class AgentRuntimeManager:
                 actor.adapters.update(
                     {
                         "cli": cli_adapter,
+                        CHANNEL_DIRECT: adapter,
+                        CHANNEL_GROUP: adapter,
+                        "catchat_direct": adapter,
+                        "catchat_group": adapter,
+                        "catchat": adapter,
                         "clawchat_dm": adapter,
+                        "clawchat_direct": adapter,
                         "clawchat_group": adapter,
-                        "feed": adapter,
                         "clawchat": adapter,
+                        "feed": adapter,
                     }
                 )
                 await actor.start()
@@ -244,7 +254,7 @@ class AgentRuntimeManager:
             lifespan="off",
         )
         server = uvicorn.Server(cfg)
-        task = asyncio.create_task(server.serve(), name="clawchat-local-bus")
+        task = asyncio.create_task(server.serve(), name="catchat-local-bus")
         self._control_server = server
         self._control_task = task
         deadline = asyncio.get_running_loop().time() + 5.0
@@ -516,14 +526,14 @@ async def _run_forever(manager: AgentRuntimeManager) -> None:
 
 
 def cli_entry(argv: list[str] | None = None) -> None:
-    """Entry point for ``clawchat-runtime`` / ``python -m agent_runtime``."""
+    """Entry point for ``catchat-runtime`` / ``python -m agent_runtime``."""
 
-    parser = argparse.ArgumentParser(prog="clawchat-runtime")
+    parser = argparse.ArgumentParser(prog="catchat-runtime")
     parser.add_argument(
         "--config",
         "-c",
         default=None,
-        help="bots.yaml path (default: CLAWCHAT_BOTS_CONFIG or ./bots.yaml)",
+        help="bots.yaml path (default: CATCHAT_BOTS_CONFIG or ./bots.yaml)",
     )
     args = parser.parse_args(argv)
     load_dotenv_if_present()

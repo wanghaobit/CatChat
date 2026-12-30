@@ -1,0 +1,1716 @@
+@file:OptIn(
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+    androidx.compose.foundation.ExperimentalFoundationApi::class
+)
+
+package com.catchat.app.ui.room
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.SystemClock
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.catchat.app.AppContainer
+import com.catchat.app.CatChatNotificationHelper
+import com.catchat.app.data.local.ConversationEntity
+import com.catchat.app.data.local.MessageEntity
+import com.catchat.app.data.remote.ApiException
+import com.catchat.app.data.remote.SlashCommandReceipt
+import com.catchat.app.data.repo.OutboxState
+import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.CompactInputField
+import com.catchat.app.ui.common.FriendRow
+import com.catchat.app.ui.common.FriendItem
+import com.catchat.app.ui.common.FullscreenImageViewerDialog
+import com.catchat.app.ui.common.SLASH_COMMAND_SUGGESTIONS
+import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.applyMentionSelection
+import com.catchat.app.ui.common.computeImageThumbnailDp
+import com.catchat.app.ui.common.copyUriToOutgoingFile
+import com.catchat.app.ui.common.copyUriToTempImageFile
+import com.catchat.app.ui.common.formatChatTime
+import com.catchat.app.ui.common.isOwnMessage
+import com.catchat.app.ui.common.messagePreviewText
+import com.catchat.app.ui.common.otherDirectMember
+import com.catchat.app.ui.common.parseMembers
+import com.catchat.app.ui.common.parseSingleAttachment
+import com.catchat.app.ui.common.resolveMentionedBotIds
+import com.catchat.app.ui.common.shouldOpenMentionPicker
+import com.catchat.app.ui.common.shouldShowTimeDivider
+import com.catchat.app.ui.common.showToast
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private data class SlashReceiptEntry(
+    val id: Long,
+    val receipt: SlashCommandReceipt,
+    val targetBotId: String?
+)
+
+private fun formatRecordingElapsed(elapsedMs: Long): String {
+    val seconds = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val minutes = seconds / 60L
+    val rem = seconds % 60L
+    return String.format(java.util.Locale.US, "%02d:%02d", minutes, rem)
+}
+
+@Composable
+fun ChatRoomScreen(
+    container: AppContainer,
+    conversationId: String,
+    onBack: () -> Unit,
+    onOpenSearch: () -> Unit,
+    onOpenGroupManage: () -> Unit,
+    highlightMessageId: String? = null,
+    onHighlightConsumed: () -> Unit = {}
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val conversation by remember(conversationId) {
+        container.chatRepository.observeConversation(conversationId)
+    }.collectAsState(initial = null)
+    val messages by remember(conversationId) {
+        container.chatRepository.observeMessages(conversationId)
+    }.collectAsState(initial = emptyList())
+    val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
+    val users by container.chatRepository.users.collectAsState(initial = emptyList())
+    val typingMap by container.chatRepository.typingActors.collectAsState()
+    val typingActors = typingMap[conversationId].orEmpty()
+    val currentUser = remember { container.prefs.currentUser() }
+    val currentUserId = currentUser?.id
+    val isAdmin = currentUser?.role == "admin"
+    val isGroup = conversation?.type == "group"
+    val members = remember(conversation?.membersJson) {
+        parseMembers(conversation?.membersJson ?: "[]")
+    }
+    val botMap = remember(bots) { bots.associateBy { it.id } }
+    val userMap = remember(users) { users.associateBy { it.id } }
+    val other = remember(conversation, currentUserId) {
+        conversation?.takeIf { it.type == "direct" }?.let {
+            otherDirectMember(it, currentUserId)
+        }
+    }
+    val liveBot = other?.profile?.id?.let { botMap[it] }
+    val liveUser = other?.profile?.id?.let { userMap[it] }
+    val title = if (isGroup) {
+        conversation?.title?.takeIf { it.isNotBlank() } ?: "群聊"
+    } else {
+        liveBot?.displayName?.takeIf { it.isNotBlank() }
+            ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
+            ?: other?.profile?.displayName?.takeIf { it.isNotBlank() }
+            ?: conversation?.title?.takeIf { it.isNotBlank() }
+            ?: "聊天"
+    }
+    val otherOnline = if (isGroup) {
+        false
+    } else {
+        liveBot?.online ?: liveUser?.online ?: other?.profile?.online ?: false
+    }
+    val subtitle = when {
+        typingActors.isNotEmpty() -> {
+            val names = typingActors.joinToString("、") {
+                it.displayName.ifBlank { "对方" }
+            }
+            "$names 正在输入..."
+        }
+        !isGroup -> if (otherOnline) "在线" else "离线"
+        members.isNotEmpty() -> "${members.size} 位成员"
+        else -> ""
+    }
+
+    val listState = rememberLazyListState()
+    var firstScrollDone by remember(conversationId) { mutableStateOf(false) }
+    var selectedMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
+    var viewerMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var inputText by remember(conversationId) { mutableStateOf("") }
+    var mentionedBotIds by remember(conversationId) { mutableStateOf(setOf<String>()) }
+    var showMentionPicker by remember(conversationId) { mutableStateOf(false) }
+    var imageSending by remember { mutableStateOf(false) }
+    var highlightedMessageKey by remember(conversationId) { mutableStateOf<String?>(null) }
+    var showAttachmentPanel by remember(conversationId) { mutableStateOf(false) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recordingElapsedMs by remember { mutableStateOf(0L) }
+    var recordingStartedAt by remember { mutableStateOf(0L) }
+    val voiceRecorder = remember(conversationId) { VoiceRecorder(context) }
+    val receiptEntries = remember(conversationId) {
+        mutableStateListOf<SlashReceiptEntry>()
+    }
+    var receiptSeed by remember(conversationId) { mutableStateOf(0L) }
+    var pendingSlashCommand by remember { mutableStateOf<String?>(null) }
+    var showTargetBotPicker by remember { mutableStateOf(false) }
+
+    val mentionCandidates = remember(members, currentUserId, isGroup) {
+        if (!isGroup) {
+            emptyList()
+        } else {
+            members.filterNot { it.type == "user" && it.profile.id == currentUserId }
+        }
+    }
+
+    val lookup = remember(messages) {
+        val map = HashMap<String, MessageEntity>()
+        for (message in messages) {
+            map[message.id] = message
+            message.serverId?.let { map[it] = message }
+            message.clientNonce?.let { map[it] = message }
+        }
+        map
+    }
+
+    val isAtBottom by remember {
+        androidx.compose.runtime.derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            if (layoutInfo.totalItemsCount == 0) {
+                true
+            } else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                lastVisible >= layoutInfo.totalItemsCount - 1
+            }
+        }
+    }
+
+    LaunchedEffect(conversationId) {
+        container.chatRepository.markConversationOpen(conversationId)
+        CatChatNotificationHelper.cancelForConversation(context, conversationId)
+        runCatching { container.chatRepository.fetchNewMessages(conversationId) }
+    }
+
+    DisposableEffect(conversationId) {
+        onDispose {
+            container.chatRepository.markConversationClosed(conversationId)
+            container.chatRepository.clearTyping(conversationId)
+            voiceRecorder.cancel()
+        }
+    }
+
+    LaunchedEffect(conversationId, messages.size) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        val last = messages.last()
+        if (!firstScrollDone) {
+            if (highlightMessageId.isNullOrBlank()) {
+                listState.scrollToItem(messages.lastIndex)
+            }
+            firstScrollDone = true
+        } else if (
+            highlightMessageId.isNullOrBlank() &&
+            (isAtBottom || isOwnMessage(last, currentUserId))
+        ) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(highlightMessageId, messages) {
+        val targetId = highlightMessageId
+        if (targetId.isNullOrBlank()) return@LaunchedEffect
+        val index = messages.indexOfFirst {
+            it.id == targetId || it.serverId == targetId || it.clientNonce == targetId
+        }
+        if (index >= 0) {
+            val target = messages[index]
+            highlightedMessageKey = target.clientNonce ?: target.id
+            listState.animateScrollToItem(index)
+            delay(1_800L)
+            highlightedMessageKey = null
+            onHighlightConsumed()
+        } else if (messages.isNotEmpty()) {
+            onHighlightConsumed()
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            imageSending = true
+            scope.launch {
+                val file = withContext(Dispatchers.IO) {
+                    copyUriToTempImageFile(context, uri)
+                }
+                if (file == null) {
+                    showToast(context, "读取图片失败")
+                } else {
+                    val replyId = replyTarget?.let { it.serverId ?: it.id }
+                    val mentions = resolveMentionedBotIds(
+                        text = inputText,
+                        members = members,
+                        pickedBotIds = mentionedBotIds
+                    )
+                    val result = runCatching {
+                        container.chatRepository.sendImageMessage(
+                            conversationId = conversationId,
+                            localMediaPath = file.absolutePath,
+                            replyToId = replyId,
+                            mentionedBotIds = mentions
+                        )
+                    }
+                    if (result.isFailure) {
+                        showToast(context, "发送图片失败")
+                    }
+                    replyTarget = null
+                    mentionedBotIds = emptySet()
+                    showMentionPicker = false
+                }
+                imageSending = false
+            }
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            showAttachmentPanel = false
+            replyTarget = null
+            mentionedBotIds = emptySet()
+            showMentionPicker = false
+            scope.launch {
+                val picked = withContext(Dispatchers.IO) {
+                    copyUriToOutgoingFile(context, uri, "file")
+                }
+                if (picked == null) {
+                    showToast(context, "读取文件失败")
+                } else {
+                    runCatching {
+                        container.chatRepository.sendFileMessage(
+                            conversationId = conversationId,
+                            tempFile = picked.file,
+                            fileName = picked.displayName,
+                            mimeType = picked.mimeType
+                        )
+                    }.onFailure {
+                        showToast(context, "发送文件失败")
+                        runCatching { picked.file.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    fun startRecording() {
+        if (isRecording) return
+        val file = voiceRecorder.start()
+        if (file == null) {
+            showToast(context, "无法开始录音，请检查麦克风权限")
+            return
+        }
+        recordingStartedAt = SystemClock.elapsedRealtime()
+        recordingElapsedMs = 0L
+        isRecording = true
+        showAttachmentPanel = false
+    }
+
+    val recordPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startRecording()
+        } else {
+            showToast(context, "需要麦克风权限才能录制语音")
+        }
+    }
+
+    fun stopRecording(cancel: Boolean) {
+        if (!isRecording) return
+        isRecording = false
+        val elapsed = if (recordingStartedAt > 0L) {
+            SystemClock.elapsedRealtime() - recordingStartedAt
+        } else {
+            recordingElapsedMs
+        }
+        recordingStartedAt = 0L
+        recordingElapsedMs = 0L
+        if (cancel) {
+            voiceRecorder.cancel()
+            return
+        }
+        val result = voiceRecorder.stop()
+        if (result == null) {
+            showToast(context, "录音失败，请重试")
+            return
+        }
+        val (file, duration) = result
+        if (duration < 1_000L && elapsed < 1_000L) {
+            runCatching { file.delete() }
+            showToast(context, "录音时间太短（至少 1 秒）")
+            return
+        }
+        scope.launch {
+            runCatching {
+                container.chatRepository.sendAudioMessage(
+                    conversationId = conversationId,
+                    tempFile = file,
+                    durationMs = duration
+                )
+            }.onFailure {
+                showToast(context, "发送语音失败")
+                runCatching { file.delete() }
+            }
+        }
+    }
+
+    fun toggleVoiceRecording() {
+        if (isRecording) return
+        if (
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startRecording()
+        } else {
+            recordPermissionLauncher.launch(
+                Manifest.permission.RECORD_AUDIO
+            )
+        }
+    }
+
+    LaunchedEffect(isRecording) {
+        while (isRecording) {
+            val elapsed = if (recordingStartedAt > 0L) {
+                SystemClock.elapsedRealtime() - recordingStartedAt
+            } else {
+                0L
+            }
+            recordingElapsedMs = elapsed
+            if (elapsed >= 60_000L) {
+                stopRecording(cancel = false)
+                break
+            }
+            delay(200L)
+        }
+    }
+
+    fun appendReceipt(
+        receipt: SlashCommandReceipt,
+        targetBotId: String?
+    ) {
+        receiptSeed += 1L
+        receiptEntries.add(
+            SlashReceiptEntry(receiptSeed, receipt, targetBotId)
+        )
+        while (receiptEntries.size > 4) {
+            receiptEntries.removeAt(0)
+        }
+    }
+
+    fun runSlashCommand(command: String, targetBotId: String?) {
+        scope.launch {
+            try {
+                val receipt = container.apiClient.executeSlashCommand(
+                    convId = conversationId,
+                    command = command,
+                    targetBotId = targetBotId
+                )
+                appendReceipt(receipt, targetBotId)
+            } catch (error: Exception) {
+                if (
+                    error is ApiException &&
+                    error.statusCode == 400 &&
+                    error.code == "AMBIGUOUS_TARGET"
+                ) {
+                    pendingSlashCommand = command
+                    showTargetBotPicker = true
+                } else {
+                    val message = (error as? ApiException)?.message
+                        ?: error.message
+                        ?: "请稍后重试"
+                    showToast(context, "指令执行失败：$message")
+                }
+            }
+        }
+    }
+
+    fun sendTextMessage() {
+        val text = inputText.trim()
+        if (text.isEmpty()) return
+        if (conversation == null) {
+            showToast(context, "会话加载中，请稍候")
+            return
+        }
+        if (text.startsWith("/")) {
+            inputText = ""
+            replyTarget = null
+            mentionedBotIds = emptySet()
+            showMentionPicker = false
+            showAttachmentPanel = false
+            runSlashCommand(text, null)
+            return
+        }
+        val replyId = replyTarget?.let { it.serverId ?: it.id }
+        val mentions = resolveMentionedBotIds(
+            text = text,
+            members = members,
+            pickedBotIds = mentionedBotIds
+        )
+        inputText = ""
+        replyTarget = null
+        mentionedBotIds = emptySet()
+        showMentionPicker = false
+        showAttachmentPanel = false
+        scope.launch {
+            runCatching {
+                container.chatRepository.sendTextMessage(
+                    conversationId = conversationId,
+                    text = text,
+                    replyToId = replyId,
+                    mentionedBotIds = mentions
+                )
+            }.onFailure {
+                showToast(context, "发送失败")
+            }
+        }
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (subtitle.isNotBlank()) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (typingActors.isNotEmpty()) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "返回"
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenSearch) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "聊天记录管理"
+                        )
+                    }
+                    if (isGroup) {
+                        IconButton(onClick = onOpenGroupManage) {
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = "群设置"
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                )
+            )
+        },
+        bottomBar = {
+            ChatInputBar(
+                isGroup = isGroup,
+                inputText = inputText,
+                onInputChange = { newValue ->
+                    val opensMention = isGroup &&
+                        shouldOpenMentionPicker(inputText, newValue)
+                    inputText = newValue
+                    if (opensMention) showMentionPicker = true
+                },
+                replyTarget = replyTarget,
+                onCancelReply = { replyTarget = null },
+                showMentionPicker = showMentionPicker && isGroup,
+                mentionCandidates = mentionCandidates,
+                onMentionSelected = { member ->
+                    inputText = applyMentionSelection(
+                        inputText,
+                        member.profile.displayName.ifBlank { "成员" }
+                    )
+                    if (member.type == "bot") {
+                        mentionedBotIds = mentionedBotIds + member.profile.id
+                    }
+                    showMentionPicker = false
+                },
+                onMentionButtonClick = {
+                    if (isGroup) showMentionPicker = !showMentionPicker
+                },
+                onPickImage = {
+                    showAttachmentPanel = false
+                    if (!imageSending) {
+                        imagePickerLauncher.launch(
+                            PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly
+                            )
+                        )
+                    }
+                },
+                onPickFile = {
+                    showAttachmentPanel = false
+                    filePickerLauncher.launch(arrayOf("*/*"))
+                },
+                imageSending = imageSending,
+                showAttachmentPanel = showAttachmentPanel,
+                onToggleAttachmentPanel = {
+                    if (!isRecording) {
+                        showAttachmentPanel = !showAttachmentPanel
+                    }
+                },
+                slashSuggestionsVisible = inputText.startsWith("/") &&
+                    !inputText.contains(' ') &&
+                    !inputText.contains('\n'),
+                onSlashSelected = { command ->
+                    inputText = when (command) {
+                        "/model", "/skills" -> "$command "
+                        else -> command
+                    }
+                    showMentionPicker = false
+                    showAttachmentPanel = false
+                },
+                isRecording = isRecording,
+                recordingElapsedMs = recordingElapsedMs,
+                onToggleVoice = { toggleVoiceRecording() },
+                onCancelRecording = { stopRecording(cancel = true) },
+                onSendRecording = { stopRecording(cancel = false) },
+                onSend = { sendTextMessage() }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            if (receiptEntries.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    receiptEntries.forEach { entry ->
+                        SlashReceiptCard(
+                            entry = entry,
+                            onDismiss = { receiptEntries.remove(entry) },
+                            onConfirm = {
+                                val confirmCommand =
+                                    entry.receipt.confirmCommand
+                                receiptEntries.remove(entry)
+                                if (!confirmCommand.isNullOrBlank()) {
+                                    runSlashCommand(
+                                        confirmCommand,
+                                        entry.targetBotId
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                if (messages.isEmpty()) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "还没有消息",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "打个招呼，开始聊天吧",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(
+                            items = messages,
+                            key = { _, message -> message.clientNonce ?: message.id }
+                        ) { index, message ->
+                            val mine = isOwnMessage(message, currentUserId)
+                            val previousCreatedAt = if (index > 0) {
+                                messages[index - 1].createdAt
+                            } else {
+                                null
+                            }
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                if (
+                                    shouldShowTimeDivider(
+                                        previousCreatedAt = previousCreatedAt,
+                                        currentCreatedAt = message.createdAt
+                                    )
+                                ) {
+                                    ChatTimeDivider(createdAt = message.createdAt)
+                                }
+                                ChatMessageItem(
+                                    message = message,
+                                    isMine = mine,
+                                    isGroup = isGroup,
+                                    quotedMessage = message.replyToId?.let { lookup[it] },
+                                    highlighted = highlightedMessageKey != null &&
+                                        highlightedMessageKey == (message.clientNonce ?: message.id),
+                                    onLongPress = {
+                                        if (!message.deletedOnServer) {
+                                            selectedMessage = message
+                                        }
+                                    },
+                                    onImageClick = { viewerMessage = message },
+                                    onRetry = {
+                                        scope.launch {
+                                            container.chatRepository.retryFailedMessage(message.id)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTargetBotPicker) {
+        val botMembers = members.filter { it.type == "bot" }
+        AlertDialog(
+            onDismissRequest = {
+                showTargetBotPicker = false
+                pendingSlashCommand = null
+            },
+            title = { Text("选择目标 Bot") },
+            text = {
+                Column {
+                    if (botMembers.isEmpty()) {
+                        Text(
+                            text = "该群聊中没有可用的 Bot",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "该指令需要明确指定要执行的 Bot：",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        botMembers.forEach { member ->
+                            TextButton(
+                                onClick = {
+                                    val command = pendingSlashCommand
+                                    showTargetBotPicker = false
+                                    pendingSlashCommand = null
+                                    if (!command.isNullOrBlank()) {
+                                        runSlashCommand(
+                                            command,
+                                            member.profile.id
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = member.profile.displayName
+                                        .ifBlank { "Bot" },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTargetBotPicker = false
+                        pendingSlashCommand = null
+                    }
+                ) { Text("取消") }
+            }
+        )
+    }
+
+    selectedMessage?.let { message ->
+        MessageActionDialog(
+            message = message,
+            isMine = isOwnMessage(message, currentUserId),
+            isAdmin = isAdmin,
+            onDismiss = { selectedMessage = null },
+            onCopy = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(
+                    ClipData.newPlainText("消息", message.text.orEmpty())
+                )
+                selectedMessage = null
+                showToast(context, "已复制到剪贴板")
+            },
+            onReply = {
+                replyTarget = message
+                selectedMessage = null
+                showMentionPicker = false
+            },
+            onDeleteLocal = {
+                selectedMessage = null
+                scope.launch {
+                    container.chatRepository.deleteMessageLocally(message.id)
+                }
+            },
+            onRecall = {
+                selectedMessage = null
+                val serverId = message.serverId
+                if (serverId.isNullOrBlank()) {
+                    showToast(context, "消息尚未发送成功，无法撤回")
+                } else {
+                    scope.launch {
+                        val ok = container.chatRepository.recallMessage(
+                            conversationId,
+                            serverId
+                        )
+                        if (!ok) {
+                            showToast(context, "撤回失败，请稍后重试")
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    val viewer = viewerMessage
+    if (viewer != null) {
+        val attachment = parseSingleAttachment(viewer.attachmentJson)
+        val localFile = viewer.localMediaPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it) }
+            ?.takeIf { it.isFile }
+        val source = localFile?.absolutePath
+            ?: attachment?.url?.takeIf { it.isNotBlank() }
+                ?.let { container.prefs.resolveUrl(it) }
+            ?: ""
+        if (source.isNotBlank()) {
+            FullscreenImageViewerDialog(
+                imageUrlOrLocalPath = source,
+                filename = attachment?.filename,
+                mediaRepository = container.mediaRepository,
+                onDismiss = { viewerMessage = null }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatTimeDivider(createdAt: Long) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
+        ) {
+            Text(
+                text = formatChatTime(createdAt),
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageItem(
+    message: MessageEntity,
+    isMine: Boolean,
+    isGroup: Boolean,
+    quotedMessage: MessageEntity?,
+    highlighted: Boolean,
+    onLongPress: () -> Unit,
+    onImageClick: () -> Unit,
+    onRetry: () -> Unit
+) {
+    if (message.deletedOnServer) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Text(
+                    text = "已撤回一条消息",
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        return
+    }
+
+    val attachment = parseSingleAttachment(message.attachmentJson)
+    val localFile = message.localMediaPath
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
+        ?.takeIf { it.isFile }
+    val imageModel: Any? = localFile ?: attachment?.url
+    val (thumbWidth, thumbHeight) = computeImageThumbnailDp(
+        attachment?.width,
+        attachment?.height
+    )
+    val pureImage = message.messageType == "image" &&
+        message.text.isNullOrBlank()
+    val bubbleColor = if (isMine) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val contentColor = if (isMine) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val quoteBg = if (isMine) {
+        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.16f)
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+    val quoteText = if (isMine) {
+        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.9f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val bubbleShape = if (isMine) {
+        RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = 16.dp,
+            bottomEnd = 4.dp
+        )
+    } else {
+        RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = 4.dp,
+            bottomEnd = 16.dp
+        )
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (highlighted) {
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        )
+                        .padding(4.dp)
+                } else {
+                    Modifier
+                }
+            ),
+        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Top
+    ) {
+        if (!isMine) {
+            UserAvatar(
+                url = message.senderAvatarUrl,
+                displayName = message.senderName.ifBlank { "好友" },
+                size = 38.dp
+            )
+            Spacer(Modifier.width(8.dp))
+        }
+        Column(
+            modifier = Modifier.widthIn(max = 300.dp),
+            horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
+        ) {
+            if (!isMine && isGroup) {
+                Text(
+                    text = message.senderName.ifBlank { "好友" },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
+                )
+            }
+            if (pureImage) {
+                if (message.replyToId != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    ) {
+                        Text(
+                            text = "${
+                                quotedMessage?.senderName
+                                    ?.takeIf { it.isNotBlank() } ?: "消息"
+                            }: ${messagePreviewText(quotedMessage)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(
+                                horizontal = 8.dp,
+                                vertical = 5.dp
+                            )
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isMine) {
+                        OutboxStatusIndicator(
+                            status = message.sendStatus,
+                            onRetry = onRetry
+                        )
+                        if (
+                            message.sendStatus == OutboxState.SENDING ||
+                            message.sendStatus == OutboxState.FAILED
+                        ) {
+                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 0.dp,
+                        border = BorderStroke(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.outlineVariant
+                        ),
+                        modifier = Modifier.combinedClickable(
+                            onClick = onImageClick,
+                            onLongClick = onLongPress
+                        )
+                    ) {
+                        AuthImage(
+                            model = imageModel,
+                            contentDescription = "图片消息",
+                            modifier = Modifier
+                                .width(thumbWidth.dp)
+                                .height(thumbHeight.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+                }
+                Text(
+                    text = formatChatTime(message.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                        alpha = 0.7f
+                    ),
+                    modifier = Modifier.padding(top = 2.dp, start = 2.dp)
+                )
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isMine) {
+                        OutboxStatusIndicator(
+                            status = message.sendStatus,
+                            onRetry = onRetry
+                        )
+                        if (
+                            message.sendStatus == OutboxState.SENDING ||
+                            message.sendStatus == OutboxState.FAILED
+                        ) {
+                            Spacer(Modifier.width(4.dp))
+                        }
+                    }
+                    Surface(
+                        shape = bubbleShape,
+                        color = bubbleColor,
+                        shadowElevation = if (isMine) 0.dp else 1.dp,
+                        modifier = Modifier.combinedClickable(
+                            onClick = {
+                                if (message.messageType == "image") {
+                                    onImageClick()
+                                }
+                            },
+                            onLongClick = onLongPress
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 8.dp
+                            )
+                        ) {
+                            if (message.replyToId != null) {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(quoteBg)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "${
+                                            quotedMessage?.senderName
+                                                ?.takeIf { it.isNotBlank() } ?: "消息"
+                                        }: ${messagePreviewText(quotedMessage)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = quoteText,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                            }
+                            when (message.messageType) {
+                                "image" -> {
+                                    AuthImage(
+                                        model = imageModel,
+                                        contentDescription = "图片消息",
+                                        modifier = Modifier
+                                            .width(thumbWidth.dp)
+                                            .height(thumbHeight.dp),
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                    val caption = message.text?.trim().orEmpty()
+                                    if (caption.isNotEmpty()) {
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            text = caption,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = contentColor
+                                        )
+                                    }
+                                }
+                                "file" -> FileMessageCard(
+                                    message = message,
+                                    contentColor = contentColor
+                                )
+                                "audio" -> AudioMessageBubble(
+                                    message = message,
+                                    contentColor = contentColor
+                                )
+                                else -> Text(
+                                    text = message.text.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = contentColor
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OutboxStatusIndicator(
+    status: String,
+    onRetry: () -> Unit
+) {
+    when (status) {
+        OutboxState.SENDING -> {
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp
+            )
+        }
+        OutboxState.FAILED -> {
+            IconButton(
+                onClick = onRetry,
+                modifier = Modifier.size(26.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Error,
+                    contentDescription = "重发消息",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageActionDialog(
+    message: MessageEntity,
+    isMine: Boolean,
+    isAdmin: Boolean,
+    onDismiss: () -> Unit,
+    onCopy: () -> Unit,
+    onReply: () -> Unit,
+    onDeleteLocal: () -> Unit,
+    onRecall: () -> Unit
+) {
+    val hasText = !message.text.isNullOrBlank()
+    val canRecall = !message.deletedOnServer &&
+        !message.serverId.isNullOrBlank() &&
+        ((isMine && message.sendStatus == OutboxState.SENT) || isAdmin)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("消息操作") },
+        text = {
+            Column {
+                if (hasText) {
+                    TextButton(
+                        onClick = onCopy,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("复制", modifier = Modifier.fillMaxWidth())
+                    }
+                }
+                TextButton(
+                    onClick = onReply,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("引用回复", modifier = Modifier.fillMaxWidth())
+                }
+                TextButton(
+                    onClick = onDeleteLocal,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("仅本地删除", modifier = Modifier.fillMaxWidth())
+                }
+                if (canRecall) {
+                    TextButton(
+                        onClick = onRecall,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "撤回",
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun SlashReceiptCard(
+    entry: SlashReceiptEntry,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    val receipt = entry.receipt
+    var remaining by remember(entry.id, receipt.expiresInSeconds) {
+        mutableStateOf(receipt.expiresInSeconds.coerceAtLeast(0))
+    }
+    LaunchedEffect(entry.id, receipt.requiresConfirmation) {
+        if (receipt.requiresConfirmation) {
+            while (remaining > 0) {
+                delay(1_000L)
+                remaining = (remaining - 1).coerceAtLeast(0)
+            }
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+        ),
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "仅你可见",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = receipt.title.ifBlank { "指令回执" },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "关闭指令回执",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+            if (receipt.botDisplayName.isNotBlank() || receipt.command.isNotBlank()) {
+                Text(
+                    text = listOf(
+                        receipt.botDisplayName.takeIf { it.isNotBlank() }?.let {
+                            "Bot：$it"
+                        },
+                        receipt.command.takeIf { it.isNotBlank() }?.let {
+                            "指令：$it"
+                        }
+                    ).filterNotNull().joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (receipt.message.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = receipt.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (receipt.requiresConfirmation) {
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (remaining > 0) {
+                            "确认有效期剩余 ${remaining}s"
+                        } else {
+                            "确认已过期，请重新发送 /reset"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (remaining > 0) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = onConfirm,
+                        enabled = remaining > 0 &&
+                            !receipt.confirmCommand.isNullOrBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        contentPadding = PaddingValues(
+                            horizontal = 10.dp,
+                            vertical = 4.dp
+                        )
+                    ) {
+                        Text(
+                            text = "确认重置对话上下文",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatInputBar(
+    isGroup: Boolean,
+    inputText: String,
+    onInputChange: (String) -> Unit,
+    replyTarget: MessageEntity?,
+    onCancelReply: () -> Unit,
+    showMentionPicker: Boolean,
+    mentionCandidates: List<com.catchat.app.data.remote.ConversationMember>,
+    onMentionSelected: (com.catchat.app.data.remote.ConversationMember) -> Unit,
+    onMentionButtonClick: () -> Unit,
+    onPickImage: () -> Unit,
+    onPickFile: () -> Unit,
+    imageSending: Boolean,
+    showAttachmentPanel: Boolean,
+    onToggleAttachmentPanel: () -> Unit,
+    slashSuggestionsVisible: Boolean,
+    onSlashSelected: (String) -> Unit,
+    isRecording: Boolean,
+    recordingElapsedMs: Long,
+    onToggleVoice: () -> Unit,
+    onCancelRecording: () -> Unit,
+    onSendRecording: () -> Unit,
+    onSend: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface)
+            .navigationBarsPadding()
+            .imePadding()
+    ) {
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (slashSuggestionsVisible) {
+            val prefix = inputText.takeWhile { !it.isWhitespace() }
+            val suggestions = if (prefix == "/") {
+                SLASH_COMMAND_SUGGESTIONS
+            } else {
+                SLASH_COMMAND_SUGGESTIONS.filter {
+                    it.startsWith(prefix, ignoreCase = true)
+                }
+            }
+            if (suggestions.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    suggestions.forEach { command ->
+                        TextButton(
+                            onClick = { onSlashSelected(command) },
+                            contentPadding = PaddingValues(
+                                horizontal = 8.dp,
+                                vertical = 2.dp
+                            )
+                        ) {
+                            Text(
+                                text = command,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+        if (showMentionPicker && isGroup) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "选择要 @ 的成员",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = onMentionButtonClick) {
+                        Text("收起")
+                    }
+                }
+                if (mentionCandidates.isEmpty()) {
+                    Text(
+                        text = "群里还没有其他成员",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 200.dp)
+                    ) {
+                        items(
+                            items = mentionCandidates,
+                            key = { "${it.type}:${it.profile.id}" }
+                        ) { member ->
+                            FriendRow(
+                                friend = FriendItem(
+                                    id = member.profile.id,
+                                    type = member.type,
+                                    displayName = member.profile.displayName
+                                        .ifBlank { "成员" },
+                                    avatarUrl = member.profile.avatarUrl,
+                                    online = member.profile.online,
+                                    bio = member.profile.bio
+                                ),
+                                onClick = { onMentionSelected(member) }
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+        if (replyTarget != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "回复 ${replyTarget.senderName.ifBlank { "好友" }}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = messagePreviewText(replyTarget),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onCancelReply,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "取消引用"
+                    )
+                }
+            }
+        }
+        if (isRecording) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "正在录音 ${formatRecordingElapsed(recordingElapsedMs)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onCancelRecording) {
+                    Text(
+                        text = "取消",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Button(onClick = onSendRecording) {
+                    Text("发送")
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.Bottom
+            ) {
+                IconButton(
+                    onClick = onToggleAttachmentPanel,
+                    enabled = !imageSending,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    if (imageSending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = "更多附件",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (isGroup) {
+                    IconButton(
+                        onClick = onMentionButtonClick,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AlternateEmail,
+                            contentDescription = "提及成员",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                CompactInputField(
+                    value = inputText,
+                    onValueChange = onInputChange,
+                    modifier = Modifier.weight(1f),
+                    placeholder = null,
+                    singleLine = false,
+                    minLines = 1,
+                    maxLines = 4
+                )
+                IconButton(
+                    onClick = onToggleVoice,
+                    enabled = !imageSending,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Mic,
+                        contentDescription = "录制语音",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onSend,
+                    enabled = inputText.isNotBlank() && !isRecording,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "发送",
+                        tint = if (inputText.isNotBlank()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                        }
+                    )
+                }
+            }
+        }
+        if (showAttachmentPanel && !isRecording) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onPickImage,
+                        enabled = !imageSending
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("图片")
+                    }
+                    TextButton(
+                        onClick = onPickFile,
+                        enabled = !imageSending
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AttachFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("文件")
+                    }
+                }
+            }
+        }
+    }
+}

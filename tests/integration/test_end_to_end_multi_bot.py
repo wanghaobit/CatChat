@@ -524,7 +524,7 @@ async def test_end_to_end_multi_bot(tmp_path: Path) -> None:
         )
         assert not any(
             event.visibility == "self_sent"
-            and event.channel_type == "clawchat_group"
+            and event.channel_type == "catchat_group"
             for event in azhou_events
         )
 

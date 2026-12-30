@@ -56,6 +56,8 @@ class FeedTools:
         adapters = getattr(self.actor, "adapters", {}) if self.actor is not None else {}
         if "feed" in adapters:
             return adapters["feed"]
+        if "catchat" in adapters:
+            return adapters["catchat"]
         if "clawchat" in adapters:
             return adapters["clawchat"]
         if len(adapters) == 1:

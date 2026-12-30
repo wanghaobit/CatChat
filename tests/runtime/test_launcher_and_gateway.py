@@ -97,8 +97,8 @@ def _make_home(
         encoding="utf-8",
     )
     env_text = (
-        "CLAWCHAT_DATA_DIR=./env-data\n"
-        f"CLAWCHAT_BOTS_CONFIG=./{config_name}\n"
+        "CATCHAT_DATA_DIR=./env-data\n"
+        f"CATCHAT_BOTS_CONFIG=./{config_name}\n"
         "BOT_TOKEN_XIAOHE=replace-with-token-from-admin-cli\n"
     )
     (home / ".env").write_text(env_text, encoding="utf-8")
@@ -107,6 +107,22 @@ def _make_home(
 
 def _clear_launcher_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
+        "CATCHAT_HOME",
+        "CATCHAT_DATA_DIR",
+        "CATCHAT_BOTS_CONFIG",
+        "CATCHAT_PORT",
+        "CATCHAT_RUNTIME_PORT",
+        "CATCHAT_RUNTIME_HOST",
+        "CATCHAT_SERVER_URL",
+        "CATCHAT_HOST",
+        "CATCHAT_JWT_SECRET",
+        "CATCHAT_ADMIN_USERNAME",
+        "CATCHAT_ADMIN_PASSWORD",
+        "CATCHAT_PUBLIC_URL",
+        "CATCHAT_NGROK_DOMAIN",
+        "CATCHAT_BIN_DIR",
+        "CATCHAT_SKIP_DEP_SYNC",
+        "CATCHAT_UPDATE_REMOTE",
         "CLAWCHAT_HOME",
         "CLAWCHAT_DATA_DIR",
         "CLAWCHAT_BOTS_CONFIG",
@@ -118,6 +134,11 @@ def _clear_launcher_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CLAWCHAT_JWT_SECRET",
         "CLAWCHAT_ADMIN_USERNAME",
         "CLAWCHAT_ADMIN_PASSWORD",
+        "CLAWCHAT_PUBLIC_URL",
+        "CLAWCHAT_NGROK_DOMAIN",
+        "CLAWCHAT_BIN_DIR",
+        "CLAWCHAT_SKIP_DEP_SYNC",
+        "CLAWCHAT_UPDATE_REMOTE",
         "BOT_TOKEN_XIAOHE",
         "LLM_BASE_URL",
         "LLM_API_KEY",
@@ -146,11 +167,11 @@ def test_resolve_home_priority(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     env_home = tmp_path / "env-home"
     env_home.mkdir()
-    monkeypatch.setenv("CLAWCHAT_HOME", str(env_home))
+    monkeypatch.setenv("CATCHAT_HOME", str(env_home))
     assert launcher.resolve_home() == env_home.resolve()
     assert launcher.resolve_home(explicit) == explicit.resolve()
 
-    monkeypatch.delenv("CLAWCHAT_HOME", raising=False)
+    monkeypatch.delenv("CATCHAT_HOME", raising=False)
     assert launcher.resolve_home() == Path(launcher.__file__).resolve().parents[1]
 
 
@@ -161,9 +182,9 @@ def test_prepare_environment_anchors_relative_paths_and_absolute_env(
     _clear_launcher_env(monkeypatch)
 
     launcher.prepare_environment(home)
-    assert Path(os.environ["CLAWCHAT_DATA_DIR"]) == (home / "env-data").resolve()
+    assert Path(os.environ["CATCHAT_DATA_DIR"]) == (home / "env-data").resolve()
     assert (
-        Path(os.environ["CLAWCHAT_BOTS_CONFIG"])
+        Path(os.environ["CATCHAT_BOTS_CONFIG"])
         == (home / "custom-bots.yaml").resolve()
     )
 
@@ -173,14 +194,14 @@ def test_prepare_environment_anchors_relative_paths_and_absolute_env(
     assert [bot.id for bot in runtime_config.bots] == ["xiaohe", "azhou"]
 
     abs_data = tmp_path / "abs-data"
-    monkeypatch.setenv("CLAWCHAT_DATA_DIR", str(abs_data))
+    monkeypatch.setenv("CATCHAT_DATA_DIR", str(abs_data))
     monkeypatch.setenv(
-        "CLAWCHAT_BOTS_CONFIG", str(home / "custom-bots.yaml")
+        "CATCHAT_BOTS_CONFIG", str(home / "custom-bots.yaml")
     )
     launcher.prepare_environment(home)
-    assert Path(os.environ["CLAWCHAT_DATA_DIR"]) == abs_data
+    assert Path(os.environ["CATCHAT_DATA_DIR"]) == abs_data
     assert (
-        Path(os.environ["CLAWCHAT_BOTS_CONFIG"])
+        Path(os.environ["CATCHAT_BOTS_CONFIG"])
         == home / "custom-bots.yaml"
     )
 
@@ -600,16 +621,16 @@ def _prepare_gateway_home(tmp_path: Path) -> tuple[Path, int, int]:
     while control_port == server_port:
         control_port = _free_port()
     (home / ".env").write_text(
-        "CLAWCHAT_HOST=127.0.0.1\n"
-        f"CLAWCHAT_PORT={server_port}\n"
-        "CLAWCHAT_DATA_DIR=./data\n"
-        "CLAWCHAT_JWT_SECRET=gateway-test-secret-key-at-least-32-chars\n"
-        "CLAWCHAT_ADMIN_USERNAME=admin\n"
-        "CLAWCHAT_ADMIN_PASSWORD=gateway-test-password\n"
-        f"CLAWCHAT_RUNTIME_HOST=127.0.0.1\n"
-        f"CLAWCHAT_RUNTIME_PORT={control_port}\n"
-        f"CLAWCHAT_SERVER_URL=http://127.0.0.1:{server_port}\n"
-        "CLAWCHAT_BOTS_CONFIG=./bots.yaml\n"
+        "CATCHAT_HOST=127.0.0.1\n"
+        f"CATCHAT_PORT={server_port}\n"
+        "CATCHAT_DATA_DIR=./data\n"
+        "CATCHAT_JWT_SECRET=gateway-test-secret-key-at-least-32-chars\n"
+        "CATCHAT_ADMIN_USERNAME=admin\n"
+        "CATCHAT_ADMIN_PASSWORD=gateway-test-password\n"
+        f"CATCHAT_RUNTIME_HOST=127.0.0.1\n"
+        f"CATCHAT_RUNTIME_PORT={control_port}\n"
+        f"CATCHAT_SERVER_URL=http://127.0.0.1:{server_port}\n"
+        "CATCHAT_BOTS_CONFIG=./bots.yaml\n"
         "BOT_TOKEN_XIAOHE=replace-with-token-from-admin-cli\n"
         "LLM_BASE_URL=http://127.0.0.1:1/v1\n"
         "LLM_API_KEY=test-key\n"
@@ -619,8 +640,8 @@ def _prepare_gateway_home(tmp_path: Path) -> tuple[Path, int, int]:
     )
     (home / "bots.yaml").write_text(
         "runtime:\n"
-        "  control_host: \"${CLAWCHAT_RUNTIME_HOST:-127.0.0.1}\"\n"
-        "  control_port: \"${CLAWCHAT_RUNTIME_PORT:-8788}\"\n"
+        "  control_host: \"${CATCHAT_RUNTIME_HOST:-127.0.0.1}\"\n"
+        "  control_port: \"${CATCHAT_RUNTIME_PORT:-8788}\"\n"
         f"  chat_server_url: \"http://127.0.0.1:{server_port}\"\n"
         "  bots_dir: \"./bots\"\n"
         "defaults:\n"
@@ -642,7 +663,7 @@ def _prepare_gateway_home(tmp_path: Path) -> tuple[Path, int, int]:
     clean_env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("CLAWCHAT_")
+        if not key.startswith(("CATCHAT_", "CLAWCHAT_"))
     }
     clean_env["PYTHONPATH"] = str(REPO_ROOT)
     created = subprocess.run(
@@ -807,7 +828,7 @@ def test_deploy_install_only_creates_executable_wrapper(tmp_path: Path) -> None:
     catchat_content = catchat_wrapper.read_text(encoding="utf-8")
     assert "unset PYTHONPATH" in catchat_content
     assert "unset PYTHONHOME" in catchat_content
-    assert f'export CLAWCHAT_HOME="{REPO_ROOT}"' in catchat_content
+    assert f'export CATCHAT_HOME="{REPO_ROOT}"' in catchat_content
     catchat_entry = REPO_ROOT / ".venv" / "bin" / "catchat"
     assert catchat_entry.is_file()
     assert f'exec "{catchat_entry}" "$@"' in catchat_content
@@ -911,6 +932,7 @@ def _prepare_update_env(
     bin_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("CATCHAT_SKIP_DEP_SYNC", "1")
     monkeypatch.setenv("CATCHAT_BIN_DIR", str(bin_dir))
+    monkeypatch.delenv("CATCHAT_UPDATE_REMOTE", raising=False)
     monkeypatch.delenv("CLAWCHAT_UPDATE_REMOTE", raising=False)
     return bin_dir
 
@@ -1017,7 +1039,7 @@ def test_catchat_update_fast_forward_preserves_assets_and_wrappers(
         assert path.read_bytes() == content
 
     catchat_content = (bin_dir / "catchat").read_text(encoding="utf-8")
-    assert f'CLAWCHAT_HOME="{home.resolve()}"' in catchat_content
+    assert f'CATCHAT_HOME="{home.resolve()}"' in catchat_content
     assert (
         f'exec "{home.resolve()}/.venv/bin/catchat" "$@"'
         in catchat_content

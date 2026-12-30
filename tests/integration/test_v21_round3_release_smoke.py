@@ -296,6 +296,10 @@ def _run_git_update_smoke(
     env_snapshot = dict(os.environ)
     try:
         for key in (
+            "CATCHAT_HOME",
+            "CATCHAT_DATA_DIR",
+            "CATCHAT_BOTS_CONFIG",
+            "CATCHAT_UPDATE_REMOTE",
             "CLAWCHAT_HOME",
             "CLAWCHAT_DATA_DIR",
             "CLAWCHAT_BOTS_CONFIG",
@@ -378,7 +382,7 @@ async def test_v21_round3_release_smoke(
         assert health.status_code == 200
         health_body = health.json()
         assert health_body["version"] == "2.2.0"
-        assert health_body["service"] == "clawchat"
+        assert health_body["service"] == "catchat"
         assert health_body["ok"] is True
 
         me = await http.get("/api/me", headers=admin_headers)

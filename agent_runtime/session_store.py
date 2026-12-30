@@ -185,12 +185,22 @@ def _json_loads(raw: Any, default: Any) -> Any:
         return default
 
 
-SCHEMA_SQL = """
+SESSION_EVENTS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS session_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     epoch_id INTEGER NOT NULL,
     ts INTEGER NOT NULL,
-    channel_type TEXT NOT NULL CHECK(channel_type IN ('cli', 'clawchat_dm', 'clawchat_group', 'feed', 'onebot', 'system_delta')),
+    channel_type TEXT NOT NULL CHECK(channel_type IN (
+        'cli',
+        'catchat_direct',
+        'catchat_group',
+        'clawchat_dm',
+        'clawchat_direct',
+        'clawchat_group',
+        'feed',
+        'onebot',
+        'system_delta'
+    )),
     channel_id TEXT NOT NULL,
     channel_label TEXT NOT NULL,
     external_msg_id TEXT,
@@ -207,11 +217,21 @@ CREATE TABLE IF NOT EXISTS session_events (
     was_mentioned INTEGER NOT NULL DEFAULT 0,
     meta_json TEXT NOT NULL DEFAULT '{}'
 );
+"""
+
+SESSION_EVENTS_INDEX_SQL = """
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_external_dedup
     ON session_events(channel_type, channel_id, external_msg_id)
     WHERE external_msg_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_epoch_seq
     ON session_events(epoch_id, seq);
+"""
+
+SCHEMA_SQL = (
+    SESSION_EVENTS_TABLE_SQL
+    + "\n"
+    + SESSION_EVENTS_INDEX_SQL
+    + """
 
 CREATE TABLE IF NOT EXISTS compaction_epochs (
     epoch_id INTEGER PRIMARY KEY,
@@ -274,6 +294,7 @@ CREATE TABLE IF NOT EXISTS background_jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_status
     ON background_jobs(status, started_at DESC);
 """
+)
 
 
 class SessionStore:
@@ -306,8 +327,39 @@ class SessionStore:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+    def _migrate_session_events_channel_types(self) -> None:
+        columns = (
+            "seq, epoch_id, ts, channel_type, channel_id, channel_label, "
+            "external_msg_id, role, sender_type, sender_id, sender_name, "
+            "content, attachments_json, tool_calls_json, tool_call_id, "
+            "tool_name, visibility, was_mentioned, meta_json"
+        )
+        with self._conn:
+            self._conn.execute(
+                "DROP TABLE IF EXISTS session_events_legacy"
+            )
+            self._conn.execute(
+                "ALTER TABLE session_events RENAME TO session_events_legacy"
+            )
+            self._conn.execute(SESSION_EVENTS_TABLE_SQL)
+            self._conn.execute(
+                f"INSERT INTO session_events ({columns}) "
+                f"SELECT {columns} FROM session_events_legacy"
+            )
+            self._conn.execute("DROP TABLE session_events_legacy")
+            self._conn.executescript(SESSION_EVENTS_INDEX_SQL)
+
     def _init_schema(self) -> None:
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'session_events'"
+            ).fetchone()
+            if (
+                existing is not None
+                and "'catchat_direct'" not in str(existing["sql"] or "")
+            ):
+                self._migrate_session_events_channel_types()
             self._conn.executescript(SCHEMA_SQL)
             columns = {
                 str(row["name"])
@@ -1494,6 +1546,8 @@ class SessionStore:
 
 __all__ = [
     "SCHEMA_SQL",
+    "SESSION_EVENTS_INDEX_SQL",
+    "SESSION_EVENTS_TABLE_SQL",
     "AuditLog",
     "BackgroundJob",
     "CompactionEpoch",

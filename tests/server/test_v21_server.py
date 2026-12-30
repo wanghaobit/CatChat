@@ -271,22 +271,43 @@ def test_v21_config_runtime_bus_url_and_timezone() -> None:
 
     host_port = ServerConfig.from_env(
         {
-            "CLAWCHAT_RUNTIME_HOST": "127.0.0.2",
-            "CLAWCHAT_RUNTIME_PORT": "9999",
+            "CATCHAT_RUNTIME_HOST": "127.0.0.2",
+            "CATCHAT_RUNTIME_PORT": "9999",
         }
     )
     assert host_port.runtime_bus_url == "http://127.0.0.2:9999"
 
     explicit = ServerConfig.from_env(
         {
-            "CLAWCHAT_RUNTIME_URL": "http://127.0.0.1:9000/",
-            "CLAWCHAT_RUNTIME_HOST": "127.0.0.2",
-            "CLAWCHAT_RUNTIME_PORT": "9999",
-            "CLAWCHAT_TIMEZONE": "Asia/Shanghai",
+            "CATCHAT_RUNTIME_URL": "http://127.0.0.1:9000/",
+            "CATCHAT_RUNTIME_HOST": "127.0.0.2",
+            "CATCHAT_RUNTIME_PORT": "9999",
+            "CATCHAT_TIMEZONE": "Asia/Shanghai",
         }
     )
     assert explicit.runtime_bus_url == "http://127.0.0.1:9000"
     assert explicit.default_timezone == "Asia/Shanghai"
+
+    legacy = ServerConfig.from_env(
+        {
+            "CLAWCHAT_RUNTIME_HOST": "127.0.0.3",
+            "CLAWCHAT_RUNTIME_PORT": "9998",
+            "CLAWCHAT_TIMEZONE": "Asia/Tokyo",
+        }
+    )
+    assert legacy.runtime_bus_url == "http://127.0.0.3:9998"
+    assert legacy.default_timezone == "Asia/Tokyo"
+
+    priority = ServerConfig.from_env(
+        {
+            "CATCHAT_RUNTIME_HOST": "127.0.0.2",
+            "CLAWCHAT_RUNTIME_HOST": "127.0.0.3",
+            "CATCHAT_TIMEZONE": "Asia/Shanghai",
+            "CLAWCHAT_TIMEZONE": "Asia/Tokyo",
+        }
+    )
+    assert priority.runtime_bus_url == "http://127.0.0.2:8788"
+    assert priority.default_timezone == "Asia/Shanghai"
 
 
 # ---------------------------------------------------------------------------

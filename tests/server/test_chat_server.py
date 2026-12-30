@@ -53,7 +53,7 @@ def test_health_login_profile_and_admin_permissions(
     assert health.status_code == 200
     body = health.json()
     assert body["ok"] is True
-    assert body["service"] == "clawchat"
+    assert body["service"] == "catchat"
     assert body["version"] == "2.2.0"
     assert isinstance(body["time"], int)
 

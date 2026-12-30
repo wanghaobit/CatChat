@@ -1,4 +1,4 @@
-"""Configuration loading for the ClawChat agent runtime.
+"""Configuration loading for the CatChat agent runtime.
 
 The runtime is configured through a YAML file (``bots.yaml`` by default).  It
 supports ``${ENV_VAR}`` and ``${ENV_VAR:-default}`` interpolation in every
@@ -45,6 +45,20 @@ DEFAULT_SIMILARITY_BLOCK_THRESHOLD = 0.45
 WEB_SEARCH_PROVIDERS = frozenset(
     {"auto", "tavily", "serper", "brave", "duckduckgo"}
 )
+
+
+def env_first(
+    env: Mapping[str, str] | None,
+    primary: str,
+    legacy: str,
+    default: str = "",
+) -> str:
+    source = os.environ if env is None else env
+    for name in (primary, legacy):
+        value = source.get(name)
+        if value is not None and str(value) != "":
+            return str(value)
+    return default
 
 
 def _env_text(name: str, default: str) -> str:
@@ -268,6 +282,16 @@ def expand_env_vars(value: Any, env: Mapping[str, str] | None = None) -> Any:
                 name = match.group(1)
                 default = match.group(2)
                 env_value = source.get(name)
+                if env_value is None or env_value == "":
+                    alias = None
+                    if name.startswith("CATCHAT_"):
+                        alias = "CLAWCHAT_" + name[len("CATCHAT_") :]
+                    elif name.startswith("CLAWCHAT_"):
+                        alias = "CATCHAT_" + name[len("CLAWCHAT_") :]
+                    if alias is not None:
+                        alias_value = source.get(alias)
+                        if alias_value is not None and alias_value != "":
+                            env_value = alias_value
                 if default is not None and (env_value is None or env_value == ""):
                     return default
                 if env_value is None:
@@ -754,7 +778,12 @@ class RuntimeConfig(BaseModel):
         ).strip():
             self.timezone = str(self.defaults.timezone).strip()
         elif not str(self.timezone or "").strip():
-            self.timezone = os.environ.get("CLAWCHAT_TIMEZONE", "").strip()
+            self.timezone = env_first(
+                None,
+                "CATCHAT_TIMEZONE",
+                "CLAWCHAT_TIMEZONE",
+                "",
+            ).strip()
         else:
             self.timezone = str(self.timezone or "").strip()
         for bot in self.bots:
@@ -821,7 +850,12 @@ class RuntimeConfig(BaseModel):
         if timezone_value is None:
             timezone_value = defaults_section.get("timezone")
         if not str(timezone_value or "").strip():
-            timezone_value = source_env.get("CLAWCHAT_TIMEZONE", "")
+            timezone_value = env_first(
+                source_env,
+                "CATCHAT_TIMEZONE",
+                "CLAWCHAT_TIMEZONE",
+                "",
+            )
         merged["timezone"] = str(timezone_value or "").strip()
         config = cls.model_validate(merged)
         raw_web = defaults_section.get("web")
@@ -875,7 +909,12 @@ def load_config(
 
     source = os.environ if env is None else env
     if path is None:
-        configured = source.get("CLAWCHAT_BOTS_CONFIG") or DEFAULT_BOTS_CONFIG_PATH
+        configured = env_first(
+            source,
+            "CATCHAT_BOTS_CONFIG",
+            "CLAWCHAT_BOTS_CONFIG",
+            DEFAULT_BOTS_CONFIG_PATH,
+        )
         path = configured
     return RuntimeConfig.from_yaml(path, env=env)
 
@@ -901,6 +940,7 @@ __all__ = [
     "SkillsPolicyConfig",
     "SocialDriveConfig",
     "WebToolsConfig",
+    "env_first",
     "expand_env_vars",
     "load_bots_config",
     "load_config",

@@ -125,7 +125,7 @@ install_wrapper() {
     printf '%s\n' 'set -euo pipefail'
     printf '%s\n' 'unset PYTHONPATH'
     printf '%s\n' 'unset PYTHONHOME'
-    printf 'export CLAWCHAT_HOME="%s"\n' "$ROOT_DIR"
+    printf 'export CATCHAT_HOME="%s"\n' "$ROOT_DIR"
     printf 'exec "%s" "$@"\n' "$entry"
   } > "$wrapper"
   chmod +x "$wrapper"
@@ -133,7 +133,7 @@ install_wrapper() {
 CATCHAT_WRAPPER="$BIN_DIR/catchat"
 CLAWCHAT_WRAPPER="$BIN_DIR/clawchat"
 install_wrapper catchat "$CATCHAT_ENTRY"
-if [[ -f "$CLAWCHAT_WRAPPER" ]] && grep -Fq "CLAWCHAT_HOME=\"$ROOT_DIR\"" "$CLAWCHAT_WRAPPER"; then
+if [[ -f "$CLAWCHAT_WRAPPER" ]] && { grep -Fq "CLAWCHAT_HOME=\"$ROOT_DIR\"" "$CLAWCHAT_WRAPPER" || grep -Fq "CATCHAT_HOME=\"$ROOT_DIR\"" "$CLAWCHAT_WRAPPER"; }; then
   rm -f "$CLAWCHAT_WRAPPER"
   echo "[deploy] 已清理旧 clawchat 兼容别名脚本：${CLAWCHAT_WRAPPER}"
 fi
@@ -185,16 +185,17 @@ for index, line in enumerate(lines):
     if not stripped or stripped.startswith("#") or "=" not in stripped:
         continue
     key, value = stripped.split("=", 1)
-    if key.strip() != "CLAWCHAT_JWT_SECRET":
+    key = key.strip()
+    if key not in {"CATCHAT_JWT_SECRET", "CLAWCHAT_JWT_SECRET"}:
         continue
     found = True
     normalized = value.strip().strip('"').strip("'")
     if not normalized or normalized == placeholder:
-        lines[index] = f"CLAWCHAT_JWT_SECRET={secrets.token_urlsafe(36)}"
+        lines[index] = f"{key}={secrets.token_urlsafe(36)}"
         changed = True
     break
 if not found:
-    lines.append(f"CLAWCHAT_JWT_SECRET={secrets.token_urlsafe(36)}")
+    lines.append(f"CATCHAT_JWT_SECRET={secrets.token_urlsafe(36)}")
     changed = True
 if changed:
     tmp = path.with_name(path.name + ".tmp")
@@ -204,7 +205,7 @@ if changed:
     except OSError:
         pass
     os.replace(tmp, path)
-    print("[deploy] 已为 .env 自动生成强随机 CLAWCHAT_JWT_SECRET")
+    print("[deploy] 已为 .env 自动生成强随机 CATCHAT_JWT_SECRET")
 PY
 
 if [[ ! -f "$ROOT_DIR/bots.yaml" ]]; then
@@ -389,7 +390,7 @@ echo " 项目目录 : $ROOT_DIR"
 echo " 全局命令 : ${CATCHAT_WRAPPER}"
 echo " 环境配置 : $ROOT_DIR/.env"
 echo " Bot 配置 : $ROOT_DIR/bots.yaml"
-echo " 后台数据 : $ROOT_DIR/data（由 .env 的 CLAWCHAT_DATA_DIR 决定）"
+echo " 后台数据 : $ROOT_DIR/data（由 .env 的 CATCHAT_DATA_DIR 决定）"
 echo "=============================================================="
 
 "$PY" - "$ROOT_DIR/.env" <<'PY'
@@ -406,16 +407,24 @@ for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
     values[key.strip()] = value
 if values.get("LLM_API_KEY", "").strip() in {"", "sk-your-api-key"}:
     print("[提醒] 请编辑 .env 配置真实的 LLM_API_KEY（当前仍为占位值）")
-if values.get("CLAWCHAT_ADMIN_PASSWORD", "").strip() in {
+admin_password = (
+    values.get("CATCHAT_ADMIN_PASSWORD", "").strip()
+    or values.get("CLAWCHAT_ADMIN_PASSWORD", "").strip()
+)
+jwt_secret = (
+    values.get("CATCHAT_JWT_SECRET", "").strip()
+    or values.get("CLAWCHAT_JWT_SECRET", "").strip()
+)
+if admin_password in {
     "",
     "change-me-strong-password",
 }:
-    print("[提醒] 请编辑 .env 修改 CLAWCHAT_ADMIN_PASSWORD（当前仍为默认占位值）")
-if values.get("CLAWCHAT_JWT_SECRET", "").strip() in {
+    print("[提醒] 请编辑 .env 修改 CATCHAT_ADMIN_PASSWORD（当前仍为默认占位值）")
+if jwt_secret in {
     "",
     "change-me-to-a-long-random-secret-at-least-32-chars",
 }:
-    print("[提醒] 请编辑 .env 设置强随机 CLAWCHAT_JWT_SECRET")
+    print("[提醒] 请编辑 .env 设置强随机 CATCHAT_JWT_SECRET")
 PY
 
 cat <<EOF

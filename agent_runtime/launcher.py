@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,20 @@ from .config import RuntimeConfig, load_config, load_dotenv_if_present
 
 DEFAULT_UPDATE_REMOTE = "git@github.com:wanghaobit/CatChat.git"
 DEFAULT_UPDATE_BRANCH = "main"
+
+
+def env_first(
+    env: Mapping[str, str] | None,
+    primary: str,
+    legacy: str,
+    default: str = "",
+) -> str:
+    source = os.environ if env is None else env
+    for name in (primary, legacy):
+        value = source.get(name)
+        if value is not None and str(value) != "":
+            return str(value)
+    return default
 
 RESERVED_COMMANDS = {
     "start",
@@ -58,9 +72,9 @@ HELP_TEXT = (
     "  catchat --help | -h | help              显示本帮助\n"
     "\n"
     "环境变量：\n"
-    "  CLAWCHAT_HOME            项目根目录（默认自动推断）\n"
-    "  CLAWCHAT_DATA_DIR        数据目录（相对路径基于项目根目录）\n"
-    "  CLAWCHAT_BOTS_CONFIG     Bot 配置文件（相对路径基于项目根目录）\n"
+    "  CATCHAT_HOME             项目根目录（默认自动推断）\n"
+    "  CATCHAT_DATA_DIR         数据目录（相对路径基于项目根目录）\n"
+    "  CATCHAT_BOTS_CONFIG      Bot 配置文件（相对路径基于项目根目录）\n"
     "  CATCHAT_BIN_DIR          自更新时刷新包装脚本的目录（默认 ~/.local/bin）\n"
     "  CATCHAT_SKIP_DEP_SYNC=1  自更新时跳过 uv sync（测试/离线场景）\n"
     "\n"
@@ -118,7 +132,7 @@ class GatewayPaths:
 def resolve_home(home: Path | str | None = None) -> Path:
     if home is not None:
         return Path(home).expanduser().resolve()
-    configured = os.environ.get("CLAWCHAT_HOME")
+    configured = env_first(None, "CATCHAT_HOME", "CLAWCHAT_HOME", "")
     if configured:
         return Path(configured).expanduser().resolve()
     return Path(__file__).resolve().parents[1]
@@ -135,12 +149,14 @@ def prepare_environment(home: Path) -> None:
     """Load ``home/.env`` and anchor relative data/config paths to ``home``."""
 
     load_dotenv_if_present(home / ".env")
-    data_raw = os.environ.get("CLAWCHAT_DATA_DIR", "").strip() or "./data"
-    os.environ["CLAWCHAT_DATA_DIR"] = str(_resolve_under_home(home, data_raw))
-    config_raw = (
-        os.environ.get("CLAWCHAT_BOTS_CONFIG", "").strip() or "./bots.yaml"
-    )
-    os.environ["CLAWCHAT_BOTS_CONFIG"] = str(
+    data_raw = env_first(
+        None, "CATCHAT_DATA_DIR", "CLAWCHAT_DATA_DIR", "./data"
+    ).strip() or "./data"
+    os.environ["CATCHAT_DATA_DIR"] = str(_resolve_under_home(home, data_raw))
+    config_raw = env_first(
+        None, "CATCHAT_BOTS_CONFIG", "CLAWCHAT_BOTS_CONFIG", "./bots.yaml"
+    ).strip() or "./bots.yaml"
+    os.environ["CATCHAT_BOTS_CONFIG"] = str(
         _resolve_under_home(home, config_raw)
     )
 
@@ -150,9 +166,9 @@ def resolve_config_path(
 ) -> Path:
     if config is not None and str(config).strip():
         return _resolve_under_home(home, str(config).strip())
-    raw = (
-        os.environ.get("CLAWCHAT_BOTS_CONFIG", "").strip() or "./bots.yaml"
-    )
+    raw = env_first(
+        None, "CATCHAT_BOTS_CONFIG", "CLAWCHAT_BOTS_CONFIG", "./bots.yaml"
+    ).strip() or "./bots.yaml"
     return _resolve_under_home(home, raw)
 
 
@@ -269,7 +285,7 @@ def run_chat(
                     file=sys.stderr,
                 )
                 return 1
-            print(f"[clawchat] 正在切换到 Bot：{switch_to} ({config_file})")
+            print(f"[catchat] 正在切换到 Bot：{switch_to} ({config_file})")
             current = switch_to
             continue
         return 0
@@ -279,7 +295,9 @@ def run_chat(
 # Gateway paths / helpers
 # ---------------------------------------------------------------------------
 def gateway_paths(home: Path) -> GatewayPaths:
-    data_raw = os.environ.get("CLAWCHAT_DATA_DIR", "").strip() or "./data"
+    data_raw = env_first(
+        None, "CATCHAT_DATA_DIR", "CLAWCHAT_DATA_DIR", "./data"
+    ).strip() or "./data"
     data_dir = _resolve_under_home(home, data_raw)
     run_dir = data_dir / "run"
     logs_dir = data_dir / "logs"
@@ -298,7 +316,9 @@ def gateway_paths(home: Path) -> GatewayPaths:
 
 
 def _ngrok_domain() -> str:
-    raw = os.environ.get("CLAWCHAT_NGROK_DOMAIN", "").strip()
+    raw = env_first(
+        None, "CATCHAT_NGROK_DOMAIN", "CLAWCHAT_NGROK_DOMAIN", ""
+    ).strip()
     if not raw:
         return ""
     for prefix in ("https://", "http://"):
@@ -308,7 +328,9 @@ def _ngrok_domain() -> str:
 
 
 def _public_url() -> str | None:
-    raw = os.environ.get("CLAWCHAT_PUBLIC_URL", "").strip().rstrip("/")
+    raw = env_first(
+        None, "CATCHAT_PUBLIC_URL", "CLAWCHAT_PUBLIC_URL", ""
+    ).strip().rstrip("/")
     if raw:
         return raw
     domain = _ngrok_domain()
@@ -316,7 +338,9 @@ def _public_url() -> str | None:
 
 
 def _find_ngrok_binary() -> str | None:
-    configured = os.environ.get("CLAWCHAT_NGROK_BIN", "").strip()
+    configured = env_first(
+        None, "CATCHAT_NGROK_BIN", "CLAWCHAT_NGROK_BIN", ""
+    ).strip()
     if configured:
         candidate = Path(configured).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -373,11 +397,11 @@ def _wait_ngrok_ready(
 
 
 def _chat_port() -> int:
-    raw = os.environ.get("CLAWCHAT_PORT", "8787").strip() or "8787"
+    raw = env_first(None, "CATCHAT_PORT", "CLAWCHAT_PORT", "8787").strip() or "8787"
     try:
         return int(raw)
     except ValueError as exc:
-        raise LauncherError(f"CLAWCHAT_PORT 必须为整数：{raw}") from exc
+        raise LauncherError(f"CATCHAT_PORT 必须为整数：{raw}") from exc
 
 
 def _runtime_probe_endpoint(runtime_config: RuntimeConfig | None) -> str:
@@ -388,12 +412,14 @@ def _runtime_probe_endpoint(runtime_config: RuntimeConfig | None) -> str:
         port = int(runtime_config.control_port or 8788)
     else:
         host = "127.0.0.1"
-        raw = os.environ.get("CLAWCHAT_RUNTIME_PORT", "8788").strip() or "8788"
+        raw = env_first(
+            None, "CATCHAT_RUNTIME_PORT", "CLAWCHAT_RUNTIME_PORT", "8788"
+        ).strip() or "8788"
         try:
             port = int(raw)
         except ValueError as exc:
             raise LauncherError(
-                f"CLAWCHAT_RUNTIME_PORT 必须为整数：{raw}"
+                f"CATCHAT_RUNTIME_PORT 必须为整数：{raw}"
             ) from exc
     return f"http://{host}:{port}"
 
@@ -735,7 +761,7 @@ def _print_gateway_summary(
     lan_ip = _detect_lan_ip()
     print()
     print("==============================================================")
-    print(" ClawChat v2 网关运行摘要")
+    print(" CatChat v2 网关运行摘要")
     print(f" 本机 API 地址     : http://127.0.0.1:{server_port}")
     print(f" 局域网地址       : http://{lan_ip}:{server_port}")
     if public_url:
@@ -769,7 +795,7 @@ def _start_ngrok_if_configured(
     ngrok_bin = _find_ngrok_binary()
     if not ngrok_bin:
         print(
-            f"[gateway] 警告：已配置 CLAWCHAT_NGROK_DOMAIN={domain}，"
+            f"[gateway] 警告：已配置 CATCHAT_NGROK_DOMAIN={domain}，"
             "但未找到 ngrok 可执行文件，跳过内网穿透启动。",
             file=sys.stderr,
         )
@@ -844,7 +870,7 @@ def _gateway_start(
             ngrok_pid = _start_ngrok_if_configured(
                 home, paths, server_port, child_env
             )
-        print("[gateway] ClawChat 网关已在运行。")
+        print("[gateway] CatChat 网关已在运行。")
         _print_gateway_summary(
             paths,
             existing_server,
@@ -868,8 +894,8 @@ def _gateway_start(
         _gateway_stop(home)
 
     child_env = os.environ.copy()
-    child_env["CLAWCHAT_DATA_DIR"] = str(paths.data_dir)
-    child_env["CLAWCHAT_BOTS_CONFIG"] = str(config_file)
+    child_env["CATCHAT_DATA_DIR"] = str(paths.data_dir)
+    child_env["CATCHAT_BOTS_CONFIG"] = str(config_file)
     child_env.setdefault("PYTHONUNBUFFERED", "1")
 
     print(f"[gateway] 启动 chat_server（端口 {server_port}）...")
@@ -937,7 +963,7 @@ def _gateway_start(
         return 1
 
     ngrok_pid = _start_ngrok_if_configured(home, paths, server_port, child_env)
-    print("[gateway] ClawChat 网关启动成功。")
+    print("[gateway] CatChat 网关启动成功。")
     _print_gateway_summary(
         paths,
         server_proc.pid,
@@ -962,14 +988,14 @@ def _gateway_stop(home: Path) -> int:
         paths.server_pid, "chat_server", "chat_server"
     )
     if not ngrok_stopped and not runtime_stopped and not server_stopped:
-        print("[gateway] ClawChat 网关当前未在运行。")
+        print("[gateway] CatChat 网关当前未在运行。")
     return 0
 
 
 def _gateway_restart(
     home: Path, config_path: str | Path | None = None
 ) -> int:
-    print("[gateway] 重启 ClawChat 网关...")
+    print("[gateway] 重启 CatChat 网关...")
     _gateway_stop(home)
     return _gateway_start(home, config_path)
 
@@ -1000,7 +1026,7 @@ def _gateway_status(
     ngrok_domain = _ngrok_domain()
     lan_ip = _detect_lan_ip()
 
-    print("ClawChat v2 网关状态：")
+    print("CatChat v2 网关状态：")
     print(
         "  chat_server   : "
         + ("运行中" if server_pid else "未运行")
@@ -1285,7 +1311,7 @@ def _wrapper_script(home: Path, entry: Path | str) -> str:
         "set -euo pipefail",
         "unset PYTHONPATH",
         "unset PYTHONHOME",
-        f'export CLAWCHAT_HOME="{home.resolve()}"',
+        f'export CATCHAT_HOME="{home.resolve()}"',
         f'exec "{entry}" "$@"',
     ]
     return "\n".join(lines) + "\n"
@@ -1295,6 +1321,10 @@ def _wrapper_points_to_home(content: str, home_text: str) -> bool:
     return any(
         marker in content
         for marker in (
+            f'export CATCHAT_HOME="{home_text}"',
+            f"export CATCHAT_HOME='{home_text}'",
+            f"export CATCHAT_HOME={home_text}",
+            f'CATCHAT_HOME="{home_text}"',
             f'export CLAWCHAT_HOME="{home_text}"',
             f"export CLAWCHAT_HOME='{home_text}'",
             f"export CLAWCHAT_HOME={home_text}",
@@ -1304,7 +1334,9 @@ def _wrapper_points_to_home(content: str, home_text: str) -> bool:
 
 
 def _refresh_bin_wrappers(home: Path) -> list[str]:
-    raw_bin_dir = os.environ.get("CATCHAT_BIN_DIR", "").strip()
+    raw_bin_dir = env_first(
+        None, "CATCHAT_BIN_DIR", "CLAWCHAT_BIN_DIR", ""
+    ).strip()
     bin_dir = (
         Path(raw_bin_dir).expanduser()
         if raw_bin_dir
@@ -1362,7 +1394,9 @@ _refresh_update_wrappers = _refresh_bin_wrappers
 
 
 def _sync_update_dependencies(home: Path) -> None:
-    skip = os.environ.get("CATCHAT_SKIP_DEP_SYNC", "").strip().lower()
+    skip = env_first(
+        None, "CATCHAT_SKIP_DEP_SYNC", "CLAWCHAT_SKIP_DEP_SYNC", ""
+    ).strip().lower()
     if skip in {"1", "true", "yes", "on"}:
         print("[update] 已跳过依赖同步（CATCHAT_SKIP_DEP_SYNC）")
         return
@@ -1472,7 +1506,12 @@ def _handle_update(home: Path, args: Sequence[str]) -> int:
             remote = origin.stdout.strip()
         else:
             remote = (
-                os.environ.get("CLAWCHAT_UPDATE_REMOTE", "").strip()
+                env_first(
+                    None,
+                    "CATCHAT_UPDATE_REMOTE",
+                    "CLAWCHAT_UPDATE_REMOTE",
+                    "",
+                ).strip()
                 or DEFAULT_UPDATE_REMOTE
             )
     branch = str(options["branch"] or DEFAULT_UPDATE_BRANCH)

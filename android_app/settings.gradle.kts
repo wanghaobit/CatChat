@@ -16,5 +16,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "ClawChat"
+rootProject.name = "CatChat"
 include(":app")

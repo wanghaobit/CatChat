@@ -1,3 +1,3 @@
-"""Built-in tool implementations for the ClawChat agent runtime."""
+"""Built-in tool implementations for the CatChat agent runtime."""
 
 __all__: list[str] = []

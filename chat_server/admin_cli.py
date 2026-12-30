@@ -20,7 +20,7 @@ def _print_json(payload: object) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m chat_server.admin_cli",
-        description="ClawChat v2 administration CLI",
+        description="CatChat v2 administration CLI",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

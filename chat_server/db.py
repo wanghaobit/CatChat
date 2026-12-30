@@ -1,4 +1,4 @@
-"""SQLite (WAL) repository for the ClawChat chat server."""
+"""SQLite (WAL) repository for the CatChat chat server."""
 
 from __future__ import annotations
 

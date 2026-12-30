@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from .channels.base import is_chat_channel
 from .tools.chat_tools import ChatTools
 from .tools.feed_tools import FeedTools
 from .tools.filesystem import FilesystemTools
@@ -658,10 +659,16 @@ class ToolRegistry:
             return adapters[channel_id]
         if channel_type in adapters:
             return adapters[channel_type]
-        if channel_type.startswith("clawchat") and "clawchat" in adapters:
-            return adapters["clawchat"]
-        if channel_type == "feed" and "clawchat" in adapters:
-            return adapters["clawchat"]
+        if is_chat_channel(channel_type) or str(channel_type).startswith(
+            ("catchat", "clawchat")
+        ):
+            for key in ("catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
+        if channel_type == "feed":
+            for key in ("feed", "catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
         if len(adapters) == 1:
             return next(iter(adapters.values()))
         return None

@@ -1,4 +1,4 @@
-"""Environment-backed configuration for the ClawChat chat server."""
+"""Environment-backed configuration for the CatChat chat server."""
 
 from __future__ import annotations
 
@@ -14,6 +14,20 @@ DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 DEFAULT_EMERGENCY_MAX_BOT_STREAK = 15
 DEFAULT_FEED_BOT_POST_HOURLY_LIMIT = 6
 DEFAULT_JWT_EXPIRE_SECONDS = 30 * 24 * 60 * 60
+
+
+def env_first(
+    env: Mapping[str, str] | None,
+    primary: str,
+    legacy: str,
+    default: str = "",
+) -> str:
+    source = os.environ if env is None else env
+    for name in (primary, legacy):
+        value = source.get(name)
+        if value is not None and str(value) != "":
+            return str(value)
+    return default
 
 
 def load_dotenv_if_present(path: Path | str | None = None) -> bool:
@@ -56,16 +70,34 @@ def load_dotenv_if_present(path: Path | str | None = None) -> bool:
     return True
 
 
-def _env_str(source: Mapping[str, str], name: str, default: str) -> str:
+def _env_str(
+    source: Mapping[str, str],
+    name: str,
+    default: str,
+    *,
+    legacy: str | None = None,
+) -> str:
+    if legacy is not None:
+        return env_first(source, name, legacy, default)
     value = source.get(name)
     if value is None or value == "":
         return default
     return value
 
 
-def _env_int(source: Mapping[str, str], name: str, default: int) -> int:
-    value = source.get(name)
-    if value is None or value.strip() == "":
+def _env_int(
+    source: Mapping[str, str],
+    name: str,
+    default: int,
+    *,
+    legacy: str | None = None,
+) -> int:
+    value = (
+        env_first(source, name, legacy, "")
+        if legacy is not None
+        else source.get(name, "")
+    )
+    if value is None or str(value).strip() == "":
         return default
     try:
         return int(value)
@@ -123,44 +155,96 @@ class ServerConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> ServerConfig:
         source = os.environ if env is None else env
-        runtime_host = _env_str(source, "CLAWCHAT_RUNTIME_HOST", "127.0.0.1")
-        runtime_port = _env_int(source, "CLAWCHAT_RUNTIME_PORT", 8788)
-        runtime_url_raw = source.get("CLAWCHAT_RUNTIME_URL")
-        if runtime_url_raw is not None and str(runtime_url_raw).strip():
-            runtime_bus_url = str(runtime_url_raw).strip()
+        runtime_host = _env_str(
+            source,
+            "CATCHAT_RUNTIME_HOST",
+            "127.0.0.1",
+            legacy="CLAWCHAT_RUNTIME_HOST",
+        )
+        runtime_port = _env_int(
+            source,
+            "CATCHAT_RUNTIME_PORT",
+            8788,
+            legacy="CLAWCHAT_RUNTIME_PORT",
+        )
+        runtime_url_raw = env_first(
+            source,
+            "CATCHAT_RUNTIME_URL",
+            "CLAWCHAT_RUNTIME_URL",
+            "",
+        )
+        if runtime_url_raw.strip():
+            runtime_bus_url = runtime_url_raw.strip()
         else:
             runtime_bus_url = f"http://{runtime_host}:{runtime_port}"
         return cls(
-            host=_env_str(source, "CLAWCHAT_HOST", "0.0.0.0"),
-            port=_env_int(source, "CLAWCHAT_PORT", 8787),
-            data_dir=Path(_env_str(source, "CLAWCHAT_DATA_DIR", "./data")),
+            host=_env_str(
+                source,
+                "CATCHAT_HOST",
+                "0.0.0.0",
+                legacy="CLAWCHAT_HOST",
+            ),
+            port=_env_int(
+                source,
+                "CATCHAT_PORT",
+                8787,
+                legacy="CLAWCHAT_PORT",
+            ),
+            data_dir=Path(
+                _env_str(
+                    source,
+                    "CATCHAT_DATA_DIR",
+                    "./data",
+                    legacy="CLAWCHAT_DATA_DIR",
+                )
+            ),
             jwt_secret=_env_str(
-                source, "CLAWCHAT_JWT_SECRET", DEFAULT_JWT_SECRET
+                source,
+                "CATCHAT_JWT_SECRET",
+                DEFAULT_JWT_SECRET,
+                legacy="CLAWCHAT_JWT_SECRET",
             ),
             admin_username=_env_str(
-                source, "CLAWCHAT_ADMIN_USERNAME", DEFAULT_ADMIN_USERNAME
+                source,
+                "CATCHAT_ADMIN_USERNAME",
+                DEFAULT_ADMIN_USERNAME,
+                legacy="CLAWCHAT_ADMIN_USERNAME",
             ),
             admin_password=_env_str(
-                source, "CLAWCHAT_ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD
+                source,
+                "CATCHAT_ADMIN_PASSWORD",
+                DEFAULT_ADMIN_PASSWORD,
+                legacy="CLAWCHAT_ADMIN_PASSWORD",
             ),
             max_upload_bytes=_env_int(
-                source, "CLAWCHAT_MAX_UPLOAD_BYTES", DEFAULT_MAX_UPLOAD_BYTES
+                source,
+                "CATCHAT_MAX_UPLOAD_BYTES",
+                DEFAULT_MAX_UPLOAD_BYTES,
+                legacy="CLAWCHAT_MAX_UPLOAD_BYTES",
             ),
             emergency_max_bot_streak=_env_int(
                 source,
-                "CLAWCHAT_EMERGENCY_MAX_BOT_STREAK",
+                "CATCHAT_EMERGENCY_MAX_BOT_STREAK",
                 DEFAULT_EMERGENCY_MAX_BOT_STREAK,
+                legacy="CLAWCHAT_EMERGENCY_MAX_BOT_STREAK",
             ),
             feed_bot_post_hourly_limit=_env_int(
                 source,
-                "CLAWCHAT_FEED_BOT_POST_HOURLY_LIMIT",
+                "CATCHAT_FEED_BOT_POST_HOURLY_LIMIT",
                 DEFAULT_FEED_BOT_POST_HOURLY_LIMIT,
+                legacy="CLAWCHAT_FEED_BOT_POST_HOURLY_LIMIT",
             ),
             jwt_expire_seconds=_env_int(
                 source,
-                "CLAWCHAT_JWT_EXPIRE_SECONDS",
+                "CATCHAT_JWT_EXPIRE_SECONDS",
                 DEFAULT_JWT_EXPIRE_SECONDS,
+                legacy="CLAWCHAT_JWT_EXPIRE_SECONDS",
             ),
             runtime_bus_url=runtime_bus_url,
-            default_timezone=_env_str(source, "CLAWCHAT_TIMEZONE", ""),
+            default_timezone=_env_str(
+                source,
+                "CATCHAT_TIMEZONE",
+                "",
+                legacy="CLAWCHAT_TIMEZONE",
+            ),
         )

@@ -12,7 +12,7 @@ import pytest
 from agent_runtime.actor import BotActor
 from agent_runtime.bot_workspace import BotWorkspace
 from agent_runtime.channels.base import CLIChannelAdapter, InboundEnvelope
-from agent_runtime.channels.clawchat_adapter import ClawChatAdapter
+from agent_runtime.channels.catchat_adapter import CatChatAdapter
 from agent_runtime.config import (
     DEFAULT_MAX_TOOL_ITERATIONS,
     BotConfig,
@@ -1435,7 +1435,7 @@ async def test_update_signature_tool_and_adapter_guard(
             for log in store.list_audit_logs()
         )
 
-        publisher = ClawChatAdapter(
+        publisher = CatChatAdapter(
             bot_config=bot,
             chat_server_url="http://unused.invalid",
             actor=actor,
@@ -1516,14 +1516,14 @@ async def test_max_tool_iterations_and_shell_root_scan_guard(
     assert non_root_path.get("error") != "root_scan_forbidden"
 
 
-async def test_update_signature_cli_skips_unsupported_and_uses_clawchat(
+async def test_update_signature_cli_skips_unsupported_and_uses_catchat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     actor, _adapter, store, _workspace, bot = _make_actor(
         tmp_path, FunctionLLM(lambda _r: LLMResponse(content=""))
     )
     cli_adapter = CLIChannelAdapter()
-    publisher = ClawChatAdapter(
+    publisher = CatChatAdapter(
         bot_config=bot,
         chat_server_url="http://unused.invalid",
         actor=actor,
@@ -1705,7 +1705,7 @@ async def test_bot_updated_bio_source_bot_echo_is_silent(
     actor, _adapter, store, _workspace, bot = _make_actor(
         tmp_path, FunctionLLM(lambda _r: LLMResponse(content=""))
     )
-    publisher = ClawChatAdapter(
+    publisher = CatChatAdapter(
         bot_config=bot,
         chat_server_url="http://unused.invalid",
         actor=actor,

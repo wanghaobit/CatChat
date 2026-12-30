@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ClawChat v2 启动方式一：终端 CLI 直启 / 自动热附着指定 Bot
+# CatChat v2 启动方式一：终端 CLI 直启 / 自动热附着指定 Bot
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,7 +20,7 @@ fi
 
 if [[ "$#" -eq 0 ]]; then
   cat <<'EOF'
-ClawChat CLI 用法：
+CatChat CLI 用法：
   ./scripts/cli.sh --bot <bot_id> [--config <bots.yaml>]
   ./scripts/cli.sh <bot_id>
 
@@ -43,4 +43,4 @@ if [[ "${1:-}" != -* ]]; then
   set -- --bot "$bot_id" "$@"
 fi
 
-exec uv run clawchat-cli "$@"
+exec uv run catchat-cli "$@"

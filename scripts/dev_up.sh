@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ClawChat v2 启动方式二：一键启动 chat_server + agent_runtime 全栈服务
+# CatChat v2 启动方式二：一键启动 chat_server + agent_runtime 全栈服务
 # 供 Android APK 连接，也支持终端 CLI 通过本机控制总线热附着同一 Bot Session。
 set -euo pipefail
 
@@ -15,9 +15,9 @@ if [[ -f "$ROOT_DIR/.env" ]]; then
   set +a
 fi
 
-SERVER_PORT="${CLAWCHAT_PORT:-8787}"
-RUNTIME_PORT="${CLAWCHAT_RUNTIME_PORT:-8788}"
-BOTS_CONFIG="${CLAWCHAT_BOTS_CONFIG:-bots.yaml}"
+SERVER_PORT="${CATCHAT_PORT:-${CLAWCHAT_PORT:-8787}}"
+RUNTIME_PORT="${CATCHAT_RUNTIME_PORT:-${CLAWCHAT_RUNTIME_PORT:-8788}}"
+BOTS_CONFIG="${CATCHAT_BOTS_CONFIG:-${CLAWCHAT_BOTS_CONFIG:-bots.yaml}}"
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "错误：未找到 uv。请先安装 uv（https://docs.astral.sh/uv/）并确认其在 PATH 中。" >&2
@@ -156,13 +156,13 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-export CLAWCHAT_BOTS_CONFIG="$BOTS_CONFIG"
+export CATCHAT_BOTS_CONFIG="$BOTS_CONFIG"
 echo "[dev_up] chat_server 已就绪，启动 agent_runtime（配置: ${BOTS_CONFIG}）..."
 if [[ -f "$ROOT_DIR/agent_runtime/__main__.py" ]]; then
   uv run python -m agent_runtime --config "$BOTS_CONFIG" &
 else
   # 当前仓库的 agent_runtime 未提供 __main__.py，使用 console/main 入口，
-  # 配置文件通过 CLAWCHAT_BOTS_CONFIG 环境变量传入（与 --config 等价）。
+  # 配置文件通过 CATCHAT_BOTS_CONFIG 环境变量传入（与 --config 等价）。
   uv run python -m agent_runtime.main &
 fi
 RUNTIME_PID=$!
@@ -177,7 +177,7 @@ fi
 LAN_IP="$(detect_lan_ip)"
 echo ""
 echo "=============================================================="
-echo " ClawChat v2 全栈服务已启动"
+echo " CatChat v2 全栈服务已启动"
 echo " 本机 API 地址 : http://127.0.0.1:${SERVER_PORT}"
 echo " 局域网地址   : http://${LAN_IP}:${SERVER_PORT}   （APK 登录填写）"
 echo " 本机控制总线 : http://127.0.0.1:${RUNTIME_PORT}"

@@ -7,7 +7,7 @@ plugins {
 }
 
 android {
-    namespace = "com.clawchat.v2"
+    namespace = "com.catchat.app"
     compileSdk = 36
     buildToolsVersion = "35.0.0"
 

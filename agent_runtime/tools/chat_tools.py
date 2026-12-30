@@ -8,6 +8,13 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from ..channels.base import (
+    CHANNEL_DIRECT,
+    CHANNEL_GROUP,
+    is_chat_channel,
+    is_direct_channel,
+    is_group_channel,
+)
 from ..think_scrubber import scrub_outbound_text
 from .filesystem import resolve_workspace_file
 
@@ -108,12 +115,10 @@ def _channel_type_from_conv(conv: Mapping[str, Any] | None) -> str | None:
     if not conv:
         return None
     raw = str(conv.get("type") or conv.get("channelType") or "").lower()
-    if raw in {"clawchat_group", "clawchat_dm"}:
-        return raw
-    if raw == "group":
-        return "clawchat_group"
-    if raw in {"direct", "dm"}:
-        return "clawchat_dm"
+    if raw == "group" or is_group_channel(raw):
+        return CHANNEL_GROUP
+    if raw in {"direct", "dm"} or is_direct_channel(raw):
+        return CHANNEL_DIRECT
     return None
 
 
@@ -122,7 +127,7 @@ def _conv_label(conv: Mapping[str, Any] | None, fallback: str) -> str:
         return fallback
     title = conv.get("title")
     raw_type = str(conv.get("type") or "").lower()
-    if raw_type == "group" or raw_type == "clawchat_group":
+    if raw_type == "group" or is_group_channel(raw_type):
         return f"群聊「{title}」" if title else fallback
     if title:
         return str(title) if str(title).startswith(("群聊", "私聊")) else f"私聊「{title}」"
@@ -212,10 +217,16 @@ class ChatTools:
             return adapters[channel_id]
         if channel_type in adapters:
             return adapters[channel_type]
-        if channel_type.startswith("clawchat") and "clawchat" in adapters:
-            return adapters["clawchat"]
-        if channel_type == "feed" and "clawchat" in adapters:
-            return adapters["clawchat"]
+        if is_chat_channel(channel_type) or str(channel_type).startswith(
+            ("catchat", "clawchat")
+        ):
+            for key in ("catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
+        if channel_type == "feed":
+            for key in ("feed", "catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
         if len(adapters) == 1:
             return next(iter(adapters.values()))
         return None
@@ -609,7 +620,7 @@ class ChatTools:
 
         if (
             not getattr(ctx, "mandatory_reply", False)
-            and getattr(ctx, "channel_type", None) == "clawchat_group"
+            and is_group_channel(getattr(ctx, "channel_type", None))
             and getattr(ctx, "freshness_checker", None) is not None
         ):
             fresh = await self._call_freshness_checker(
@@ -875,14 +886,17 @@ class ChatTools:
             for adapter in self._adapters_override.values():
                 add(adapter)
         if self._get_adapter_cb is not None:
-            add(self._get_adapter_cb("clawchat", None))
+            adapter = self._get_adapter_cb("catchat", None)
+            if adapter is None:
+                adapter = self._get_adapter_cb("clawchat", None)
+            add(adapter)
         # Prefer adapters with real alias-resolution capabilities.
         def rank(adapter: Any) -> int:
             has_convs = callable(getattr(adapter, "get_conversations", None))
             resolver = getattr(adapter, "resolve_channel_alias", None)
             class_name = type(adapter).__name__.lower()
             score = 0
-            if "clawchat" in class_name:
+            if "catchat" in class_name or "clawchat" in class_name:
                 score += 2
             if has_convs:
                 score += 1
@@ -940,38 +954,53 @@ class ChatTools:
             from_dict = (
                 conv_meta.get("type") if isinstance(conv_meta, Mapping) else None
             )
-            if isinstance(from_dict, str) and from_dict in {
-                "clawchat_dm",
-                "clawchat_group",
-            }:
-                mapped_type = from_dict
-            elif isinstance(from_dict, str) and from_dict in {"direct", "dm"}:
-                mapped_type = "clawchat_dm"
-            elif isinstance(from_dict, str) and from_dict == "group":
-                mapped_type = "clawchat_group"
+            if isinstance(from_dict, str):
+                lower_type = from_dict.lower()
+                if is_group_channel(lower_type) or lower_type == "group":
+                    mapped_type = CHANNEL_GROUP
+                elif lower_type in {"direct", "dm"} or is_direct_channel(
+                    lower_type
+                ):
+                    mapped_type = CHANNEL_DIRECT
         if mapped_type is None:
             ctx_type = str(getattr(ctx, "channel_type", "") or "")
-            if ctx_type.startswith("clawchat"):
+            if is_group_channel(ctx_type):
+                mapped_type = CHANNEL_GROUP
+            elif is_direct_channel(ctx_type):
+                mapped_type = CHANNEL_DIRECT
+            elif ctx_type.startswith(("catchat", "clawchat")):
                 mapped_type = ctx_type
-            elif getattr(adapter, "__class__", None).__name__.lower().find(
-                "clawchat"
-            ) >= 0:
-                mapped_type = "clawchat_group"
+            elif "catchat" in getattr(
+                adapter, "__class__", None
+            ).__name__.lower() or "clawchat" in getattr(
+                adapter, "__class__", None
+            ).__name__.lower():
+                mapped_type = CHANNEL_GROUP
             else:
-                mapped_type = ctx_type or "clawchat_group"
+                mapped_type = ctx_type or CHANNEL_GROUP
         label = _conv_label(conv_meta, alias)
         if conv_meta is not None:
-            if conv_meta.get("channelType") in {"clawchat_dm", "clawchat_group"}:
-                mapped_type = str(conv_meta["channelType"])
+            raw_channel_type = str(conv_meta.get("channelType") or "")
+            if is_group_channel(raw_channel_type) or is_direct_channel(
+                raw_channel_type
+            ):
+                mapped_type = (
+                    CHANNEL_GROUP
+                    if is_group_channel(raw_channel_type)
+                    else CHANNEL_DIRECT
+                )
             if conv_meta.get("label"):
                 label = str(conv_meta["label"])
-            elif conv_meta.get("type") in {"clawchat_dm", "clawchat_group"}:
-                if conv_meta.get("type") == "clawchat_group":
-                    title = conv_meta.get("title")
-                    label = f"群聊「{title}」" if title else label
-                else:
-                    title = conv_meta.get("title")
-                    label = f"私聊「{title}」" if title else label
+            elif is_group_channel(
+                str(conv_meta.get("type") or "")
+            ) or str(conv_meta.get("type") or "") == "group":
+                title = conv_meta.get("title")
+                label = f"群聊「{title}」" if title else label
+            elif is_direct_channel(
+                str(conv_meta.get("type") or "")
+            ) or str(conv_meta.get("type") or "") in {"direct", "dm"}:
+                title = conv_meta.get("title")
+                label = f"私聊「{title}」" if title else label
         return {"id": target_id, "type": mapped_type, "label": label}
 
     async def send_to_channel(

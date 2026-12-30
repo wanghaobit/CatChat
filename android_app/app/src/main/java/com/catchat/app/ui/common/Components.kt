@@ -1,0 +1,826 @@
+package com.catchat.app.ui.common
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.catchat.app.AppContainer
+import com.catchat.app.CatChatApp
+import com.catchat.app.data.remote.ConversationMember
+import com.catchat.app.data.remote.guessMimeType
+import com.catchat.app.data.repo.MediaFileNames
+import com.catchat.app.data.repo.MediaRepository
+import com.catchat.app.ui.theme.OnlineGreen
+import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+// ---------------------------------------------------------------------------
+// Time formatting (pure JVM-testable helpers)
+// ---------------------------------------------------------------------------
+fun formatRelativeTime(epochMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (epochMs <= 0L) return ""
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(epochMs).atZone(zone)
+    val nowDateTime = Instant.ofEpochMilli(nowMs).atZone(zone)
+    val date = dateTime.toLocalDate()
+    val today = nowDateTime.toLocalDate()
+    val hhmm = String.format(Locale.US, "%02d:%02d", dateTime.hour, dateTime.minute)
+    return when {
+        date == today -> hhmm
+        date == today.minusDays(1) -> "昨天 $hhmm"
+        date.year == today.year -> String.format(
+            Locale.US,
+            "%02d-%02d %s",
+            dateTime.monthValue,
+            dateTime.dayOfMonth,
+            hhmm
+        )
+        else -> String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            dateTime.year,
+            dateTime.monthValue,
+            dateTime.dayOfMonth
+        )
+    }
+}
+
+fun formatChatTime(epochMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (epochMs <= 0L) return ""
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(epochMs).atZone(zone)
+    val nowDateTime = Instant.ofEpochMilli(nowMs).atZone(zone)
+    val date = dateTime.toLocalDate()
+    val today = nowDateTime.toLocalDate()
+    val hhmm = String.format(Locale.US, "%02d:%02d", dateTime.hour, dateTime.minute)
+    return when {
+        date == today -> hhmm
+        date == today.minusDays(1) -> "昨天 $hhmm"
+        date.year == today.year -> String.format(
+            Locale.US,
+            "%02d-%02d %s",
+            dateTime.monthValue,
+            dateTime.dayOfMonth,
+            hhmm
+        )
+        else -> String.format(
+            Locale.US,
+            "%04d-%02d-%02d %s",
+            dateTime.year,
+            dateTime.monthValue,
+            dateTime.dayOfMonth,
+            hhmm
+        )
+    }
+}
+
+fun showToast(context: Context, message: String) {
+    Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
+}
+
+/**
+ * Copies a system PhotoPicker `content://` image into `cacheDir/outgoing/`
+ * so the Outbox can keep uploading / retrying after the temporary grant ends.
+ */
+/** Deletes a temporary outgoing image only when it lives under cacheDir/outgoing. */
+fun deleteOutgoingTempFile(context: Context, path: String?): Boolean {
+    if (path.isNullOrBlank()) return false
+    return try {
+        val outgoing = File(context.cacheDir, "outgoing").canonicalFile
+        val file = File(path).canonicalFile
+        if (file.parentFile == outgoing && file.isFile) {
+            file.delete()
+        } else {
+            false
+        }
+    } catch (_: Exception) {
+        false
+    }
+}
+
+fun copyUriToTempImageFile(context: Context, uri: Uri): File? {
+    val resolver = context.contentResolver
+    val mime = runCatching { resolver.getType(uri) }.getOrNull()
+    val extension = when (mime) {
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/gif" -> "gif"
+        else -> "jpg"
+    }
+    val dir = File(context.cacheDir, "outgoing")
+    if (!dir.exists() && !dir.mkdirs()) return null
+    val target = File(dir, "img_${UUID.randomUUID()}.$extension")
+    return try {
+        val input = resolver.openInputStream(uri) ?: return null
+        input.use { source ->
+            target.outputStream().use { sink -> source.copyTo(sink) }
+        }
+        if (target.length() <= 0L) {
+            target.delete()
+            null
+        } else {
+            target
+        }
+    } catch (_: Exception) {
+        runCatching { target.delete() }
+        null
+    }
+}
+
+suspend fun readPickedImagePayload(
+    context: Context,
+    uri: Uri
+): Pair<ByteArray, String>? = withContext(Dispatchers.IO) {
+    val file = copyUriToTempImageFile(context, uri) ?: return@withContext null
+    try {
+        val bytes = runCatching { file.readBytes() }.getOrNull()
+            ?: return@withContext null
+        bytes to file.name
+    } finally {
+        runCatching { file.delete() }
+    }
+}
+
+data class PickedOutgoingFile(
+    val file: File,
+    val displayName: String,
+    val mimeType: String
+)
+
+fun queryDisplayName(context: Context, uri: Uri): String? {
+    val resolver = context.contentResolver
+    return runCatching {
+        resolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (index >= 0) cursor.getString(index) else null
+        }
+    }.getOrNull()
+}
+
+fun copyUriToOutgoingFile(
+    context: Context,
+    uri: Uri,
+    prefix: String = "file"
+): PickedOutgoingFile? {
+    val resolver = context.contentResolver
+    val displayName = queryDisplayName(context, uri)
+        ?.takeIf { it.isNotBlank() }
+        ?: "attachment_${System.currentTimeMillis()}"
+    val mime = runCatching { resolver.getType(uri) }.getOrNull()
+        ?.takeIf { it.isNotBlank() }
+        ?: guessMimeType(displayName)
+    val baseName = MediaFileNames.sanitizeFilename(displayName)
+    val extension = MediaFileNames.extensionOf(baseName)
+    val finalName = if (extension.isNotBlank()) {
+        baseName
+    } else {
+        val ext = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(mime)
+            ?.takeIf { it.isNotBlank() }
+        if (ext != null) "$baseName.$ext" else baseName
+    }
+    val dir = File(context.cacheDir, "outgoing")
+    if (!dir.exists() && !dir.mkdirs()) return null
+    val target = File(dir, "${prefix}_${UUID.randomUUID()}_$finalName")
+    return try {
+        val input = resolver.openInputStream(uri) ?: return null
+        input.use { source ->
+            target.outputStream().use { sink -> source.copyTo(sink) }
+        }
+        if (target.length() <= 0L) {
+            target.delete()
+            null
+        } else {
+            PickedOutgoingFile(
+                file = target,
+                displayName = finalName,
+                mimeType = mime
+            )
+        }
+    } catch (_: Exception) {
+        runCatching { target.delete() }
+        null
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Container / image helpers
+// ---------------------------------------------------------------------------
+@Composable
+fun currentAppContainer(): AppContainer {
+    val context = LocalContext.current
+    return remember(context) {
+        (context.applicationContext as CatChatApp).container
+    }
+}
+
+fun resolveImageModel(container: AppContainer, model: Any?): Any? {
+    return when (model) {
+        null -> null
+        is File -> model
+        is String -> {
+            val trimmed = model.trim()
+            if (trimmed.isEmpty()) {
+                null
+            } else if (
+                trimmed.startsWith("http://") ||
+                trimmed.startsWith("https://") ||
+                trimmed.startsWith("content://")
+            ) {
+                trimmed
+            } else {
+                val file = File(trimmed)
+                if (file.isFile) file else container.prefs.resolveUrl(trimmed)
+            }
+        }
+        else -> model
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Avatars / images / chips
+// ---------------------------------------------------------------------------
+private val AVATAR_COLORS = listOf(
+    Color(0xFF6FB1FC),
+    Color(0xFF7BC8A4),
+    Color(0xFFF7A072),
+    Color(0xFFB39DDB),
+    Color(0xFFF48FB1),
+    Color(0xFF80CBC4),
+    Color(0xFF90A4AE),
+    Color(0xFFFFB74D),
+    Color(0xFF9575CD),
+    Color(0xFF4DB6AC)
+)
+
+private fun avatarColorFor(displayName: String): Color {
+    val normalized = displayName.trim().ifEmpty { "?" }
+    val index = ((normalized.hashCode() % AVATAR_COLORS.size) + AVATAR_COLORS.size) %
+        AVATAR_COLORS.size
+    return AVATAR_COLORS[index]
+}
+
+@Composable
+fun UserAvatar(
+    url: String?,
+    displayName: String,
+    size: Dp = 44.dp,
+    online: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val container = currentAppContainer()
+    val context = LocalContext.current
+    val trimmedUrl = url?.trim().orEmpty()
+    var failed by remember(trimmedUrl) { mutableStateOf(false) }
+    val backgroundColor = remember(displayName) { avatarColorFor(displayName) }
+    val initial = remember(displayName) {
+        displayName.trim().take(1).uppercase(Locale.getDefault()).ifEmpty { "?" }
+    }
+    Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clip(CircleShape)
+                .background(backgroundColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = initial,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = (size.value * 0.42f).sp,
+                maxLines = 1
+            )
+            if (trimmedUrl.isNotEmpty() && !failed) {
+                val model = resolveImageModel(container, trimmedUrl)
+                if (model != null) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(model)
+                            .crossfade(true)
+                            .build(),
+                        imageLoader = container.imageLoader,
+                        contentDescription = displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(CircleShape),
+                        onError = { failed = true }
+                    )
+                }
+            }
+        }
+        if (online) {
+            val dotSize = maxOf(9.dp, size * 0.28f)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(OnlineGreen)
+                    .border(
+                        width = maxOf(1.5.dp, dotSize * 0.14f),
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = CircleShape
+                    )
+            )
+        }
+    }
+}
+
+@Composable
+fun GroupAvatar(
+    members: List<ConversationMember>,
+    title: String,
+    size: Dp = 48.dp,
+    modifier: Modifier = Modifier
+) {
+    val shown = members.take(4)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        if (shown.isEmpty()) {
+            Text(
+                text = title.trim().take(1).ifEmpty { "群" },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = (size.value * 0.4f).sp
+            )
+        } else if (shown.size == 1) {
+            val only = shown.first()
+            UserAvatar(
+                url = only.profile.avatarUrl,
+                displayName = only.profile.displayName.ifBlank { title },
+                size = size
+            )
+        } else {
+            val cellSize = size / 2
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GroupAvatarCell(shown.getOrNull(0), cellSize, title)
+                    GroupAvatarCell(shown.getOrNull(1), cellSize, title)
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    GroupAvatarCell(shown.getOrNull(2), cellSize, title)
+                    GroupAvatarCell(shown.getOrNull(3), cellSize, title)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.GroupAvatarCell(
+    member: ConversationMember?,
+    cellSize: Dp,
+    fallbackTitle: String
+) {
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight(),
+        contentAlignment = Alignment.Center
+    ) {
+        if (member != null) {
+            UserAvatar(
+                url = member.profile.avatarUrl,
+                displayName = member.profile.displayName.ifBlank { fallbackTitle },
+                size = cellSize
+            )
+        }
+    }
+}
+
+@Composable
+fun AuthImage(
+    model: Any?,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+    shape: Shape = RoundedCornerShape(8.dp),
+    onClick: (() -> Unit)? = null
+) {
+    val container = currentAppContainer()
+    val context = LocalContext.current
+    val resolved = remember(model, container.prefs.serverUrl) {
+        resolveImageModel(container, model)
+    }
+    var failed by remember(resolved) { mutableStateOf(false) }
+    val clickModifier = if (onClick != null) Modifier.clickable { onClick() } else Modifier
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .then(clickModifier)
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
+        if (resolved != null && !failed) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(resolved)
+                    .crossfade(true)
+                    .build(),
+                imageLoader = container.imageLoader,
+                contentDescription = contentDescription,
+                contentScale = contentScale,
+                modifier = Modifier.fillMaxSize(),
+                onError = { failed = true }
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.Image,
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(28.dp)
+            )
+        }
+    }
+}
+
+@Composable
+fun TagChip(
+    text: String,
+    modifier: Modifier = Modifier,
+    selected: Boolean = false,
+    onClick: (() -> Unit)? = null
+) {
+    val containerColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
+    }
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = containerColor,
+        modifier = modifier
+    ) {
+        Box(
+            modifier = Modifier
+                .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                color = contentColor,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+fun CompactInputField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    placeholder: String? = null,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else 4,
+    enabled: Boolean = true,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    textStyle: TextStyle? = null
+) {
+    var focused by remember { mutableStateOf(false) }
+    val resolvedTextStyle = (
+        textStyle ?: MaterialTheme.typography.bodyMedium
+    ).copy(color = MaterialTheme.colorScheme.onSurface)
+    val borderColor = if (focused) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
+    val safeMinLines = minLines.coerceAtLeast(1)
+    val safeMaxLines = maxLines.coerceAtLeast(safeMinLines)
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 40.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (leadingIcon != null) {
+                leadingIcon()
+                Spacer(Modifier.width(6.dp))
+            }
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty() && !placeholder.isNullOrEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = resolvedTextStyle.copy(
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        maxLines = 1
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused },
+                    enabled = enabled,
+                    textStyle = resolvedTextStyle,
+                    keyboardOptions = keyboardOptions,
+                    keyboardActions = keyboardActions,
+                    singleLine = singleLine,
+                    minLines = if (singleLine) 1 else safeMinLines,
+                    maxLines = if (singleLine) 1 else safeMaxLines,
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
+                )
+            }
+            if (trailingIcon != null) {
+                Spacer(Modifier.width(6.dp))
+                trailingIcon()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fullscreen image viewer with pinch zoom / pan + save to gallery
+// ---------------------------------------------------------------------------
+@Composable
+fun FullscreenImageViewerDialog(
+    imageUrlOrLocalPath: String,
+    filename: String?,
+    mediaRepository: MediaRepository,
+    onDismiss: () -> Unit,
+    onLocate: (() -> Unit)? = null
+) {
+    val container = currentAppContainer()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val resolved = remember(imageUrlOrLocalPath, container.prefs.serverUrl) {
+        resolveImageModel(container, imageUrlOrLocalPath)
+    }
+    var scale by remember(imageUrlOrLocalPath) { mutableStateOf(1f) }
+    var offset by remember(imageUrlOrLocalPath) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var saving by remember { mutableStateOf(false) }
+    var failed by remember(resolved) { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .onSizeChanged { containerSize = it }
+                .pointerInput(imageUrlOrLocalPath) {
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        val newScale = (scale * zoom).coerceIn(1f, 5f)
+                        scale = newScale
+                        if (newScale <= 1f) {
+                            offset = Offset.Zero
+                        } else {
+                            val maxX = (containerSize.width * (newScale - 1f)) / 2f
+                            val maxY = (containerSize.height * (newScale - 1f)) / 2f
+                            offset = Offset(
+                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
+                                y = (offset.y + pan.y).coerceIn(-maxY, maxY)
+                            )
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (resolved != null && !failed) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(resolved)
+                        .crossfade(true)
+                        .build(),
+                    imageLoader = container.imageLoader,
+                    contentDescription = filename ?: "查看图片",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                    onError = { failed = true }
+                )
+            } else {
+                Text(
+                    text = if (failed) "图片加载失败" else "暂无图片",
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            }
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "关闭",
+                    tint = Color.White
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 28.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (onLocate != null) {
+                    Button(
+                        onClick = onLocate
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("定位到聊天")
+                    }
+                }
+                Button(
+                    onClick = {
+                        if (saving) return@Button
+                        saving = true
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                mediaRepository.saveImageToGallery(
+                                    imageUrlOrLocalPath,
+                                    filename
+                                )
+                            }
+                            saving = false
+                            if (saved != null) {
+                                showToast(
+                                    context,
+                                    "已保存到相册 Pictures/CatChat"
+                                )
+                            } else {
+                                showToast(context, "保存失败，请稍后重试")
+                            }
+                        }
+                    },
+                    enabled = !saving
+                ) {
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存中…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存到相册")
+                    }
+                }
+            }
+
+            Text(
+                text = "双指缩放 · 拖动查看",
+                color = Color.White.copy(alpha = 0.6f),
+                style = MaterialTheme.typography.labelSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 80.dp)
+            )
+        }
+    }
+}

@@ -1,11 +1,11 @@
 runtime:
-  control_host: "${CLAWCHAT_RUNTIME_HOST:-127.0.0.1}"
-  control_port: "${CLAWCHAT_RUNTIME_PORT:-8788}"
-  chat_server_url: "${CLAWCHAT_SERVER_URL:-http://127.0.0.1:8787}"
+  control_host: "${CATCHAT_RUNTIME_HOST:-127.0.0.1}"
+  control_port: "${CATCHAT_RUNTIME_PORT:-8788}"
+  chat_server_url: "${CATCHAT_SERVER_URL:-http://127.0.0.1:8787}"
   bots_dir: "./bots"
 
 # 全局时区：留空时回退系统本地时区；单 Bot 也可在下方用 timezone 覆盖。
-timezone: "${CLAWCHAT_TIMEZONE:-Asia/Shanghai}"
+timezone: "${CATCHAT_TIMEZONE:-Asia/Shanghai}"
 
 # 多提供商池（按名称引用；单 Bot 可用 llm.provider 切换）。
 providers:
@@ -19,7 +19,7 @@ providers:
   #   default_model: "qwen2.5:14b"
 
 defaults:
-  timezone: "${CLAWCHAT_TIMEZONE:-Asia/Shanghai}"
+  timezone: "${CATCHAT_TIMEZONE:-Asia/Shanghai}"
   llm:
     provider: "deepseek"
     base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"

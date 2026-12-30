@@ -1,4 +1,4 @@
-"""Standard channel adapter contract shared by CLI, ClawChat and future QQ."""
+"""Standard channel adapter contract shared by CLI, CatChat and future QQ."""
 
 from __future__ import annotations
 
@@ -8,6 +8,26 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+CHANNEL_DIRECT = "catchat_direct"
+CHANNEL_GROUP = "catchat_group"
+DIRECT_CHANNEL_TYPES = frozenset({"catchat_direct", "clawchat_direct"})
+GROUP_CHANNEL_TYPES = frozenset({"catchat_group", "clawchat_group"})
+# Historical SQLite events used ``clawchat_dm`` before v2.3.
+_LEGACY_DIRECT_DM = "clawchat_dm"
+_ALL_DIRECT_CHANNEL_TYPES = DIRECT_CHANNEL_TYPES | {_LEGACY_DIRECT_DM}
+
+
+def is_direct_channel(channel_type: Any) -> bool:
+    return str(channel_type or "").strip().lower() in _ALL_DIRECT_CHANNEL_TYPES
+
+
+def is_group_channel(channel_type: Any) -> bool:
+    return str(channel_type or "").strip().lower() in GROUP_CHANNEL_TYPES
+
+
+def is_chat_channel(channel_type: Any) -> bool:
+    return is_direct_channel(channel_type) or is_group_channel(channel_type)
+
 
 class InboundEnvelope(BaseModel):
     """Normalised inbound event delivered to :meth:`BotActor.ingest_event`."""
@@ -15,7 +35,14 @@ class InboundEnvelope(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     channel_type: Literal[
-        "cli", "clawchat_dm", "clawchat_group", "feed", "onebot"
+        "cli",
+        "catchat_direct",
+        "catchat_group",
+        "clawchat_dm",
+        "clawchat_direct",
+        "clawchat_group",
+        "feed",
+        "onebot",
     ] = "cli"
     channel_id: str = ""
     channel_label: str = ""
@@ -241,4 +268,15 @@ class CLIChannelAdapter(ChannelAdapter):
         }
 
 
-__all__ = ["CLIChannelAdapter", "ChannelAdapter", "InboundEnvelope"]
+__all__ = [
+    "CHANNEL_DIRECT",
+    "CHANNEL_GROUP",
+    "DIRECT_CHANNEL_TYPES",
+    "GROUP_CHANNEL_TYPES",
+    "CLIChannelAdapter",
+    "ChannelAdapter",
+    "InboundEnvelope",
+    "is_chat_channel",
+    "is_direct_channel",
+    "is_group_channel",
+]

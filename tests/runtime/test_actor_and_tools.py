@@ -8,7 +8,7 @@ from typing import Any
 from agent_runtime.actor import BotActor
 from agent_runtime.bot_workspace import BotWorkspace
 from agent_runtime.channels.base import ChannelAdapter, InboundEnvelope
-from agent_runtime.channels.clawchat_adapter import ClawChatAdapter
+from agent_runtime.channels.catchat_adapter import CatChatAdapter
 from agent_runtime.config import BotConfig, SkillsPolicyConfig
 from agent_runtime.llm_client import LLMResponse, LLMToolCall, LLMUsage
 from agent_runtime.session_store import SessionStore
@@ -1133,7 +1133,7 @@ async def test_message_deleted_purges_context_and_never_triggers_reply(
 
     llm = CountingLLM()
     actor, adapter, store = _make_actor(tmp_path, llm)
-    publisher = ClawChatAdapter(
+    publisher = CatChatAdapter(
         bot_config=actor.bot_config,
         chat_server_url="http://unused.invalid",
         actor=actor,

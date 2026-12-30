@@ -14,7 +14,7 @@ from agent_runtime import runtime_overrides
 from agent_runtime.actor import BotActor
 from agent_runtime.bot_workspace import BotWorkspace
 from agent_runtime.channels.base import CLIChannelAdapter
-from agent_runtime.channels.clawchat_adapter import ClawChatAdapter
+from agent_runtime.channels.catchat_adapter import CatChatAdapter
 from agent_runtime.channels.cli_client import (
     STANDALONE_MODE,
     run_cli_session,
@@ -1133,7 +1133,7 @@ async def test_adapter_profile_seed_bot_updated_and_send_file(
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ) as client:
-            adapter = ClawChatAdapter(
+            adapter = CatChatAdapter(
                 bot_config=bot,
                 chat_server_url="http://gateway.test",
                 actor=actor,

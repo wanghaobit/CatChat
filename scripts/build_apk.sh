@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ClawChat v2 本机原生构建：JDK 21 + Android SDK，运行单测、打包 Debug APK 并验签
+# CatChat v2 本机原生构建：JDK 21 + Android SDK，运行单测、打包 Debug APK 并验签
 set -euo pipefail
 shopt -s nullglob
 
@@ -94,14 +94,20 @@ echo "[build_apk] ANDROID_HOME=$ANDROID_HOME"
 # ---------------------------------------------------------------------------
 # 3. 读取默认服务器地址（若 .env 或环境配置了公网穿透地址）并构建 Debug APK
 # ---------------------------------------------------------------------------
-DEFAULT_SERVER_URL="${CLAWCHAT_PUBLIC_URL:-}"
+DEFAULT_SERVER_URL="${CATCHAT_PUBLIC_URL:-${CLAWCHAT_PUBLIC_URL:-}}"
 if [[ -z "$DEFAULT_SERVER_URL" && -f "$ROOT_DIR/.env" ]]; then
-  env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+  env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+  if [[ -z "$env_public_url" ]]; then
+    env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+  fi
   env_public_url="$(printf '%s' "$env_public_url" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
   if [[ -n "$env_public_url" ]]; then
     DEFAULT_SERVER_URL="$env_public_url"
   else
-    env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    if [[ -z "$env_ngrok_domain" ]]; then
+      env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    fi
     env_ngrok_domain="$(printf '%s' "$env_ngrok_domain" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
     if [[ -n "$env_ngrok_domain" ]]; then
       if [[ "$env_ngrok_domain" == http://* || "$env_ngrok_domain" == https://* ]]; then
@@ -116,7 +122,7 @@ fi
 GRADLE_EXTRA_ARGS=()
 if [[ -n "$DEFAULT_SERVER_URL" ]]; then
   echo "[build_apk] 预置默认服务器地址：$DEFAULT_SERVER_URL"
-  GRADLE_EXTRA_ARGS+=("-Pclawchat.defaultServerUrl=$DEFAULT_SERVER_URL")
+  GRADLE_EXTRA_ARGS+=("-Pcatchat.defaultServerUrl=$DEFAULT_SERVER_URL")
 fi
 
 echo "[build_apk] 运行 ./gradlew testDebugUnitTest assembleDebug --console=plain ${GRADLE_EXTRA_ARGS[*]} $*"

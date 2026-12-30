@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .channels.base import is_group_channel
 from .llm_client import LLMResponse
 from .prompt_builder import format_event_line
 
@@ -378,7 +379,7 @@ class GroupTriageEngine:
         batch_events: Any,
         social_context: Any,
     ) -> bool:
-        if channel_type not in {"clawchat_group", "onebot"}:
+        if not is_group_channel(channel_type) and channel_type != "onebot":
             return False
         trigger_from_bot, bots_since, drive, content = (
             self._context_flags(batch_events, social_context)

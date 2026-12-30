@@ -1,0 +1,955 @@
+package com.catchat.app.data.repo
+
+import com.catchat.app.data.local.BotEntity
+import com.catchat.app.data.local.ChatDao
+import com.catchat.app.data.local.ConversationEntity
+import com.catchat.app.data.local.MessageEntity
+import com.catchat.app.data.local.UserEntity
+import com.catchat.app.data.remote.ApiClient
+import com.catchat.app.data.remote.AppJson
+import com.catchat.app.data.remote.Attachment
+import com.catchat.app.data.remote.BotProfile
+import com.catchat.app.data.remote.ConnectionState
+import com.catchat.app.data.remote.Conversation
+import com.catchat.app.data.remote.ConversationMember
+import com.catchat.app.data.remote.ConversationSettings
+import com.catchat.app.data.remote.CreateConversationRequest
+import com.catchat.app.data.remote.Message
+import com.catchat.app.data.remote.SendMessageRequest
+import com.catchat.app.data.remote.SessionPrefs
+import com.catchat.app.data.remote.UserProfile
+import com.catchat.app.data.remote.WsEvent
+import com.catchat.app.data.remote.guessMimeType
+import com.catchat.app.data.remote.RealtimeClient
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+
+data class TypingActor(
+    val actorType: String,
+    val actorId: String,
+    val displayName: String
+)
+
+fun shouldUpdateDirectTitleOnProfileEvent(
+    senderType: String,
+    profileId: String,
+    currentUserId: String?
+): Boolean = !(
+    senderType == "user" &&
+        !currentUserId.isNullOrBlank() &&
+        profileId == currentUserId
+)
+
+class ChatRepository(
+    private val chatDao: ChatDao,
+    private val apiClient: ApiClient,
+    private val prefs: SessionPrefs,
+    private val realtimeClient: RealtimeClient,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val cacheDir: File? = null,
+    private val notificationDispatcher: ((MessageEntity, String?) -> Unit)? = null,
+    private val isAppInForeground: () -> Boolean = { true }
+) {
+    companion object {
+        fun shouldUpdateDirectTitleOnProfileEvent(
+            senderType: String,
+            profileId: String,
+            currentUserId: String?
+        ): Boolean = !(
+            senderType == "user" &&
+                !currentUserId.isNullOrBlank() &&
+                profileId == currentUserId
+        )
+
+        /** Pure preview policy for conversation-list `lastMessage` sync. */
+        fun previewMessage(message: Message): String {
+            if (message.deleted) return "[消息已撤回]"
+            if (message.type == "file") return "[文件]"
+            if (message.type == "audio") return "[语音]"
+            val text = message.text?.trim().orEmpty()
+            return when {
+                text.isNotEmpty() -> text
+                message.type == "image" -> "[图片]"
+                else -> ""
+            }
+        }
+    }
+
+    val conversations: Flow<List<ConversationEntity>> =
+        chatDao.observeConversations()
+
+    val bots: Flow<List<BotEntity>> = chatDao.observeBots()
+
+    val users: Flow<List<UserEntity>> = chatDao.observeUsers()
+
+    private val _typingActors = MutableStateFlow<Map<String, List<TypingActor>>>(emptyMap())
+    val typingActors: StateFlow<Map<String, List<TypingActor>>> =
+        _typingActors.asStateFlow()
+
+    private val activeConversations = mutableSetOf<String>()
+    private var started = false
+
+    fun observeConversation(conversationId: String): Flow<ConversationEntity?> =
+        chatDao.observeConversation(conversationId)
+
+    fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
+        chatDao.observeMessages(conversationId)
+
+    fun observeMessagesByType(
+        conversationId: String,
+        messageType: String
+    ): Flow<List<MessageEntity>> =
+        chatDao.observeMessagesByType(conversationId, messageType)
+
+    fun start() {
+        if (started) return
+        started = true
+        scope.launch {
+            realtimeClient.events.collect { event -> handleRealtimeEvent(event) }
+        }
+        scope.launch {
+            realtimeClient.reconnectEvents.collect { syncOnReconnect() }
+        }
+    }
+
+    fun markConversationOpen(conversationId: String) {
+        activeConversations.add(conversationId)
+        scope.launch { chatDao.clearUnread(conversationId) }
+    }
+
+    fun markConversationClosed(conversationId: String) {
+        activeConversations.remove(conversationId)
+    }
+
+    fun setActiveConversation(conversationId: String?) {
+        if (conversationId != null) {
+            markConversationOpen(conversationId)
+        }
+    }
+
+    fun clearTyping(conversationId: String) {
+        val updated = _typingActors.value.toMutableMap()
+        updated.remove(conversationId)
+        _typingActors.value = updated
+    }
+
+    /** Clears account-scoped in-memory state when logging out or switching accounts. */
+    fun resetInMemoryState() {
+        activeConversations.clear()
+        _typingActors.value = emptyMap()
+    }
+
+    suspend fun pendingOutgoingMediaPaths(): Set<String> =
+        chatDao.getPendingLocalMediaPaths().toSet()
+
+    // ------------------------------------------------------------------
+    // Realtime event ingestion
+    // ------------------------------------------------------------------
+    private suspend fun handleRealtimeEvent(event: WsEvent) {
+        when (event.type) {
+            "message.created" -> event.message?.let { mergeIncomingMessage(it, true) }
+            "message.deleted" -> {
+                val messageId = event.messageId
+                if (!messageId.isNullOrBlank()) {
+                    val existing = chatDao.findByServerId(messageId)
+                        ?: chatDao.getMessage(messageId)
+                    chatDao.markDeletedOnServer(messageId)
+                    val conversationId = event.conversationId
+                        ?.takeIf { it.isNotBlank() }
+                        ?: existing?.conversationId
+                    if (!conversationId.isNullOrBlank()) {
+                        refreshConversationPreview(conversationId)
+                    }
+                }
+            }
+            "conversation.updated" -> event.conversation?.let { upsertConversationDto(it) }
+            "typing.status" -> handleTypingEvent(event)
+            "bot.presence" -> {
+                val botId = event.botId ?: return
+                chatDao.updateBotOnline(botId, event.online ?: false)
+            }
+            "bot.updated" -> event.bot?.let { handleBotUpdated(it) }
+            "user.updated" -> event.user?.let { handleUserUpdated(it) }
+            "message.updated" -> event.message?.let { mergeIncomingMessage(it, true) }
+        }
+    }
+
+    private suspend fun handleBotUpdated(bot: BotProfile) {
+        if (bot.id.isBlank()) return
+        chatDao.upsertBot(botToEntity(bot))
+        updateProfilesInCachedViews(
+            senderType = "bot",
+            profileId = bot.id,
+            displayName = bot.displayName,
+            bio = bot.bio,
+            avatarUrl = bot.avatarUrl,
+            online = bot.online
+        )
+    }
+
+    private suspend fun handleUserUpdated(user: UserProfile) {
+        if (user.id.isBlank()) return
+        chatDao.upsertUser(userToEntity(user))
+        if (prefs.currentUser()?.id == user.id) {
+            prefs.saveUser(user)
+        }
+        updateProfilesInCachedViews(
+            senderType = "user",
+            profileId = user.id,
+            displayName = user.displayName,
+            bio = user.bio,
+            avatarUrl = user.avatarUrl,
+            online = user.online
+        )
+    }
+
+    private suspend fun updateProfilesInCachedViews(
+        senderType: String,
+        profileId: String,
+        displayName: String,
+        bio: String,
+        avatarUrl: String?,
+        online: Boolean
+    ) {
+        chatDao.updateMessageSender(
+            senderType = senderType,
+            senderId = profileId,
+            displayName = displayName,
+            avatarUrl = avatarUrl
+        )
+        val updateDirectTitle = shouldUpdateDirectTitleOnProfileEvent(
+            senderType = senderType,
+            profileId = profileId,
+            currentUserId = currentUser()?.id
+        )
+        val conversations = runCatching { chatDao.getAllConversations() }
+            .getOrDefault(emptyList())
+        for (conversation in conversations) {
+            if (conversation.type != "direct") continue
+            val members = runCatching {
+                AppJson.decodeFromString<List<ConversationMember>>(
+                    conversation.membersJson
+                )
+            }.getOrDefault(emptyList())
+            if (members.isEmpty()) continue
+            var matched = false
+            val updatedMembers = members.map { member ->
+                if (
+                    member.type == senderType &&
+                    member.profile.id == profileId
+                ) {
+                    matched = true
+                    member.copy(
+                        profile = member.profile.copy(
+                            displayName = displayName.ifBlank {
+                                member.profile.displayName
+                            },
+                            bio = bio,
+                            avatarUrl = avatarUrl,
+                            online = online
+                        )
+                    )
+                } else {
+                    member
+                }
+            }
+            if (!matched) continue
+            val updatedTitle = if (updateDirectTitle) {
+                displayName.takeIf { it.isNotBlank() }
+                    ?: conversation.title
+            } else {
+                conversation.title
+            }
+            chatDao.upsertConversation(
+                conversation.copy(
+                    title = updatedTitle,
+                    membersJson = AppJson.encodeToString(updatedMembers)
+                )
+            )
+        }
+    }
+
+    private fun handleTypingEvent(event: WsEvent) {
+        val conversationId = event.conversationId ?: return
+        val actor = TypingActor(
+            actorType = event.actorType ?: "user",
+            actorId = event.actorId ?: "",
+            displayName = event.displayName ?: ""
+        )
+        val isTyping = event.isTyping ?: false
+        val updated = _typingActors.value.toMutableMap()
+        val list = (updated[conversationId] ?: emptyList())
+            .filterNot { it.actorType == actor.actorType && it.actorId == actor.actorId }
+            .toMutableList()
+        if (isTyping) list.add(actor)
+        if (list.isEmpty()) updated.remove(conversationId) else updated[conversationId] = list
+        _typingActors.value = updated
+    }
+
+    // ------------------------------------------------------------------
+    // DTO <-> Entity conversion / merge
+    // ------------------------------------------------------------------
+    private fun conversationToEntity(
+        conversation: Conversation,
+        existing: ConversationEntity?
+    ): ConversationEntity {
+        val preview = conversation.lastMessage?.let { previewMessage(it) }
+        return ConversationEntity(
+            id = conversation.id,
+            type = conversation.type,
+            title = conversation.title,
+            avatarUrl = conversation.avatarUrl,
+            unreadCount = existing?.unreadCount ?: 0,
+            isPinned = existing?.isPinned ?: false,
+            lastMessagePreview = preview ?: existing?.lastMessagePreview,
+            lastMessageAt = conversation.lastMessage?.createdAt ?: existing?.lastMessageAt,
+            membersJson = AppJson.encodeToString(conversation.members),
+            settingsJson = AppJson.encodeToString(conversation.settings),
+            updatedAt = conversation.updatedAt
+        )
+    }
+
+    private fun messageToEntity(message: Message): MessageEntity {
+        val attachmentJson = message.attachment?.let {
+            AppJson.encodeToString(Attachment.serializer(), it)
+        }
+        return MessageEntity(
+            id = message.id.ifBlank { message.clientNonce ?: "" },
+            serverId = message.id.takeIf { it.isNotBlank() },
+            conversationId = message.conversationId,
+            senderType = message.senderType,
+            senderId = message.sender.id,
+            senderName = message.sender.displayName,
+            senderAvatarUrl = message.sender.avatarUrl,
+            messageType = message.type,
+            text = message.text,
+            attachmentJson = attachmentJson,
+            localMediaPath = null,
+            replyToId = message.replyToId,
+            mentionedBotIdsJson = AppJson.encodeToString(message.mentionedBotIds),
+            clientNonce = message.clientNonce,
+            sendStatus = OutboxState.SENT,
+            hiddenLocally = false,
+            deletedOnServer = message.deleted,
+            createdAt = message.createdAt
+        )
+    }
+
+    private fun previewTextForMessage(message: MessageEntity?): String? {
+        if (message == null) return null
+        if (message.deletedOnServer) return "[消息已撤回]"
+        val preview = OutboxState.previewText(message)
+        if (preview.isNotBlank()) return preview
+        return when (message.messageType) {
+            "image" -> "[图片]"
+            "audio" -> "[语音]"
+            "file" -> "[文件]"
+            else -> null
+        }
+    }
+
+    private suspend fun refreshConversationPreview(conversationId: String) {
+        val latest = chatDao.getLatestVisibleMessage(conversationId)
+        chatDao.updateConversationPreviewText(conversationId, previewTextForMessage(latest))
+    }
+
+    private fun botToEntity(bot: BotProfile): BotEntity = BotEntity(
+        id = bot.id,
+        accountId = bot.accountId,
+        displayName = bot.displayName,
+        bio = bot.bio,
+        enabled = bot.enabled,
+        online = bot.online,
+        avatarUrl = bot.avatarUrl
+    )
+
+    private fun userToEntity(user: UserProfile): UserEntity = UserEntity(
+        id = user.id,
+        username = user.username.orEmpty(),
+        displayName = user.displayName,
+        bio = user.bio,
+        role = user.role,
+        online = user.online,
+        avatarUrl = user.avatarUrl
+    )
+
+    suspend fun upsertConversationDto(conversation: Conversation) {
+        val existing = chatDao.getConversation(conversation.id)
+        chatDao.upsertConversation(conversationToEntity(conversation, existing))
+        conversation.lastMessage?.let {
+            mergeIncomingMessage(it, incrementUnreadIfNew = false)
+        }
+    }
+
+    suspend fun mergeIncomingMessage(
+        message: Message,
+        incrementUnreadIfNew: Boolean = true
+    ) {
+        val incoming = messageToEntity(message)
+        val existingByNonce = message.clientNonce?.let { chatDao.findByClientNonce(it) }
+        val existingByServer = chatDao.findByServerId(message.id)
+        val existing = existingByNonce ?: existingByServer
+        val merged = if (existing != null) {
+            existing.copy(
+                serverId = message.id.takeIf { it.isNotBlank() } ?: existing.serverId,
+                senderType = incoming.senderType,
+                senderId = incoming.senderId,
+                senderName = incoming.senderName,
+                senderAvatarUrl = incoming.senderAvatarUrl,
+                messageType = incoming.messageType,
+                text = incoming.text,
+                attachmentJson = incoming.attachmentJson ?: existing.attachmentJson,
+                replyToId = incoming.replyToId,
+                mentionedBotIdsJson = incoming.mentionedBotIdsJson,
+                clientNonce = existing.clientNonce ?: incoming.clientNonce,
+                sendStatus = OutboxState.SENT,
+                hiddenLocally = existing.hiddenLocally,
+                deletedOnServer = incoming.deletedOnServer,
+                createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
+                localMediaPath = existing.localMediaPath
+            )
+        } else {
+            incoming
+        }
+        chatDao.upsertMessage(merged)
+        val conversation = chatDao.getConversation(merged.conversationId)
+        if (conversation != null) {
+            if (
+                UnreadPolicy.shouldIncrementUnread(
+                    existing = existing,
+                    merged = merged,
+                    currentUserId = currentUser()?.id,
+                    conversationIsActive = merged.conversationId in activeConversations,
+                    incrementUnreadIfNew = incrementUnreadIfNew
+                )
+            ) {
+                chatDao.incrementUnread(merged.conversationId, 1)
+            }
+            chatDao.updateConversationPreview(
+                merged.conversationId,
+                previewTextForMessage(merged) ?: "",
+                merged.createdAt
+            )
+        }
+        if (existing == null && incrementUnreadIfNew && !merged.deletedOnServer) {
+            val me = currentUser()
+            val fromOther = !(
+                merged.senderType == "user" &&
+                    !me?.id.isNullOrBlank() &&
+                    merged.senderId == me?.id
+            )
+            if (
+                fromOther &&
+                prefs.notificationsEnabled &&
+                (
+                    !isAppInForeground() ||
+                        merged.conversationId !in activeConversations
+                )
+            ) {
+                notificationDispatcher?.invoke(
+                    merged,
+                    notificationTitleFor(conversation, merged)
+                )
+            }
+        }
+    }
+
+    private fun notificationTitleFor(
+        conversation: ConversationEntity?,
+        message: MessageEntity
+    ): String? {
+        if (conversation == null) return null
+        if (conversation.type == "group") {
+            return conversation.title?.takeIf { it.isNotBlank() }
+        }
+        val members = runCatching {
+            AppJson.decodeFromString<List<ConversationMember>>(
+                conversation.membersJson
+            )
+        }.getOrDefault(emptyList())
+        val currentUserId = currentUser()?.id
+        val other = members.firstOrNull {
+            !(it.type == "user" && it.profile.id == currentUserId)
+        } ?: members.firstOrNull()
+        return other?.profile?.displayName?.takeIf { it.isNotBlank() }
+            ?: conversation.title?.takeIf { it.isNotBlank() }
+            ?: message.senderName.takeIf { it.isNotBlank() }
+    }
+
+    // ------------------------------------------------------------------
+    // Sync / reconnect catch-up
+    // ------------------------------------------------------------------
+    suspend fun refreshConversations() {
+        val list = apiClient.getConversations()
+        for (conversation in list) {
+            upsertConversationDto(conversation)
+        }
+    }
+
+    suspend fun setConversationPinned(conversationId: String, pinned: Boolean) {
+        chatDao.setPinned(conversationId, pinned)
+    }
+
+    suspend fun markConversationRead(conversationId: String) {
+        chatDao.clearUnread(conversationId)
+    }
+
+    suspend fun removeConversationLocally(conversationId: String) {
+        activeConversations.remove(conversationId)
+        chatDao.deleteMessagesForConversation(conversationId)
+        chatDao.deleteConversation(conversationId)
+    }
+
+    /** Idempotent direct conversation creation via POST /api/conversations. */
+    suspend fun openDirectConversation(userId: String?, botId: String?): Conversation {
+        val conversation = apiClient.createConversation(
+            CreateConversationRequest(
+                type = "direct",
+                userIds = userId?.takeIf { it.isNotBlank() }?.let { listOf(it) },
+                botIds = botId?.takeIf { it.isNotBlank() }?.let { listOf(it) } ?: emptyList()
+            )
+        )
+        upsertConversationDto(conversation)
+        return conversation
+    }
+
+    suspend fun createGroupConversation(
+        title: String,
+        userIds: List<String>,
+        botIds: List<String>
+    ): Conversation {
+        val conversation = apiClient.createConversation(
+            CreateConversationRequest(
+                type = "group",
+                title = title,
+                userIds = userIds.takeIf { it.isNotEmpty() },
+                botIds = botIds
+            )
+        )
+        upsertConversationDto(conversation)
+        return conversation
+    }
+
+    suspend fun updateBotAvatar(botId: String, avatarUploadId: String): BotProfile {
+        val bot = apiClient.updateBotAvatar(botId, avatarUploadId)
+        chatDao.upsertBot(botToEntity(bot))
+        return bot
+    }
+
+    suspend fun persistConversationSettings(
+        conversationId: String,
+        settings: ConversationSettings
+    ) {
+        val existing = chatDao.getConversation(conversationId) ?: return
+        chatDao.upsertConversation(
+            existing.copy(
+                settingsJson = AppJson.encodeToString(
+                    ConversationSettings.serializer(),
+                    settings
+                )
+            )
+        )
+    }
+
+    suspend fun refreshBotsAndUsers() {
+        runCatching {
+            apiClient.getBots().forEach { chatDao.upsertBot(botToEntity(it)) }
+        }
+        runCatching {
+            apiClient.getUsers().forEach { chatDao.upsertUser(userToEntity(it)) }
+        }
+    }
+
+    suspend fun fetchNewMessages(
+        conversationId: String,
+        limit: Int = 200,
+        incrementUnreadIfNew: Boolean = true
+    ) {
+        val cursor = chatDao.getMaxMessageCursor(conversationId)
+        val response = apiClient.getMessages(
+            conversationId = conversationId,
+            after = cursor?.createdAt,
+            afterId = cursor?.id,
+            limit = limit
+        )
+        for (message in response.messages) {
+            mergeIncomingMessage(message, incrementUnreadIfNew)
+        }
+    }
+
+    suspend fun syncAll() {
+        runCatching { refreshConversations() }
+        runCatching { refreshBotsAndUsers() }
+        for (conversation in chatDao.getAllConversations()) {
+            runCatching {
+                fetchNewMessages(conversation.id, incrementUnreadIfNew = false)
+            }
+        }
+    }
+
+    private suspend fun syncOnReconnect() {
+        runCatching { refreshConversations() }
+        for (conversationId in activeConversations.toList()) {
+            runCatching {
+                fetchNewMessages(conversationId, incrementUnreadIfNew = false)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Outbox optimistic send / retry / recall
+    // ------------------------------------------------------------------
+    private fun currentUser(): UserProfile? = prefs.currentUser()
+
+    private fun parseMentionedBotIds(json: String): List<String> =
+        runCatching { AppJson.decodeFromString<List<String>>(json) }.getOrDefault(emptyList())
+
+    suspend fun sendTextMessage(
+        conversationId: String,
+        text: String,
+        replyToId: String? = null,
+        mentionedBotIds: List<String> = emptyList()
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "text",
+            text = text,
+            attachmentJson = null,
+            localMediaPath = null,
+            replyToId = replyToId,
+            mentionedBotIdsJson = AppJson.encodeToString(mentionedBotIds),
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, text, now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
+    suspend fun sendImageMessage(
+        conversationId: String,
+        localMediaPath: String,
+        text: String? = null,
+        replyToId: String? = null,
+        mentionedBotIds: List<String> = emptyList()
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "image",
+            text = text,
+            attachmentJson = null,
+            localMediaPath = localMediaPath,
+            replyToId = replyToId,
+            mentionedBotIdsJson = AppJson.encodeToString(mentionedBotIds),
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, "[图片]", now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
+    suspend fun sendFileMessage(
+        conversationId: String,
+        tempFile: File,
+        fileName: String,
+        mimeType: String
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val safeName = fileName.ifBlank { tempFile.name }
+        val safeMime = mimeType.ifBlank { guessMimeType(safeName) }
+        val attachment = Attachment(
+            id = "",
+            kind = "file",
+            filename = safeName,
+            mimeType = safeMime,
+            sizeBytes = tempFile.length(),
+            url = ""
+        )
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "file",
+            text = null,
+            attachmentJson = AppJson.encodeToString(
+                Attachment.serializer(),
+                attachment
+            ),
+            localMediaPath = tempFile.absolutePath,
+            replyToId = null,
+            mentionedBotIdsJson = "[]",
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, "[文件]", now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
+    suspend fun sendAudioMessage(
+        conversationId: String,
+        tempFile: File,
+        durationMs: Long
+    ): String {
+        val user = currentUser()
+        val nonce = OutboxState.newClientNonce()
+        val now = System.currentTimeMillis()
+        val attachment = Attachment(
+            id = "",
+            kind = "audio",
+            filename = tempFile.name,
+            mimeType = guessMimeType(tempFile.name).takeIf {
+                it.startsWith("audio/")
+            } ?: "audio/mp4",
+            sizeBytes = tempFile.length(),
+            url = ""
+        )
+        val entity = MessageEntity(
+            id = nonce,
+            serverId = null,
+            conversationId = conversationId,
+            senderType = "user",
+            senderId = user?.id ?: "me",
+            senderName = user?.displayName ?: "我",
+            senderAvatarUrl = user?.avatarUrl,
+            messageType = "audio",
+            text = durationMs.coerceAtLeast(0L).toString(),
+            attachmentJson = AppJson.encodeToString(
+                Attachment.serializer(),
+                attachment
+            ),
+            localMediaPath = tempFile.absolutePath,
+            replyToId = null,
+            mentionedBotIdsJson = "[]",
+            clientNonce = nonce,
+            sendStatus = OutboxState.SENDING,
+            hiddenLocally = false,
+            deletedOnServer = false,
+            createdAt = now
+        )
+        chatDao.upsertMessage(entity)
+        chatDao.updateConversationPreview(conversationId, "[语音]", now)
+        scope.launch { deliverMessage(entity.id) }
+        return entity.id
+    }
+
+    private suspend fun deliverMessage(localId: String) {
+        var local = chatDao.getMessage(localId) ?: return
+        val nonce = OutboxState.ensureClientNonce(local.clientNonce)
+        if (local.clientNonce != nonce) {
+            local = local.copy(clientNonce = nonce)
+            chatDao.upsertMessage(local)
+        }
+        try {
+            val mentioned = parseMentionedBotIds(local.mentionedBotIdsJson)
+            val outgoing = SendMessageRequest(
+                type = local.messageType,
+                text = local.text,
+                uploadId = null,
+                replyToId = local.replyToId,
+                mentionedBotIds = mentioned,
+                clientNonce = nonce
+            )
+            val localAttachment = local.attachmentJson?.let {
+                runCatching {
+                    AppJson.decodeFromString<Attachment>(it)
+                }.getOrNull()
+            }
+            val request = if (
+                local.messageType in setOf("image", "file", "audio") &&
+                !local.localMediaPath.isNullOrBlank()
+            ) {
+                val file = File(local.localMediaPath!!)
+                val uploadKind = local.messageType
+                val uploadName = localAttachment?.filename
+                    ?.takeIf { it.isNotBlank() }
+                    ?: file.name
+                val uploadMime = localAttachment?.mimeType
+                    ?.takeIf { it.isNotBlank() }
+                    ?: guessMimeType(uploadName)
+                val attachment = apiClient.upload(
+                    kind = uploadKind,
+                    filename = uploadName,
+                    bytes = file.readBytes(),
+                    contentType = uploadMime
+                )
+                outgoing.copy(type = local.messageType, uploadId = attachment.id)
+            } else {
+                outgoing
+            }
+            val serverMessage = apiClient.sendMessage(local.conversationId, request)
+            mergeIncomingMessage(serverMessage, incrementUnreadIfNew = false)
+            cleanupSentOutgoingMedia(local.id, nonce)
+        } catch (_: Exception) {
+            chatDao.updateSendStatus(local.id, OutboxState.FAILED)
+        }
+    }
+
+    /**
+     * After the server confirms a media/file message, remove its temporary
+     * `cacheDir/outgoing/` copy and forget the local path. Failed messages keep
+     * both the path and file so the red retry button can re-upload them.
+     */
+    private suspend fun cleanupSentOutgoingMedia(localId: String, nonce: String) {
+        val confirmed = chatDao.findByClientNonce(nonce) ?: chatDao.getMessage(localId)
+        if (confirmed == null) return
+        if (confirmed.sendStatus != OutboxState.SENT) return
+        if (confirmed.attachmentJson.isNullOrBlank()) return
+        val path = confirmed.localMediaPath?.takeIf { it.isNotBlank() } ?: return
+        val cache = cacheDir ?: return
+        val outgoingDir = runCatching { File(cache, "outgoing").canonicalFile }.getOrNull()
+            ?: return
+        val file = runCatching { File(path).canonicalFile }.getOrNull() ?: return
+        if (file.parentFile != outgoingDir) return
+        val removed = runCatching {
+            !file.exists() || file.delete()
+        }.getOrDefault(false)
+        if (removed) {
+            chatDao.clearLocalMediaPath(confirmed.id)
+        }
+    }
+
+    suspend fun retryFailedMessage(localId: String) {
+        val existing = chatDao.getMessage(localId) ?: return
+        if (existing.sendStatus == OutboxState.SENT) return
+        val retrying = OutboxState.prepareRetry(existing)
+        chatDao.upsertMessage(retrying)
+        scope.launch { deliverMessage(retrying.id) }
+    }
+
+    suspend fun deleteMessageLocally(id: String) {
+        chatDao.markHiddenLocally(id)
+    }
+
+    suspend fun recallMessage(conversationId: String, serverId: String): Boolean {
+        return try {
+            apiClient.deleteMessage(conversationId, serverId)
+            chatDao.markDeletedOnServer(serverId)
+            refreshConversationPreview(conversationId)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // History search (local + optional remote backfill)
+    // ------------------------------------------------------------------
+    suspend fun searchMessagesInConversation(
+        conversationId: String,
+        query: String,
+        includeRemote: Boolean = true
+    ): List<MessageEntity> {
+        var results = chatDao.searchMessagesInConversation(conversationId, query)
+        if (includeRemote && prefs.isLoggedIn() && query.isNotBlank()) {
+            runCatching {
+                apiClient.getMessages(
+                    conversationId = conversationId,
+                    limit = 100,
+                    q = query
+                ).messages.forEach {
+                    mergeIncomingMessage(it, incrementUnreadIfNew = false)
+                }
+            }
+            results = chatDao.searchMessagesInConversation(conversationId, query)
+        }
+        return results
+    }
+
+    suspend fun clearLocalConversationHistory(conversationId: String) {
+        chatDao.clearLocalConversationHistory(conversationId)
+    }
+
+    /**
+     * Pulls cloud-filtered history (image/file/audio) for a conversation and
+     * merges it into Room. Returns whether the server reports older pages.
+     */
+    suspend fun syncTypedHistory(
+        conversationId: String,
+        type: String,
+        before: Long? = null,
+        beforeId: String? = null
+    ): Boolean {
+        val response = apiClient.getMessages(
+            conversationId = conversationId,
+            before = before,
+            beforeId = beforeId,
+            limit = 100,
+            type = type
+        )
+        for (message in response.messages) {
+            mergeIncomingMessage(message, incrementUnreadIfNew = false)
+        }
+        return response.hasMore
+    }
+
+    suspend fun searchMessagesGlobal(
+        query: String,
+        includeRemote: Boolean = false
+    ): List<MessageEntity> {
+        var results = chatDao.searchMessagesGlobal(query)
+        if (includeRemote && prefs.isLoggedIn() && query.isNotBlank()) {
+            runCatching {
+                val conversations = apiClient.getConversations()
+                for (conversation in conversations) {
+                    apiClient.getMessages(
+                        conversationId = conversation.id,
+                        limit = 100,
+                        q = query
+                    ).messages.forEach {
+                        mergeIncomingMessage(it, incrementUnreadIfNew = false)
+                    }
+                }
+            }
+            results = chatDao.searchMessagesGlobal(query)
+        }
+        return results
+    }
+}

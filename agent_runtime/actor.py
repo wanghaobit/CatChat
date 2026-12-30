@@ -11,7 +11,12 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from .channels.base import InboundEnvelope
+from .channels.base import (
+    InboundEnvelope,
+    is_chat_channel,
+    is_direct_channel,
+    is_group_channel,
+)
 from .config import WebToolsConfig
 from .context_compressor import ContextCompressor
 from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
@@ -469,10 +474,16 @@ class BotActor:
             return self.adapters[channel_id]
         if channel_type in self.adapters:
             return self.adapters[channel_type]
-        if channel_type.startswith("clawchat") and "clawchat" in self.adapters:
-            return self.adapters["clawchat"]
-        if channel_type == "feed" and "clawchat" in self.adapters:
-            return self.adapters["clawchat"]
+        if is_chat_channel(channel_type) or str(channel_type).startswith(
+            ("catchat", "clawchat")
+        ):
+            for key in ("catchat", "clawchat"):
+                if key in self.adapters:
+                    return self.adapters[key]
+        if channel_type == "feed":
+            for key in ("catchat", "clawchat", "feed"):
+                if key in self.adapters:
+                    return self.adapters[key]
         if channel_type == "cli" and "cli" in self.adapters:
             return self.adapters["cli"]
         if len(self.adapters) == 1:
@@ -652,7 +663,8 @@ class BotActor:
             "direct"
             if envelope.is_mandatory_reply
             or envelope.was_mentioned
-            or envelope.channel_type in {"cli", "clawchat_dm"}
+            or envelope.channel_type == "cli"
+            or is_direct_channel(envelope.channel_type)
             else "observed"
         )
         meta = dict(envelope.meta or {})
@@ -701,14 +713,14 @@ class BotActor:
         channel_type = key[0]
         if channel_type == "cli":
             return 0
-        if channel_type == "clawchat_dm":
+        if is_direct_channel(channel_type):
             return 1
         mentioned = any(
             bool(_event_attr(event, "was_mentioned", False))
             or bool(_event_meta(event).get("is_mandatory_reply"))
             for event in events
         )
-        if channel_type in {"clawchat_group", "onebot"}:
+        if is_group_channel(channel_type) or channel_type == "onebot":
             return 2 if mentioned else 3
         if channel_type == "feed":
             return 4
@@ -1073,7 +1085,8 @@ class BotActor:
         reminder_present = bool(special_event_info["reminder_present"])
         job_event_type: str | None = special_event_info["job_event_type"]
         base_mandatory = (
-            channel_type in {"cli", "clawchat_dm"}
+            channel_type == "cli"
+            or is_direct_channel(channel_type)
             or any(bool(_event_attr(event, "was_mentioned", False)) for event in batch)
             or any(
                 bool(
@@ -1120,7 +1133,7 @@ class BotActor:
             return {"status": "error", "reply": "", "usage": LLMUsage()}
 
         # Soft anti-collision: natural read jitter + watch teammates typing.
-        if not mandatory_reply and channel_type == "clawchat_group":
+        if not mandatory_reply and is_group_channel(channel_type):
             if key not in jittered_channels:
                 jittered_channels.add(key)
                 low, high = self.read_delay_range
@@ -1179,10 +1192,9 @@ class BotActor:
         )
 
         if not mandatory_reply and not bypass_triage:
-            if not autonomy_enabled and channel_type in {
-                "clawchat_group",
-                "onebot",
-            }:
+            if not autonomy_enabled and (
+                is_group_channel(channel_type) or channel_type == "onebot"
+            ):
                 self.store.record_audit(
                     "triage",
                     channel_type=channel_type,
@@ -1193,7 +1205,10 @@ class BotActor:
                     },
                 )
                 return {"status": "silent", "reply": "", "usage": LLMUsage()}
-            if channel_type in {"clawchat_group", "feed", "onebot"}:
+            if (
+                is_group_channel(channel_type)
+                or channel_type in {"feed", "onebot"}
+            ):
                 recent_events = self._recent_context_events(
                     channel_type, channel_id, batch
                 )
@@ -1293,7 +1308,7 @@ class BotActor:
                     batch,
                     latest_trigger_msg_id,
                 )
-                if channel_type == "clawchat_group" and not mandatory_reply
+                if is_group_channel(channel_type) and not mandatory_reply
                 else None
             ),
             batch_events=list(batch),
@@ -1510,7 +1525,7 @@ class BotActor:
                 "不发言请调用 stay_silent(reason)。禁止输出内部思考过程。"
             )
         rendered = " | ".join(parts) + "\n" + action
-        if channel_type in {"clawchat_group", "feed", "onebot"}:
+        if is_group_channel(channel_type) or channel_type in {"feed", "onebot"}:
             rendered = (
                 rendered
                 + "\n"
@@ -1817,7 +1832,7 @@ class BotActor:
                 stripped_final = str(final_text or "").strip()
                 if (
                     stripped_final
-                    and ctx.channel_type == "clawchat_group"
+                    and is_group_channel(ctx.channel_type)
                     and not str(trigger or "").startswith("heartbeat.")
                 ):
                     scrub = scrub_outbound_text(final_text)

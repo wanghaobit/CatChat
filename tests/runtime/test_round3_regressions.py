@@ -122,14 +122,18 @@ def test_admin_cli_main_loads_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".env").write_text(
-        "CLAWCHAT_DATA_DIR=./dotenv-admin-data\n"
-        "CLAWCHAT_ADMIN_USERNAME=dotenv-admin\n"
-        "CLAWCHAT_ADMIN_PASSWORD=dotenv-password\n"
-        "CLAWCHAT_JWT_SECRET=dotenv-secret-key-at-least-32-chars\n",
+        "CATCHAT_DATA_DIR=./dotenv-admin-data\n"
+        "CATCHAT_ADMIN_USERNAME=dotenv-admin\n"
+        "CATCHAT_ADMIN_PASSWORD=dotenv-password\n"
+        "CATCHAT_JWT_SECRET=dotenv-secret-key-at-least-32-chars\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
     for key in (
+        "CATCHAT_DATA_DIR",
+        "CATCHAT_ADMIN_USERNAME",
+        "CATCHAT_ADMIN_PASSWORD",
+        "CATCHAT_JWT_SECRET",
         "CLAWCHAT_DATA_DIR",
         "CLAWCHAT_ADMIN_USERNAME",
         "CLAWCHAT_ADMIN_PASSWORD",
@@ -151,15 +155,20 @@ def test_chat_server_main_loads_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".env").write_text(
-        "CLAWCHAT_DATA_DIR=./dotenv-server-data\n"
-        "CLAWCHAT_PORT=9989\n"
-        "CLAWCHAT_ADMIN_USERNAME=srv-admin\n"
-        "CLAWCHAT_ADMIN_PASSWORD=srv-password\n"
-        "CLAWCHAT_JWT_SECRET=dotenv-secret-key-at-least-32-chars\n",
+        "CATCHAT_DATA_DIR=./dotenv-server-data\n"
+        "CATCHAT_PORT=9989\n"
+        "CATCHAT_ADMIN_USERNAME=srv-admin\n"
+        "CATCHAT_ADMIN_PASSWORD=srv-password\n"
+        "CATCHAT_JWT_SECRET=dotenv-secret-key-at-least-32-chars\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
     for key in (
+        "CATCHAT_DATA_DIR",
+        "CATCHAT_PORT",
+        "CATCHAT_ADMIN_USERNAME",
+        "CATCHAT_ADMIN_PASSWORD",
+        "CATCHAT_JWT_SECRET",
         "CLAWCHAT_DATA_DIR",
         "CLAWCHAT_PORT",
         "CLAWCHAT_ADMIN_USERNAME",
@@ -192,10 +201,11 @@ def test_agent_runtime_cli_entry_loads_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".env").write_text(
-        "CLAWCHAT_BOTS_CONFIG=from-dotenv.yaml\nR3_RUNTIME_DOTENV_FLAG=42\n",
+        "CATCHAT_BOTS_CONFIG=from-dotenv.yaml\nR3_RUNTIME_DOTENV_FLAG=42\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CATCHAT_BOTS_CONFIG", raising=False)
     monkeypatch.delenv("CLAWCHAT_BOTS_CONFIG", raising=False)
     monkeypatch.delenv("R3_RUNTIME_DOTENV_FLAG", raising=False)
 
@@ -214,20 +224,21 @@ def test_agent_runtime_cli_entry_loads_dotenv(
     monkeypatch.setattr(runtime_main, "_run_forever", fake_run_forever)
 
     runtime_main.cli_entry([])
-    assert os.environ["CLAWCHAT_BOTS_CONFIG"] == "from-dotenv.yaml"
+    assert os.environ["CATCHAT_BOTS_CONFIG"] == "from-dotenv.yaml"
     assert os.environ["R3_RUNTIME_DOTENV_FLAG"] == "42"
     assert seen["config"] is None
     assert isinstance(seen["manager"], FakeManager)
 
 
-def test_clawchat_cli_main_loads_dotenv(
+def test_catchat_cli_main_loads_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".env").write_text(
-        "CLAWCHAT_BOTS_CONFIG=cli-from-dotenv.yaml\nR3_CLI_DOTENV_FLAG=yes\n",
+        "CATCHAT_BOTS_CONFIG=cli-from-dotenv.yaml\nR3_CLI_DOTENV_FLAG=yes\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CATCHAT_BOTS_CONFIG", raising=False)
     monkeypatch.delenv("CLAWCHAT_BOTS_CONFIG", raising=False)
     monkeypatch.delenv("R3_CLI_DOTENV_FLAG", raising=False)
 
@@ -243,7 +254,7 @@ def test_clawchat_cli_main_loads_dotenv(
 
     monkeypatch.setattr(cli_mod, "run_cli_session", fake_run_cli_session)
     cli_mod.main(["--bot", "xiaohe"])
-    assert os.environ["CLAWCHAT_BOTS_CONFIG"] == "cli-from-dotenv.yaml"
+    assert os.environ["CATCHAT_BOTS_CONFIG"] == "cli-from-dotenv.yaml"
     assert os.environ["R3_CLI_DOTENV_FLAG"] == "yes"
     assert captured["bot_id"] == "xiaohe"
     assert captured["config"] is None

@@ -1,4 +1,4 @@
-"""Run the ClawChat chat server with uvicorn."""
+"""Run the CatChat chat server with uvicorn."""
 
 from __future__ import annotations
 

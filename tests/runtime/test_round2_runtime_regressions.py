@@ -16,7 +16,7 @@ import agent_runtime.main as runtime_main
 from agent_runtime.actor import BotActor
 from agent_runtime.bot_workspace import BotWorkspace
 from agent_runtime.channels.base import ChannelAdapter, InboundEnvelope
-from agent_runtime.channels.clawchat_adapter import AdapterError, ClawChatAdapter
+from agent_runtime.channels.catchat_adapter import AdapterError, CatChatAdapter
 from agent_runtime.channels.cli_client import (
     ATTACH_MODE,
     STANDALONE_MODE,
@@ -196,7 +196,7 @@ def test_python_m_agent_runtime_exposes_config_flag() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "--config" in result.stdout
-    assert "clawchat-runtime" in result.stdout
+    assert "catchat-runtime" in result.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +484,7 @@ async def test_adapter_loopback_trust_env_and_ws_proxy_kwargs() -> None:
         "http://localhost:8787",
         "http://[::1]:8787",
     ):
-        adapter = ClawChatAdapter(bot_config=bot, chat_server_url=url)
+        adapter = CatChatAdapter(bot_config=bot, chat_server_url=url)
         try:
             assert adapter.is_loopback is True
             assert adapter._client.trust_env is False
@@ -493,7 +493,7 @@ async def test_adapter_loopback_trust_env_and_ws_proxy_kwargs() -> None:
         finally:
             await adapter.stop()
 
-    remote = ClawChatAdapter(
+    remote = CatChatAdapter(
         bot_config=bot, chat_server_url="https://gateway.example.com"
     )
     try:
@@ -539,7 +539,7 @@ async def test_adapter_upload_file_enforces_workspace_for_workspace_actor(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler)
     ) as client:
-        adapter = ClawChatAdapter(
+        adapter = CatChatAdapter(
             bot_config=bot,
             chat_server_url="http://gateway.test",
             actor=WorkspaceActor(),
@@ -680,7 +680,7 @@ async def test_attach_cli_banner_and_error_tolerance(
     assert result["turns"][0]["reply"] == "恢复成功"
     assert handler_state == {"status_calls": 2, "turn_calls": 2}
     assert outputs[0].startswith(
-        "[ClawChat CLI] Bot: 小禾 (xiaohe) | 模式: Attach"
+        "[CatChat CLI] Bot: 小禾 (xiaohe) | 模式: Attach"
     )
     assert "常用命令: /status /memory /skills /compact /exit" in outputs[0]
     assert any(line.startswith("[错误] 命令执行失败：") for line in outputs)
@@ -730,7 +730,7 @@ async def test_attach_cli_non_interactive_outputs_stay_concise(
         print_func=outputs.append,
     )
     assert result["mode"] == ATTACH_MODE
-    assert all(not line.startswith("[ClawChat CLI]") for line in outputs)
+    assert all(not line.startswith("[CatChat CLI]") for line in outputs)
     assert any("Epoch:" in line for line in outputs)
 
 
@@ -756,7 +756,7 @@ async def test_standalone_cli_error_tolerance_and_banner(
     assert any(line.startswith("[错误] 请求失败：") for line in outputs)
     assert any(line.startswith("[错误] 命令执行失败：") for line in outputs)
     assert any("收到:第二句" in line for line in outputs)
-    assert all(not line.startswith("[ClawChat CLI]") for line in outputs)
+    assert all(not line.startswith("[CatChat CLI]") for line in outputs)
 
     # Interactive mode (inputs is None) prints the standalone mode banner.
     banner_actor = _FlakyStandaloneActor()
@@ -780,7 +780,7 @@ async def test_standalone_cli_error_tolerance_and_banner(
     )
     assert banner_outputs
     assert banner_outputs[0].startswith(
-        "[ClawChat CLI] Bot: 小禾 (xiaohe) | 模式: Standalone"
+        "[CatChat CLI] Bot: 小禾 (xiaohe) | 模式: Standalone"
     )
     assert "常用命令: /status /memory /skills /compact /exit" in banner_outputs[0]
 
@@ -799,9 +799,9 @@ def test_bots_yaml_example_runtime_env_expansion() -> None:
     custom = load_config(
         example,
         env={
-            "CLAWCHAT_RUNTIME_HOST": "127.0.0.2",
-            "CLAWCHAT_RUNTIME_PORT": "9876",
-            "CLAWCHAT_SERVER_URL": "http://127.0.0.1:8799",
+            "CATCHAT_RUNTIME_HOST": "127.0.0.2",
+            "CATCHAT_RUNTIME_PORT": "9876",
+            "CATCHAT_SERVER_URL": "http://127.0.0.1:8799",
         },
     )
     assert custom.control_host == "127.0.0.2"
