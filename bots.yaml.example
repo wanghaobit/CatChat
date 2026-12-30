@@ -35,6 +35,14 @@ defaults:
     auto_create_cooldown_turns: 20
     auto_create_cooldown_hours: 24
     similarity_block_threshold: 0.45
+  # 联网搜索与网页阅读（auto 按 Tavily → Serper → Brave → DuckDuckGo 兜底）。
+  web:
+    provider: "${WEB_SEARCH_PROVIDER:-auto}"
+    tavily_api_key: "${TAVILY_API_KEY:-}"
+    serper_api_key: "${SERPER_API_KEY:-}"
+    brave_api_key: "${BRAVE_API_KEY:-}"
+    fetch_timeout_seconds: "${WEB_FETCH_TIMEOUT_SECONDS:-15}"
+    fetch_max_chars: "${WEB_FETCH_MAX_CHARS:-8000}"
 
 # Default-No：默认克制、默认静默；社交驱动与自主心跳均可按 Bot 精细调节。
 # social 四维驱动（0..100，越高越主动）：群聊回复门槛 / 广场回复门槛 /
@@ -64,6 +72,7 @@ bots:
       max_daily_proactive_posts: 3
       max_daily_proactive_dms: 1
     enable_shell: false
+    enable_web: true
     llm: {}
   - id: "azhou"
     display_name: "阿周"
@@ -86,4 +95,5 @@ bots:
       max_daily_proactive_posts: 2
       max_daily_proactive_dms: 1
     enable_shell: false
+    enable_web: true
     llm: {}

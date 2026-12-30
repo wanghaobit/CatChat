@@ -23,6 +23,7 @@ from .config import (
     ProviderConfig,
     RuntimeConfig,
     SocialDriveConfig,
+    WebToolsConfig,
 )
 from .llm_client import OpenAICompatibleClient
 from .timezone_utils import validate_timezone
@@ -456,6 +457,10 @@ def _canonical_overrides(raw: Any) -> dict[str, Any]:
                 bot_data["enable_shell"] = bool(
                     _pick(bot_raw, "enable_shell", "enableShell")
                 )
+            if any(key in bot_raw for key in ("enable_web", "enableWeb")):
+                bot_data["enable_web"] = bool(
+                    _pick(bot_raw, "enable_web", "enableWeb")
+                )
             if "timezone" in bot_raw:
                 bot_data["timezone"] = bot_raw["timezone"]
             bots_section[str(bot_key)] = bot_data
@@ -541,6 +546,10 @@ def _apply_bot_section(
     if any(key in bot_section for key in ("enable_shell", "enableShell")):
         bot.enable_shell = bool(
             _pick(bot_section, "enable_shell", "enableShell")
+        )
+    if any(key in bot_section for key in ("enable_web", "enableWeb")):
+        bot.enable_web = bool(
+            _pick(bot_section, "enable_web", "enableWeb")
         )
     if "timezone" in bot_section:
         bot.timezone = str(bot_section.get("timezone") or "").strip()
@@ -639,6 +648,7 @@ def build_public_config_view(
                 "accountId": bot.account_id,
                 "displayName": display_name,
                 "enableShell": bool(bot.enable_shell),
+                "enableWeb": bool(getattr(bot, "enable_web", True)),
                 "useCustomLlm": bool(
                     getattr(bot, "use_custom_llm", False) or bool(bot.llm)
                 ),
@@ -678,10 +688,19 @@ def build_public_config_view(
                 },
             }
         )
+    web_config = getattr(config.defaults, "web", None)
+    if not isinstance(web_config, WebToolsConfig):
+        web_config = WebToolsConfig()
     return {
         "timezone": str(config.timezone or ""),
         "providers": provider_view,
         "defaultLlm": _masked_llm_view(config.defaults.llm),
+        "web": {
+            "provider": str(web_config.provider or "auto"),
+            "tavilyKeyConfigured": bool(web_config.tavily_api_key),
+            "serperKeyConfigured": bool(web_config.serper_api_key),
+            "braveKeyConfigured": bool(web_config.brave_api_key),
+        },
         "bots": bots_view,
     }
 
@@ -996,6 +1015,10 @@ async def update_bot_runtime_config(
         bot.enable_shell = bool(
             _pick(body, "enableShell", "enable_shell")
         )
+    if any(key in body for key in ("enableWeb", "enable_web")):
+        bot.enable_web = bool(
+            _pick(body, "enableWeb", "enable_web")
+        )
     if "timezone" in body:
         raw_tz = body.get("timezone")
         bot.timezone = validate_timezone(
@@ -1011,6 +1034,7 @@ async def update_bot_runtime_config(
         "social": dataclasses.asdict(bot.social),
         "heartbeat": dataclasses.asdict(bot.heartbeat),
         "enable_shell": bool(bot.enable_shell),
+        "enable_web": bool(getattr(bot, "enable_web", True)),
     }
     if bot.timezone:
         bots_section[bot.id]["timezone"] = bot.timezone
@@ -1049,14 +1073,28 @@ async def update_bot_runtime_config(
                         setattr(triage, attr_name, attr_value)
                     except Exception:  # noqa: BLE001, S110
                         pass
+        try:
+            actor.enable_web = bool(getattr(bot, "enable_web", True))
+        except Exception:  # noqa: BLE001, S110 - optional attribute
+            pass
         registry = getattr(actor, "tool_registry", None)
         if registry is not None:
-            setter = getattr(registry, "set_enable_shell", None)
+            shell_setter = getattr(registry, "set_enable_shell", None)
             try:
-                if callable(setter):
-                    setter(bool(bot.enable_shell))
+                if callable(shell_setter):
+                    shell_setter(bool(bot.enable_shell))
                 else:
                     registry.enable_shell = bool(bot.enable_shell)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+            web_setter = getattr(registry, "set_enable_web", None)
+            try:
+                if callable(web_setter):
+                    web_setter(bool(getattr(bot, "enable_web", True)))
+                else:
+                    registry.enable_web = bool(
+                        getattr(bot, "enable_web", True)
+                    )
             except Exception:  # noqa: BLE001, S110 - optional attribute
                 pass
     return build_public_config_view(

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .channels.base import InboundEnvelope
+from .config import WebToolsConfig
 from .context_compressor import ContextCompressor
 from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
 from .heartbeat import IdleHeartbeatEngine
@@ -157,6 +158,19 @@ class BotActor:
         self.runtime_config = kwargs.get("runtime_config")
         self.timezone = str(
             getattr(self.runtime_config, "timezone", "") or ""
+        )
+        resolved_web_config = kwargs.get("web_config")
+        if resolved_web_config is None and self.runtime_config is not None:
+            defaults = getattr(self.runtime_config, "defaults", None)
+            resolved_web_config = getattr(defaults, "web", None)
+        if resolved_web_config is None:
+            resolved_web_config = WebToolsConfig()
+        self.web_config = resolved_web_config
+        self.enable_web = bool(
+            kwargs.get(
+                "enable_web",
+                getattr(bot_config, "enable_web", True),
+            )
         )
         self.bot_id = str(getattr(bot_config, "id", "bot"))
         self.display_name = str(
@@ -306,7 +320,12 @@ class BotActor:
                 pass
         self.compressor = compressor or ContextCompressor()
         if tool_registry is None:
-            tool_registry = ToolRegistry(actor=self, bot_config=bot_config)
+            tool_registry = ToolRegistry(
+                actor=self,
+                bot_config=bot_config,
+                enable_web=self.enable_web,
+                web_config=self.web_config,
+            )
         else:
             binder = getattr(tool_registry, "bind_actor", None)
             if callable(binder) and getattr(tool_registry, "actor", None) is None:

@@ -1,0 +1,952 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from agent_runtime.channels.base import ChannelAdapter
+from agent_runtime.config import (
+    BotConfig,
+    LlmConfig,
+    RuntimeConfig,
+    RuntimeDefaults,
+    WebToolsConfig,
+    load_config,
+)
+from agent_runtime.llm_client import LLMResponse, LLMUsage
+from agent_runtime.main import AgentRuntimeManager
+from agent_runtime.runtime_overrides import (
+    apply_overrides_to_config,
+    build_public_config_view,
+    load_runtime_overrides,
+    update_bot_runtime_config,
+)
+from agent_runtime.tool_registry import ToolRegistry, TurnContext
+from agent_runtime.tools import web_tools
+from agent_runtime.tools.web_tools import (
+    MAX_FETCH_BYTES,
+    WebTools,
+    validate_public_url,
+)
+
+
+class FakeAuditStore:
+    def __init__(self) -> None:
+        self.audits: list[dict[str, Any]] = []
+
+    def record_audit(
+        self,
+        event_type: str,
+        *,
+        channel_type: str | None = None,
+        channel_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        del kwargs
+        self.audits.append(
+            {
+                "event_type": event_type,
+                "channel_type": channel_type,
+                "channel_id": channel_id,
+                "detail": dict(detail or {}),
+            }
+        )
+
+
+class _RecordingLLM:
+    def __init__(self, _config: LlmConfig | None = None) -> None:
+        self.calls: list[Any] = []
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        json_mode: bool = False,
+        model_override: str | None = None,
+    ) -> LLMResponse:
+        del messages, tools, json_mode, model_override
+        return LLMResponse(content="ok", usage=LLMUsage())
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _RecordingAdapter(ChannelAdapter):
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+    async def send_text(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        reply_to_id: str | None = None,
+        image_path: str | None = None,
+        client_nonce: str | None = None,
+    ) -> dict[str, Any]:
+        del reply_to_id, image_path, client_nonce
+        self.sent.append({"channel_id": channel_id, "text": text})
+        return {"ok": True, "id": "m-1"}
+
+    async def set_typing(self, channel_id: str, is_typing: bool) -> None:
+        del channel_id, is_typing
+
+    async def get_channel_state(self, channel_id: str) -> dict[str, Any]:
+        return {"conversationId": channel_id, "inFlightSpeakers": []}
+
+
+def _patch_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_getaddrinfo(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[Any]:
+        del host, args, kwargs
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("93.184.216.34", int(port)),
+            )
+        ]
+
+    monkeypatch.setattr(web_tools.socket, "getaddrinfo", fake_getaddrinfo)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "ftp://example.com/resource",
+        "http://localhost/",
+        "http://sub.localhost/",
+        "http://foo.local/",
+        "http://foo.internal/",
+        "http://foo.localdomain/",
+        "http://127.0.0.1/",
+        "http://10.0.0.1/",
+        "http://172.16.0.1/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/",
+        "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+    ],
+)
+async def test_validate_public_url_blocks_ssrf_targets(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_public_dns(monkeypatch)
+    result = await validate_public_url(url)
+    assert result["ok"] is False, url
+    assert result["error"] == "ssrf_blocked", url
+
+
+async def test_validate_public_url_allows_public_host_and_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_public_dns(monkeypatch)
+    allowed = await validate_public_url(
+        "https://public.example/article?id=1"
+    )
+    assert allowed["ok"] is True
+    assert allowed["hostname"] == "public.example"
+    assert allowed["addresses"] == ["93.184.216.34"]
+    literal = await validate_public_url("https://93.184.216.34/page")
+    assert literal["ok"] is True
+    assert literal["addresses"] == ["93.184.216.34"]
+
+    # Any blocked IP among all DNS answers must reject the hostname.
+    def mixed_getaddrinfo(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[Any]:
+        del host, args, kwargs
+        return [
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("93.184.216.34", int(port)),
+            ),
+            (
+                socket.AF_INET,
+                socket.SOCK_STREAM,
+                socket.IPPROTO_TCP,
+                "",
+                ("10.0.0.8", int(port)),
+            ),
+        ]
+
+    monkeypatch.setattr(web_tools.socket, "getaddrinfo", mixed_getaddrinfo)
+    mixed = await validate_public_url("https://mixed.example/")
+    assert mixed["ok"] is False
+    assert mixed["error"] == "ssrf_blocked"
+
+
+async def test_fetch_url_blocks_redirect_to_localhost_and_restricts_hops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_public_dns(monkeypatch)
+    requests_seen: list[str] = []
+    local_hits: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(str(request.url))
+        if request.url.host == "public.example":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "http://127.0.0.1:8788/local/config"
+                },
+            )
+        local_hits.append(str(request.url))
+        return httpx.Response(200, text="should never be reached")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        result = await tools.fetch_url("https://public.example/start")
+    assert result["ok"] is False
+    assert result["error"] == "ssrf_blocked"
+    assert local_hits == []
+    assert len(requests_seen) == 1
+
+    # Safe multi-hop redirects are followed manually and final URL reported.
+    def safe_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(
+                301, headers={"Location": "/middle"}
+            )
+        if request.url.path == "/middle":
+            return httpx.Response(
+                307,
+                headers={"Location": "https://public.example/final"},
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain"},
+            text="safe final text",
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(safe_handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        followed = await tools.fetch_url("https://public.example/start")
+    assert followed["ok"] is True
+    assert followed["url"] == "https://public.example/final"
+    assert followed["content"] == "safe final text"
+
+    # More than five redirects is rejected deterministically.
+    def loop_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302, headers={"Location": str(request.url)}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(loop_handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        looped = await tools.fetch_url("https://public.example/loop")
+    assert looped["ok"] is False
+    assert looped["error"] == "too_many_redirects"
+
+
+async def test_fetch_url_html_cleaning_binary_cap_and_max_chars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_public_dns(monkeypatch)
+    store = FakeAuditStore()
+    html = (
+        "<!doctype html><html><head>"
+        "<title>  测试标题  </title>"
+        "<style>body { color: red; }</style>"
+        "<script>alert('secret-script')</script>"
+        "</head><body>"
+        "<h1>主标题</h1>"
+        "<p>Hello <b>world</b> &amp; friends</p>"
+        "<noscript>NO_SCRIPT_TEXT</noscript>"
+        "<svg><text>SVG_SECRET</text></svg>"
+        "<template>TEMPLATE_SECRET</template>"
+        "<iframe>IFRAME_SECRET</iframe>"
+        "</body></html>"
+    )
+
+    def html_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            content=html.encode("utf-8"),
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(html_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(fetch_max_chars=8000),
+            client=client,
+            store=store,
+        )
+        result = await tools.fetch_url("https://public.example/page")
+    assert result["ok"] is True
+    assert result["status_code"] == 200
+    assert result["title"] == "测试标题"
+    assert result["truncated"] is False
+    content = result["content"]
+    assert "主标题" in content
+    assert "Hello world & friends" in content
+    for hidden_text in (
+        "secret-script",
+        "color: red",
+        "NO_SCRIPT_TEXT",
+        "SVG_SECRET",
+        "TEMPLATE_SECRET",
+        "IFRAME_SECRET",
+    ):
+        assert hidden_text not in content
+    web_audits = [
+        item for item in store.audits if item["event_type"] == "web_op"
+    ]
+    assert web_audits
+    assert web_audits[-1]["detail"]["operation"] == "fetch_url"
+
+    # JSON is decoded directly (no HTML extraction).
+    def json_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            content=b'{"hello": "world"}',
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(json_handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        json_result = await tools.fetch_url("https://public.example/data")
+    assert json_result["ok"] is True
+    assert json_result["title"] == ""
+    assert json.loads(json_result["content"]) == {"hello": "world"}
+
+    # Binary responses are rejected.
+    def binary_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/octet-stream"},
+            content=b"\x00\x01\x02binary",
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(binary_handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        binary_result = await tools.fetch_url("https://public.example/file")
+    assert binary_result["ok"] is False
+    assert binary_result["error"] == "unsupported_content_type"
+
+    # max_chars truncation including the 12000 hard cap.
+    long_text = "A" * 20_000
+
+    def long_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+            text=long_text,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(long_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(fetch_max_chars=50), client=client
+        )
+        capped = await tools.fetch_url("https://public.example/long")
+        assert capped["ok"] is True
+        assert len(capped["content"]) == 50
+        assert capped["truncated"] is True
+        hard_capped = await tools.fetch_url(
+            "https://public.example/long", max_chars=20_000
+        )
+        assert len(hard_capped["content"]) == 12_000
+        assert hard_capped["truncated"] is True
+
+    # 1.5 MB streaming body cap.
+    huge_body = b"Z" * (MAX_FETCH_BYTES + 100_000)
+
+    def huge_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/plain"},
+            content=huge_body,
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(huge_handler)
+    ) as client:
+        tools = WebTools(WebToolsConfig(), client=client)
+        huge = await tools.fetch_url(
+            "https://public.example/huge", max_chars=12_000
+        )
+    assert huge["ok"] is True
+    assert huge["truncated"] is True
+    assert len(huge["content"]) == 12_000
+
+
+def _provider_responses(
+    requests_seen: list[httpx.Request],
+) -> Any:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        host = str(request.url.host or "")
+        if host == "api.tavily.com":
+            assert request.method == "POST"
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["api_key"] == "tv-secret-key-1234"
+            assert body["query"] == "最新消息"
+            assert body["max_results"] in {5, 8}
+            assert body["search_depth"] == "basic"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Tavily Title",
+                            "url": "https://tavily.example/result",
+                            "content": "Tavily snippet",
+                        }
+                    ]
+                },
+            )
+        if host == "google.serper.dev":
+            assert request.method == "POST"
+            assert (
+                request.headers.get("X-API-KEY")
+                == "serper-secret-key-1234"
+            )
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["q"] == "最新消息"
+            assert body["num"] in {5, 8}
+            return httpx.Response(
+                200,
+                json={
+                    "organic": [
+                        {
+                            "title": "Serper Title",
+                            "link": "https://serper.example/result",
+                            "snippet": "Serper snippet",
+                        }
+                    ]
+                },
+            )
+        if host == "api.search.brave.com":
+            assert request.method == "GET"
+            assert (
+                request.headers.get("X-Subscription-Token")
+                == "brave-secret-key-1234"
+            )
+            assert request.url.params.get("q") == "最新消息"
+            assert request.url.params.get("count") in {"5", "8"}
+            return httpx.Response(
+                200,
+                json={
+                    "web": {
+                        "results": [
+                            {
+                                "title": "Brave Title",
+                                "url": "https://brave.example/result",
+                                "description": "Brave snippet",
+                            }
+                        ]
+                    }
+                },
+            )
+        if host == "html.duckduckgo.com":
+            assert request.method == "GET"
+            assert "Mozilla" in (request.headers.get("User-Agent") or "")
+            assert request.url.params.get("q") == "最新消息"
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/html"},
+                text=(
+                    '<div class="result results_links">'
+                    '<h2 class="result__title">'
+                    '<a class="result__a" '
+                    'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fddg.example%2Fpath%3Fa%3D1%26b%3D2&amp;rut=abc">'
+                    "DDG <b>Title</b></a></h2>"
+                    '<a class="result__snippet" href="x">'
+                    "DDG snippet &amp; more</a>"
+                    "</div>"
+                    '<div class="result results_links">'
+                    '<a class="result-link" href="https://ddg.example/second">'
+                    "Second Title</a>"
+                    '<div class="result-snippet">Second snippet</div>'
+                    "</div>"
+                ),
+            )
+        raise AssertionError(f"unexpected host: {host}")
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_provider", "expected_url", "expected_title"),
+    [
+        (
+            WebToolsConfig(
+                provider="auto",
+                tavily_api_key="tv-secret-key-1234",
+                serper_api_key="serper-secret-key-1234",
+                brave_api_key="brave-secret-key-1234",
+            ),
+            "tavily",
+            "https://tavily.example/result",
+            "Tavily Title",
+        ),
+        (
+            WebToolsConfig(
+                provider="auto",
+                serper_api_key="serper-secret-key-1234",
+                brave_api_key="brave-secret-key-1234",
+            ),
+            "serper",
+            "https://serper.example/result",
+            "Serper Title",
+        ),
+        (
+            WebToolsConfig(
+                provider="auto",
+                brave_api_key="brave-secret-key-1234",
+            ),
+            "brave",
+            "https://brave.example/result",
+            "Brave Title",
+        ),
+        (
+            WebToolsConfig(provider="auto"),
+            "duckduckgo",
+            "https://ddg.example/path?a=1&b=2",
+            "DDG Title",
+        ),
+        (
+            WebToolsConfig(
+                provider="duckduckgo",
+                tavily_api_key="tv-secret-key-1234",
+            ),
+            "duckduckgo",
+            "https://ddg.example/path?a=1&b=2",
+            "DDG Title",
+        ),
+    ],
+)
+async def test_web_search_provider_routing_parsing_and_limits(
+    config: WebToolsConfig,
+    expected_provider: str,
+    expected_url: str,
+    expected_title: str,
+) -> None:
+    requests_seen: list[httpx.Request] = []
+    store = FakeAuditStore()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            _provider_responses(requests_seen)
+        )
+    ) as client:
+        tools = WebTools(config, client=client, store=store)
+        result = await tools.web_search("  最新消息  ", limit=5)
+        assert result["ok"] is True
+        assert result["provider"] == expected_provider
+        assert result["query"] == "最新消息"
+        assert result["results"][0]["title"] == expected_title
+        assert result["results"][0]["url"] == expected_url
+        assert result["results"][0]["snippet"]
+        if expected_provider == "duckduckgo":
+            assert result["results"][0]["snippet"] == "DDG snippet & more"
+            assert result["results"][1]["url"] == "https://ddg.example/second"
+        # Limit is clamped into 1..8 for request parameters.
+        await tools.web_search("最新消息", limit=99)
+        if expected_provider in {"tavily", "serper"}:
+            body = json.loads(requests_seen[-1].content.decode("utf-8"))
+            assert body.get("max_results", body.get("num")) == 8
+        elif expected_provider == "brave":
+            assert requests_seen[-1].url.params.get("count") == "8"
+    web_audits = [
+        item for item in store.audits if item["event_type"] == "web_op"
+    ]
+    assert len(web_audits) >= 2
+    assert all(
+        item["detail"]["operation"] == "web_search"
+        for item in web_audits
+    )
+
+
+async def test_web_search_errors_redact_keys_and_never_raise() -> None:
+    secret = "tv-super-secret-key-9999"
+    store = FakeAuditStore()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        raise httpx.ConnectError(f"network failed using {secret}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(
+                provider="tavily",
+                tavily_api_key=secret,
+            ),
+            client=client,
+            store=store,
+        )
+        failed = await tools.web_search("查询")
+    assert failed["ok"] is False
+    assert failed["error"]
+    assert failed["message"]
+    assert secret not in json.dumps(failed, ensure_ascii=False)
+    assert secret not in json.dumps(store.audits, ensure_ascii=False)
+
+    def status_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            429,
+            json={"error": f"rate limited {secret}"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(status_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(
+                provider="tavily",
+                tavily_api_key=secret,
+            ),
+            client=client,
+            store=store,
+        )
+        limited = await tools.web_search("查询")
+    assert limited["ok"] is False
+    assert secret not in json.dumps(limited, ensure_ascii=False)
+
+    def parse_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json"},
+            content=b"not-json",
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(parse_handler)
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(
+                provider="tavily",
+                tavily_api_key=secret,
+            ),
+            client=client,
+        )
+        parse_failed = await tools.web_search("查询")
+    assert parse_failed["ok"] is False
+    assert parse_failed["error"] == "parse_error"
+    assert secret not in json.dumps(parse_failed, ensure_ascii=False)
+
+    # Missing explicit provider key also returns structured error.
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={})
+        )
+    ) as client:
+        tools = WebTools(
+            WebToolsConfig(provider="serper"), client=client
+        )
+        missing_key = await tools.web_search("查询")
+    assert missing_key["ok"] is False
+    assert missing_key["error"] == "missing_api_key"
+
+
+async def test_web_tools_disabled_and_direct_web_disabled_errors() -> None:
+    store = FakeAuditStore()
+    tools = WebTools(
+        WebToolsConfig(),
+        enabled=False,
+        store=store,
+    )
+    search_result = await tools.web_search("查询")
+    fetch_result = await tools.fetch_url("https://93.184.216.34/")
+    assert search_result == {
+        "ok": False,
+        "error": "web_disabled",
+        "message": "当前 Bot 未开启联网能力",
+    }
+    assert fetch_result == search_result
+    assert all(
+        item["event_type"] == "web_op"
+        and item["detail"]["error"] == "web_disabled"
+        for item in store.audits
+    )
+
+
+def test_web_config_env_and_public_view_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "serper")
+    monkeypatch.setenv("TAVILY_API_KEY", "tv-env-secret")
+    monkeypatch.setenv("SERPER_API_KEY", "serper-env-secret")
+    monkeypatch.setenv("BRAVE_API_KEY", "brave-env-secret")
+    monkeypatch.setenv("WEB_FETCH_TIMEOUT_SECONDS", "7.5")
+    monkeypatch.setenv("WEB_FETCH_MAX_CHARS", "1234")
+    env_config = WebToolsConfig()
+    assert env_config.provider == "serper"
+    assert env_config.tavily_api_key == "tv-env-secret"
+    assert env_config.serper_api_key == "serper-env-secret"
+    assert env_config.brave_api_key == "brave-env-secret"
+    assert env_config.fetch_timeout_seconds == 7.5
+    assert env_config.fetch_max_chars == 1234
+
+    bot = BotConfig(
+        id="xiaohe",
+        display_name="小禾",
+        account_id="xiaohe",
+        bot_token="test-token",
+        enable_web=False,
+    )
+    config = RuntimeConfig(
+        control_host="127.0.0.1",
+        control_port=8788,
+        chat_server_url="http://127.0.0.1:1",
+        bots_dir=tmp_path / "bots",
+        defaults=RuntimeDefaults(
+            llm=LlmConfig(
+                base_url="http://127.0.0.1:1/v1",
+                model="mock-model",
+                triage_model="mock-model",
+                context_window_tokens=32000,
+            ),
+            web=env_config,
+        ),
+        bots=[bot],
+    )
+    view = build_public_config_view(config)
+    dumped = json.dumps(view, ensure_ascii=False)
+    for secret in (
+        "tv-env-secret",
+        "serper-env-secret",
+        "brave-env-secret",
+    ):
+        assert secret not in dumped
+    assert view["web"] == {
+        "provider": "serper",
+        "tavilyKeyConfigured": True,
+        "serperKeyConfigured": True,
+        "braveKeyConfigured": True,
+    }
+    assert view["bots"][0]["enableWeb"] is False
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
+    assert "WEB_SEARCH_PROVIDER=auto" in env_example
+    assert "TAVILY_API_KEY" in env_example
+    assert "SERPER_API_KEY" in env_example
+    assert "BRAVE_API_KEY" in env_example
+    example_config = load_config(
+        repo_root / "bots.yaml.example",
+        env={
+            "WEB_SEARCH_PROVIDER": "brave",
+            "BRAVE_API_KEY": "example-brave-key",
+            "WEB_FETCH_TIMEOUT_SECONDS": "9",
+            "WEB_FETCH_MAX_CHARS": "2222",
+        },
+    )
+    assert example_config.defaults.web.provider == "brave"
+    assert example_config.defaults.web.brave_api_key == "example-brave-key"
+    assert example_config.defaults.web.fetch_timeout_seconds == 9.0
+    assert example_config.defaults.web.fetch_max_chars == 2222
+    assert all(bot.enable_web is True for bot in example_config.bots)
+
+    template = (
+        repo_root / "agent_runtime" / "templates" / "AGENT.md"
+    ).read_text(encoding="utf-8")
+    assert "web_search" in template
+    assert "fetch_url" in template
+    assert (
+        "查到信息后请用平时和朋友聊天的自然口吻转述，"
+        "不要粘贴搜索报告、不要列一二三点或生硬甩一堆链接。"
+        in template
+    )
+
+
+def test_tool_registry_dynamic_web_visibility_and_descriptions() -> None:
+    store = FakeAuditStore()
+    registry = ToolRegistry(
+        web_config=WebToolsConfig(),
+        store=store,
+        enable_web=True,
+    )
+    assert "web_search" in registry.names
+    assert "fetch_url" in registry.names
+    for name in ("web_search", "fetch_url"):
+        description = next(
+            tool["function"]["description"]
+            for tool in registry.export_tools()
+            if tool["function"]["name"] == name
+        )
+        assert (
+            "查到信息后请用平时和朋友聊天的自然口吻转述，"
+            "不要粘贴搜索报告、不要列一二三点或生硬甩一堆链接。"
+            in description
+        )
+    registry.set_enable_web(False)
+    assert "web_search" not in registry.names
+    assert "fetch_url" not in registry.names
+    disabled_result = json.loads(
+        asyncio.run(
+            registry.execute(
+                "web_search",
+                {"query": "test"},
+                TurnContext(
+                    channel_type="cli",
+                    channel_id="terminal",
+                    channel_label="终端 CLI",
+                ),
+            )
+        )
+    )
+    assert disabled_result["ok"] is False
+    assert disabled_result["error"] == "web_disabled"
+    registry.set_enable_web(True)
+    assert "web_search" in registry.names
+    assert "fetch_url" in registry.names
+
+    bot_disabled = ToolRegistry(
+        bot_config=BotConfig(
+            id="x",
+            display_name="X",
+            account_id="x",
+            enable_web=False,
+        ),
+    )
+    assert bot_disabled.enable_web is False
+    assert "web_search" not in bot_disabled.names
+
+
+async def test_enable_web_hot_toggle_persist_and_reload(
+    tmp_path: Path,
+) -> None:
+    yaml_path = tmp_path / "bots.yaml"
+    yaml_path.write_text(
+        (
+            "runtime:\n"
+            f"  bots_dir: \"{(tmp_path / 'bots').as_posix()}\"\n"
+            "providers:\n"
+            "  deepseek:\n"
+            "    base_url: \"https://deepseek.test/v1\"\n"
+            "    api_key: \"sk-global-secret\"\n"
+            "    default_model: \"deepseek-chat\"\n"
+            "defaults:\n"
+            "  llm:\n"
+            "    provider: \"deepseek\"\n"
+            "    base_url: \"https://deepseek.test/v1\"\n"
+            "    api_key: \"sk-global-secret\"\n"
+            "    model: \"deepseek-chat\"\n"
+            "    triage_model: \"deepseek-triage\"\n"
+            "  web:\n"
+            "    provider: \"auto\"\n"
+            "    tavily_api_key: \"tv-hot-secret\"\n"
+            "bots:\n"
+            "  - id: \"xiaohe\"\n"
+            "    display_name: \"小禾\"\n"
+            "    account_id: \"xiaohe\"\n"
+            "    enable_web: true\n"
+        ),
+        encoding="utf-8",
+    )
+    config = load_config(yaml_path, env={})
+    manager = AgentRuntimeManager(
+        config,
+        llm_factory=lambda _bot, resolved: _RecordingLLM(resolved),
+        adapter_factory=lambda _bot, _actor, _cfg: _RecordingAdapter(),
+        start_control_bus=False,
+        read_delay_range=(0.0, 0.0),
+        in_flight_wait_sec=0.0,
+    )
+    await manager.start()
+    try:
+        actor = manager.actors["xiaohe"]
+        assert actor.enable_web is True
+        assert actor.tool_registry.enable_web is True
+        assert "web_search" in actor.tool_registry.names
+        assert (
+            actor.tool_registry.web_config is config.defaults.web
+        )
+        assert actor.web_config is config.defaults.web
+
+        disabled = await update_bot_runtime_config(
+            manager, "xiaohe", {"enableWeb": False}
+        )
+        assert disabled["bots"][0]["enableWeb"] is False
+        assert config.bots[0].enable_web is False
+        assert actor.enable_web is False
+        assert actor.tool_registry.enable_web is False
+        assert "web_search" not in actor.tool_registry.names
+        assert "fetch_url" not in actor.tool_registry.names
+        disabled_call = json.loads(
+            await actor.tool_registry.execute(
+                "web_search",
+                {"query": "test"},
+                TurnContext(
+                    channel_type="cli",
+                    channel_id="terminal",
+                    channel_label="终端 CLI",
+                ),
+            )
+        )
+        assert disabled_call["error"] == "web_disabled"
+
+        enabled = await update_bot_runtime_config(
+            manager, "xiaohe", {"enable_web": True}
+        )
+        assert enabled["bots"][0]["enableWeb"] is True
+        assert actor.tool_registry.enable_web is True
+        assert "web_search" in actor.tool_registry.names
+        assert "fetch_url" in actor.tool_registry.names
+
+        await update_bot_runtime_config(
+            manager, "xiaohe", {"enableWeb": False}
+        )
+        assert "web_search" not in actor.tool_registry.names
+    finally:
+        await manager.stop()
+
+    override_path = tmp_path / "bots" / "_runtime_overrides.json"
+    assert override_path.is_file()
+    persisted = json.loads(override_path.read_text(encoding="utf-8"))
+    assert persisted["bots"]["xiaohe"]["enable_web"] is False
+    assert "tv-hot-secret" not in override_path.read_text(encoding="utf-8")
+    reloaded = load_config(yaml_path, env={})
+    apply_overrides_to_config(
+        reloaded, load_runtime_overrides(tmp_path / "bots")
+    )
+    assert reloaded.bots[0].enable_web is False
+    assert build_public_config_view(reloaded)["bots"][0]["enableWeb"] is False
+    assert "tv-hot-secret" not in json.dumps(
+        build_public_config_view(reloaded)
+    )

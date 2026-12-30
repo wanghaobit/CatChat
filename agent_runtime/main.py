@@ -174,6 +174,13 @@ class AgentRuntimeManager:
                         self.feed_read_delay_range
                     )
                 actor_params.setdefault("runtime_config", self.config)
+                actor_params.setdefault(
+                    "web_config", self.config.defaults.web
+                )
+                actor_params.setdefault(
+                    "enable_web",
+                    bool(getattr(bot, "enable_web", True)),
+                )
                 actor_params.update(self.actor_kwargs)
                 actor = BotActor(
                     bot_config=bot,

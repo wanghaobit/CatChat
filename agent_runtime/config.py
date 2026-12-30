@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,83 @@ DEFAULT_MAX_ACTIVE_SKILLS = 30
 DEFAULT_AUTO_CREATE_COOLDOWN_TURNS = 20
 DEFAULT_AUTO_CREATE_COOLDOWN_HOURS = 24
 DEFAULT_SIMILARITY_BLOCK_THRESHOLD = 0.45
+WEB_SEARCH_PROVIDERS = frozenset(
+    {"auto", "tavily", "serper", "brave", "duckduckgo"}
+)
+
+
+def _env_text(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None or not str(value).strip():
+        return default
+    return str(value)
+
+
+def _positive_float(value: Any, default: float) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+def _positive_int(value: Any, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return default
+    return number if number > 0 else default
+
+
+@dataclass
+class WebToolsConfig:
+    provider: str = field(
+        default_factory=lambda: _env_text("WEB_SEARCH_PROVIDER", "auto")
+    )
+    tavily_api_key: str = field(
+        default_factory=lambda: _env_text("TAVILY_API_KEY", "")
+    )
+    serper_api_key: str = field(
+        default_factory=lambda: _env_text("SERPER_API_KEY", "")
+    )
+    brave_api_key: str = field(
+        default_factory=lambda: _env_text("BRAVE_API_KEY", "")
+    )
+    fetch_timeout_seconds: float = field(
+        default_factory=lambda: _env_text(
+            "WEB_FETCH_TIMEOUT_SECONDS", "15.0"
+        )
+    )
+    fetch_max_chars: int = field(
+        default_factory=lambda: _env_text("WEB_FETCH_MAX_CHARS", "8000")
+    )
+
+    def __post_init__(self) -> None:
+        provider = (
+            str(self.provider or "auto").strip().lower() or "auto"
+        )
+        if provider not in WEB_SEARCH_PROVIDERS:
+            provider = "auto"
+        self.provider = provider
+        self.tavily_api_key = (
+            "" if self.tavily_api_key is None else str(self.tavily_api_key).strip()
+        )
+        self.serper_api_key = (
+            "" if self.serper_api_key is None else str(self.serper_api_key).strip()
+        )
+        self.brave_api_key = (
+            "" if self.brave_api_key is None else str(self.brave_api_key).strip()
+        )
+        self.fetch_timeout_seconds = _positive_float(
+            self.fetch_timeout_seconds, 15.0
+        )
+        self.fetch_max_chars = _positive_int(
+            self.fetch_max_chars, 8000
+        )
 
 
 def _clamp_drive(value: Any) -> int:
@@ -377,6 +454,7 @@ class BotConfig(BaseModel):
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
     timezone: str = ""
     enable_shell: bool = False
+    enable_web: bool = True
     use_custom_llm: bool = False
     llm: dict[str, Any] = Field(default_factory=dict)
 
@@ -389,6 +467,8 @@ class BotConfig(BaseModel):
         if not isinstance(value, Mapping):
             return value
         raw = dict(value)
+        if "enableWeb" in raw and "enable_web" not in raw:
+            raw["enable_web"] = raw.pop("enableWeb")
         old_group = raw.get("group_interest_threshold", 55)
         old_feed = raw.get("feed_interest_threshold", 58)
         for key, old_value in (
@@ -583,6 +663,21 @@ class BotConfig(BaseModel):
         return resolved
 
 
+_WEB_CONFIG_ALIASES = {
+    "provider": "provider",
+    "tavily_api_key": "tavily_api_key",
+    "tavilyApiKey": "tavily_api_key",
+    "serper_api_key": "serper_api_key",
+    "serperApiKey": "serper_api_key",
+    "brave_api_key": "brave_api_key",
+    "braveApiKey": "brave_api_key",
+    "fetch_timeout_seconds": "fetch_timeout_seconds",
+    "fetchTimeoutSeconds": "fetch_timeout_seconds",
+    "fetch_max_chars": "fetch_max_chars",
+    "fetchMaxChars": "fetch_max_chars",
+}
+
+
 class RuntimeDefaults(BaseModel):
     """Shared defaults applied to every bot unless overridden."""
 
@@ -590,6 +685,7 @@ class RuntimeDefaults(BaseModel):
 
     llm: LlmConfig = Field(default_factory=LlmConfig)
     skills: SkillsPolicyConfig = Field(default_factory=SkillsPolicyConfig)
+    web: WebToolsConfig = Field(default_factory=WebToolsConfig)
     timezone: str = ""
 
     @field_validator("llm", mode="before")
@@ -601,6 +697,26 @@ class RuntimeDefaults(BaseModel):
     @classmethod
     def _coerce_skills(cls, value: Any) -> Any:
         return {} if value is None else value
+
+    @field_validator("web", mode="before")
+    @classmethod
+    def _coerce_web(cls, value: Any) -> Any:
+        if value is None:
+            return WebToolsConfig()
+        if isinstance(value, WebToolsConfig):
+            return value
+        if isinstance(value, Mapping):
+            data: dict[str, Any] = {}
+            for key, item in value.items():
+                mapped = _WEB_CONFIG_ALIASES.get(str(key))
+                if mapped is not None:
+                    data[mapped] = item
+            return WebToolsConfig(**data)
+        return value
+
+
+# Alias matching the conceptual "DefaultsConfig" name.
+DefaultsConfig = RuntimeDefaults
 
 
 class RuntimeConfig(BaseModel):
@@ -663,6 +779,10 @@ class RuntimeConfig(BaseModel):
     def skills(self) -> SkillsPolicyConfig:
         return self.defaults.skills
 
+    @property
+    def web(self) -> WebToolsConfig:
+        return self.defaults.web
+
     @classmethod
     def from_yaml(
         cls,
@@ -704,6 +824,33 @@ class RuntimeConfig(BaseModel):
             timezone_value = source_env.get("CLAWCHAT_TIMEZONE", "")
         merged["timezone"] = str(timezone_value or "").strip()
         config = cls.model_validate(merged)
+        raw_web = defaults_section.get("web")
+        explicit_web_fields: set[str] = set()
+        if isinstance(raw_web, Mapping):
+            for key in raw_web:
+                mapped = _WEB_CONFIG_ALIASES.get(str(key))
+                if mapped is not None:
+                    explicit_web_fields.add(mapped)
+        env_web_defaults = {
+            "provider": source_env.get("WEB_SEARCH_PROVIDER", "auto"),
+            "tavily_api_key": source_env.get("TAVILY_API_KEY", ""),
+            "serper_api_key": source_env.get("SERPER_API_KEY", ""),
+            "brave_api_key": source_env.get("BRAVE_API_KEY", ""),
+            "fetch_timeout_seconds": source_env.get(
+                "WEB_FETCH_TIMEOUT_SECONDS", "15.0"
+            ),
+            "fetch_max_chars": source_env.get(
+                "WEB_FETCH_MAX_CHARS", "8000"
+            ),
+        }
+        web_values: dict[str, Any] = {
+            name: getattr(config.defaults.web, name)
+            for name in env_web_defaults
+        }
+        for name, env_default in env_web_defaults.items():
+            if name not in explicit_web_fields:
+                web_values[name] = env_default
+        config.defaults.web = WebToolsConfig(**web_values)
         # Pydantic may copy nested models during validation; ensure references
         # to the defaults/providers are always attached.
         for bot in config.bots:
@@ -743,7 +890,9 @@ def load_bots_config(
 
 
 __all__ = [
+    "WEB_SEARCH_PROVIDERS",
     "BotConfig",
+    "DefaultsConfig",
     "HeartbeatConfig",
     "LlmConfig",
     "ProviderConfig",
@@ -751,6 +900,7 @@ __all__ = [
     "RuntimeDefaults",
     "SkillsPolicyConfig",
     "SocialDriveConfig",
+    "WebToolsConfig",
     "expand_env_vars",
     "load_bots_config",
     "load_config",

@@ -16,6 +16,7 @@ from .tools.memory_tools import MemoryTools
 from .tools.reminder_tools import ReminderTools
 from .tools.shell import ShellTools
 from .tools.skill_tools import SkillTools
+from .tools.web_tools import WebTools, WebToolsConfig, _coerce_web_config
 
 
 @dataclass
@@ -147,6 +148,36 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "like_feed_post": (
         "给某条动态点赞。",
         _schema_object({"post_id": _str_prop("动态 ID")}, ["post_id"]),
+    ),
+    "web_search": (
+        (
+            "联网搜索最新信息（受 Bot 的 enable_web 开关控制）。"
+            "查到信息后请用平时和朋友聊天的自然口吻转述，不要粘贴搜索报告、"
+            "不要列一二三点或生硬甩一堆链接。"
+        ),
+        _schema_object(
+            {
+                "query": _str_prop("要搜索的关键词"),
+                "limit": _int_prop("可选：返回条数，1-8，默认 5", 5),
+            },
+            ["query"],
+        ),
+    ),
+    "fetch_url": (
+        (
+            "打开公开网页阅读正文（受 Bot 的 enable_web 开关控制，禁止内网地址）。"
+            "查到信息后请用平时和朋友聊天的自然口吻转述，不要粘贴搜索报告、"
+            "不要列一二三点或生硬甩一堆链接。"
+        ),
+        _schema_object(
+            {
+                "url": _str_prop("要读取的公开 http/https 网页 URL"),
+                "max_chars": _int_prop(
+                    "可选：最多返回字符数，默认按配置，上限 12000"
+                ),
+            },
+            ["url"],
+        ),
     ),
     "read_memory": (
         "读取当前最新 MEMORY.md 与 USER.md。",
@@ -374,6 +405,9 @@ class ToolRegistry:
         *,
         bot_config: Any | None = None,
         enable_shell: bool | None = None,
+        enable_web: bool | None = None,
+        web_config: WebToolsConfig | Mapping[str, Any] | None = None,
+        web_client: Any | None = None,
         turn_context: TurnContext | None = None,
         workspace: Any | None = None,
         store: Any | None = None,
@@ -390,9 +424,26 @@ class ToolRegistry:
         self._skill_manager_override = skill_manager
         self._adapters_override = adapters
         self._get_adapter_cb = get_adapter
+        self._web_config_explicit = web_config is not None
+        resolved_web_config = web_config
+        if resolved_web_config is None and actor is not None:
+            resolved_web_config = getattr(actor, "web_config", None)
+        if resolved_web_config is None and actor is not None:
+            runtime_config = getattr(actor, "runtime_config", None)
+            defaults = getattr(runtime_config, "defaults", None)
+            if defaults is not None:
+                resolved_web_config = getattr(defaults, "web", None)
+        self.web_config = _coerce_web_config(resolved_web_config)
+        self.web_client = web_client
         if enable_shell is None:
             enable_shell = bool(getattr(self.bot_config, "enable_shell", False))
         self.enable_shell = bool(enable_shell)
+        self._web_explicit = enable_web is not None
+        if enable_web is None:
+            enable_web = bool(
+                getattr(self.bot_config, "enable_web", True)
+            )
+        self.enable_web = bool(enable_web)
         self._tools: dict[str, dict[str, Any]] = {}
         if auto_register:
             self._register_builtin_tools()
@@ -441,6 +492,8 @@ class ToolRegistry:
             "create_feed_post": self._tool_create_feed_post,
             "reply_feed_post": self._tool_reply_feed_post,
             "like_feed_post": self._tool_like_feed_post,
+            "web_search": self._tool_web_search,
+            "fetch_url": self._tool_fetch_url,
             "read_memory": self._tool_read_memory,
             "append_memory": self._tool_append_memory,
             "update_memory_section": self._tool_update_memory_section,
@@ -466,6 +519,8 @@ class ToolRegistry:
         for name in TOOL_ORDER:
             if name in {"run_shell", "start_background_job"} and not self.enable_shell:
                 continue
+            if name in {"web_search", "fetch_url"} and not self.enable_web:
+                continue
             description, parameters = TOOL_SCHEMAS[name]
             self._tools[name] = self._make_tool(
                 name, description, parameters, handlers[name]
@@ -479,6 +534,15 @@ class ToolRegistry:
             getattr(self.bot_config, "enable_shell", self.enable_shell)
         )
         self.set_enable_shell(self.enable_shell)
+        if not self._web_config_explicit:
+            actor_web_config = getattr(actor, "web_config", None)
+            if actor_web_config is not None:
+                self.web_config = _coerce_web_config(actor_web_config)
+        if not self._web_explicit:
+            self.enable_web = bool(
+                getattr(self.bot_config, "enable_web", self.enable_web)
+            )
+        self.set_enable_web(self.enable_web)
 
     def set_enable_shell(self, enabled: bool) -> None:
         self.enable_shell = bool(enabled)
@@ -495,6 +559,23 @@ class ToolRegistry:
                     )
         else:
             for name in shell_tools:
+                self._tools.pop(name, None)
+
+    def set_enable_web(self, enabled: bool) -> None:
+        self.enable_web = bool(enabled)
+        web_tools = {
+            "web_search": self._tool_web_search,
+            "fetch_url": self._tool_fetch_url,
+        }
+        if self.enable_web:
+            for name, handler in web_tools.items():
+                if name not in self._tools:
+                    description, parameters = TOOL_SCHEMAS[name]
+                    self._tools[name] = self._make_tool(
+                        name, description, parameters, handler
+                    )
+        else:
+            for name in web_tools:
                 self._tools.pop(name, None)
 
     set_actor = bind_actor
@@ -620,6 +701,16 @@ class ToolRegistry:
             raise RuntimeError("workspace dependency is not configured")
         return ShellTools(self.workspace, enabled=self.enable_shell)
 
+    def _web_tools(self) -> WebTools:
+        return WebTools(
+            self.web_config,
+            enabled=self.enable_web,
+            actor=self.actor,
+            store=self.store,
+            bot_config=self.bot_config,
+            client=self.web_client,
+        )
+
     def _reminder_tools(self) -> ReminderTools:
         return ReminderTools(
             store=self.store,
@@ -704,6 +795,36 @@ class ToolRegistry:
         self, args: dict[str, Any], ctx: TurnContext
     ) -> Any:
         return await self._feed_tools().like_feed_post(args.get("post_id", ""), ctx)
+
+    async def _tool_web_search(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        if not self.enable_web:
+            return {
+                "ok": False,
+                "error": "web_disabled",
+                "message": "当前 Bot 未开启联网能力",
+            }
+        return await self._web_tools().web_search(
+            args.get("query", ""),
+            limit=int(args.get("limit", 5) or 5),
+            ctx=ctx,
+        )
+
+    async def _tool_fetch_url(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        if not self.enable_web:
+            return {
+                "ok": False,
+                "error": "web_disabled",
+                "message": "当前 Bot 未开启联网能力",
+            }
+        return await self._web_tools().fetch_url(
+            args.get("url", ""),
+            max_chars=args.get("max_chars"),
+            ctx=ctx,
+        )
 
     async def _tool_read_memory(self, args: dict[str, Any], ctx: TurnContext) -> Any:
         del args, ctx
@@ -1082,6 +1203,12 @@ class ToolRegistry:
             arguments = arguments_json
         tool = self._tools.get(name)
         if tool is None:
+            if name in {"web_search", "fetch_url"} and not self.enable_web:
+                return self._error_json(
+                    "web_disabled",
+                    "当前 Bot 未开启联网能力",
+                    tool=name,
+                )
             return self._error_json(
                 "unknown_tool",
                 f"unknown tool: {name}",
