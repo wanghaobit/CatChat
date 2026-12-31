@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 import time
 import uuid
@@ -257,6 +258,8 @@ def _conv_label(
 class ChatTools:
     """Chat-facing tools bound to a bot actor and the active TurnContext."""
 
+    DEFAULT_IMAGE_DEDUP_WINDOW_SECONDS = 90.0
+
     def __init__(
         self,
         actor: Any | None = None,
@@ -266,6 +269,8 @@ class ChatTools:
         bot_config: Any | None = None,
         adapters: dict[str, Any] | None = None,
         get_adapter: Any | None = None,
+        image_dedup_window_seconds: float = DEFAULT_IMAGE_DEDUP_WINDOW_SECONDS,
+        clock: Any | None = None,
     ) -> None:
         self.actor = actor
         self._workspace_override = workspace
@@ -273,6 +278,57 @@ class ChatTools:
         self._bot_config_override = bot_config
         self._adapters_override = adapters
         self._get_adapter_cb = get_adapter
+        self._image_dedup_window_seconds = max(0.0, float(image_dedup_window_seconds))
+        self._clock = clock or time.monotonic
+        # (channel_id, resolved_image_path) -> (fingerprint, sent_monotonic_ts)
+        self._recent_sent_images: dict[
+            tuple[str, str], tuple[tuple[str, int, int], float]
+        ] = {}
+
+    @staticmethod
+    def _image_fingerprint(resolved_path: str) -> tuple[str, int, int]:
+        try:
+            st = os.stat(resolved_path)
+            return (resolved_path, int(st.st_size), int(st.st_mtime_ns))
+        except OSError:
+            return (resolved_path, -1, -1)
+
+    def _prune_recent_sent_images(self, now: float) -> None:
+        window = self._image_dedup_window_seconds
+        if window <= 0.0:
+            self._recent_sent_images.clear()
+            return
+        expired = [
+            key
+            for key, (_fp, sent_ts) in self._recent_sent_images.items()
+            if (now - sent_ts) >= window
+        ]
+        for key in expired:
+            self._recent_sent_images.pop(key, None)
+
+    def _is_duplicate_image(self, channel_id: str, resolved_path: str) -> bool:
+        if self._image_dedup_window_seconds <= 0.0:
+            return False
+        now = float(self._clock())
+        self._prune_recent_sent_images(now)
+        entry = self._recent_sent_images.get((str(channel_id), resolved_path))
+        if entry is None:
+            return False
+        prev_fp, sent_ts = entry
+        if (now - sent_ts) >= self._image_dedup_window_seconds:
+            self._recent_sent_images.pop((str(channel_id), resolved_path), None)
+            return False
+        return prev_fp == self._image_fingerprint(resolved_path)
+
+    def _record_sent_image(self, channel_id: str, resolved_path: str) -> None:
+        if self._image_dedup_window_seconds <= 0.0:
+            return
+        now = float(self._clock())
+        self._prune_recent_sent_images(now)
+        self._recent_sent_images[(str(channel_id), resolved_path)] = (
+            self._image_fingerprint(resolved_path),
+            now,
+        )
 
     # ------------------------------------------------------------------
     # Dependency accessors
@@ -787,6 +843,28 @@ class ChatTools:
                     "message": "话题已经推进，放弃过时回复",
                 }
 
+        if resolved_image_path is not None:
+            target_channel_id = str(getattr(ctx, "channel_id", "") or "")
+            if self._is_duplicate_image(target_channel_id, resolved_image_path):
+                self._audit(
+                    "duplicate_image_suppressed",
+                    ctx,
+                    {
+                        "tool": "send_reply",
+                        "channel_id": target_channel_id,
+                        "image_path": resolved_image_path,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "duplicate_image_suppressed",
+                    "message": (
+                        "这张图片刚才已经发给当前会话了，无需重复发送；"
+                        "如果只需补充文字说明，请不要附带 image_path。"
+                    ),
+                    "image_path": resolved_image_path,
+                }
+
         adapter = self._adapter_for(
             str(getattr(ctx, "channel_type", "")),
             getattr(ctx, "channel_id", None),
@@ -836,6 +914,11 @@ class ChatTools:
             return error
 
         message_id = _extract_message_id(result)
+        if resolved_image_path is not None:
+            self._record_sent_image(
+                str(getattr(ctx, "channel_id", "") or ""),
+                resolved_image_path,
+            )
         ctx.sent_count = int(getattr(ctx, "sent_count", 0) or 0) + 1
         ctx.last_sent_text = clean_text
         self._append_self_sent(
@@ -2023,6 +2106,29 @@ class ChatTools:
                 "error": "channel_not_found",
                 "alias": alias,
             }
+        if resolved_image_path is not None and self._is_duplicate_image(
+            str(target["id"]), resolved_image_path
+        ):
+            self._audit(
+                "duplicate_image_suppressed",
+                ctx,
+                {
+                    "tool": "send_to_channel",
+                    "channel_id": str(target["id"]),
+                    "alias": alias,
+                    "image_path": resolved_image_path,
+                },
+            )
+            return {
+                "ok": False,
+                "error": "duplicate_image_suppressed",
+                "message": (
+                    "这张图片刚才已经发给该会话了，无需重复发送；"
+                    "如果只需补充文字说明，请不要附带 image_path。"
+                ),
+                "channel_id": target["id"],
+                "image_path": resolved_image_path,
+            }
         nonce = uuid.uuid4().hex
         try:
             if resolved_file_path is not None:
@@ -2074,6 +2180,13 @@ class ChatTools:
             )
             return error
         message_id = _extract_message_id(result)
+        if resolved_image_path is not None:
+            self._record_sent_image(str(target["id"]), resolved_image_path)
+        if ctx is not None and str(target["id"]) == str(
+            getattr(ctx, "channel_id", "") or ""
+        ):
+            ctx.sent_count = int(getattr(ctx, "sent_count", 0) or 0) + 1
+            ctx.last_sent_text = clean_text
         meta: dict[str, Any] = {
             "cross_channel": True,
             "alias": alias,

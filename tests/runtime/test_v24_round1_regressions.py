@@ -719,3 +719,161 @@ def test_launcher_status_and_summary_deduplicate_ngrok_and_align_indentation(
         sum("https://demo.ngrok-free.dev" in line for line in summary_lines)
         == 1
     )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_image_guard_blocks_same_image_and_allows_updates(
+    tmp_path: Path,
+) -> None:
+    """Duplicate image guard prevents LLM double-sending the same generated file
+    to the same conversation, while allowing:
+    - sending the same image to a different conversation,
+    - sending after the file is overwritten with a newly generated image,
+    - sending again after the dedup window expires.
+    Also verifies send_to_channel targeting the current conversation increments
+    ctx.sent_count so turn_sent_guard does not double-send."""
+
+    from types import SimpleNamespace
+
+    workspace = BotWorkspace(tmp_path / "bot_ws")
+    workspace.ensure_initialized()
+    img = workspace.workspace_dir / "gen.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfirst-image-bytes")
+
+    sent_calls: list[dict[str, Any]] = []
+    now_box = [1000.0]
+
+    class _Adapter:
+        async def get_conversations(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "conv-dm",
+                    "type": "direct",
+                    "title": "",
+                    "members": [
+                        {
+                            "type": "user",
+                            "profile": {"id": "u1", "displayName": "小王"},
+                        }
+                    ],
+                },
+                {
+                    "id": "conv-group",
+                    "type": "group",
+                    "title": "画画群",
+                    "members": [],
+                },
+            ]
+
+        async def send_text(
+            self,
+            channel_id: str,
+            text: str,
+            *,
+            reply_to_id: str | None = None,
+            image_path: str | None = None,
+            client_nonce: str | None = None,
+            is_autonomous: bool | None = None,
+        ) -> dict[str, Any]:
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "text": text,
+                    "image_path": image_path,
+                }
+            )
+            return {"ok": True, "id": f"msg-{len(sent_calls)}"}
+
+        async def send_image(
+            self,
+            channel_id: str,
+            image_path: str,
+            text: str = "",
+            reply_to_message_id: str | None = None,
+            client_nonce: str | None = None,
+            is_autonomous: bool = False,
+        ) -> dict[str, Any]:
+            sent_calls.append(
+                {
+                    "channel_id": channel_id,
+                    "text": text,
+                    "image_path": image_path,
+                }
+            )
+            return {"ok": True, "id": f"msg-{len(sent_calls)}"}
+
+    adapter = _Adapter()
+    store = SessionStore(tmp_path / "session.sqlite")
+    try:
+        tools = ChatTools(
+            workspace=workspace,
+            store=store,
+            bot_config=SimpleNamespace(id="xiaohe", display_name="苏禾"),
+            adapters={"catchat_direct": adapter, "catchat_group": adapter},
+            image_dedup_window_seconds=90.0,
+            clock=lambda: now_box[0],
+        )
+        ctx = TurnContext(
+            channel_type="catchat_direct",
+            channel_id="conv-dm",
+            channel_label="私聊「小王」",
+            mandatory_reply=True,
+        )
+
+        # 1. First send_reply with image succeeds
+        r1 = await tools.send_reply("画好了你看~", ctx, image_path="gen.png")
+        assert r1["ok"] is True
+        assert ctx.sent_count == 1
+        assert len(sent_calls) == 1
+
+        # 2. Second send_reply with same image & different caption is blocked
+        r2 = await tools.send_reply("再给你发一遍看看", ctx, image_path="gen.png")
+        assert r2["ok"] is False
+        assert r2["error"] == "duplicate_image_suppressed"
+        assert len(sent_calls) == 1
+
+        # 3. Cross-tool send_to_channel to the SAME conversation is also blocked
+        r3 = await tools.send_to_channel(
+            "私聊「小王」", "换个工具发同张图", ctx, image_path="gen.png"
+        )
+        assert r3["ok"] is False
+        assert r3["error"] == "duplicate_image_suppressed"
+        assert len(sent_calls) == 1
+
+        # 4. Sending text-only follow-up without image_path still works
+        r4 = await tools.send_reply("顺便说一下配色我调亮了一点", ctx)
+        assert r4["ok"] is True
+        assert len(sent_calls) == 2
+
+        # 5. Forwarding the same image to a DIFFERENT conversation is allowed
+        r5 = await tools.send_to_channel(
+            "群聊「画画群」", "给群里也看看", ctx, image_path="gen.png"
+        )
+        assert r5["ok"] is True
+        assert len(sent_calls) == 3
+
+        # 6. Overwriting the file with newly generated bytes allows sending again
+        img.write_bytes(b"\x89PNG\r\n\x1a\nregenerated-second-image-bytes-longer")
+        r6 = await tools.send_reply("重画了一版", ctx, image_path="gen.png")
+        assert r6["ok"] is True
+        assert len(sent_calls) == 4
+
+        # 7. After dedup window expires, sending again is allowed
+        now_box[0] += 95.0
+        r7 = await tools.send_reply("隔了一会儿再发一次", ctx, image_path="gen.png")
+        assert r7["ok"] is True
+        assert len(sent_calls) == 5
+
+        # 8. send_to_channel targeting the CURRENT conversation increments ctx.sent_count
+        ctx2 = TurnContext(
+            channel_type="catchat_direct",
+            channel_id="conv-dm",
+            channel_label="私聊「小王」",
+            mandatory_reply=True,
+        )
+        r8 = await tools.send_to_channel("私聊「小王」", "跨工具发本会话", ctx2)
+        assert r8["ok"] is True
+        assert ctx2.sent_count == 1
+        assert ctx2.last_sent_text == "跨工具发本会话"
+    finally:
+        store.close()
