@@ -689,6 +689,148 @@ class ChatTools:
     # ------------------------------------------------------------------
     # Tools
     # ------------------------------------------------------------------
+    def _scene_event_world_tools(self) -> Any:
+        from .world_tools import WorldTools
+
+        actor = self.actor
+        existing = getattr(actor, "world_tools", None) if actor is not None else None
+        if existing is not None and callable(
+            getattr(existing, "_resolve_targets", None)
+        ) and callable(getattr(existing, "_invoke_adapter", None)):
+            return existing
+        runtime_config = (
+            getattr(actor, "runtime_config", None)
+            if actor is not None
+            else None
+        )
+        return WorldTools(
+            actor,
+            workspace=self.workspace,
+            store=self.store,
+            bot_config=self.bot_config,
+            adapters=self._adapters_override,
+            get_adapter=self._get_adapter_cb,
+            runtime_config=runtime_config,
+            chat_tools=self,
+        )
+
+    @staticmethod
+    def _scene_target_list(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, (list, tuple, set)):
+            return [
+                str(item).strip()
+                for item in value
+                if str(item or "").strip()
+            ]
+        return [str(value).strip()] if str(value or "").strip() else []
+
+    async def _resolve_scene_event_targets(
+        self, ctx: Any, targets: Any
+    ) -> list[str]:
+        raw_targets = self._scene_target_list(targets)
+        if not raw_targets:
+            return []
+        world_tools = self._scene_event_world_tools()
+        resolver = getattr(world_tools, "_resolve_targets", None)
+        resolved: Any = []
+        if callable(resolver):
+            try:
+                resolved = resolver(ctx, raw_targets)
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+            except Exception:  # noqa: BLE001 - best effort resolution
+                resolved = []
+        keys: list[str] = []
+        if isinstance(resolved, list):
+            for item in resolved:
+                if not isinstance(item, Mapping):
+                    continue
+                actor_type = str(
+                    item.get("actorType")
+                    or item.get("actor_type")
+                    or ""
+                ).strip().lower()
+                actor_id = str(
+                    item.get("actorId")
+                    or item.get("actor_id")
+                    or ""
+                ).strip()
+                if not actor_type or not actor_id:
+                    continue
+                key = f"{actor_type}:{actor_id}"
+                if key not in keys:
+                    keys.append(key)
+        if not keys:
+            for raw in raw_targets:
+                text = str(raw or "").strip()
+                if ":" in text:
+                    actor_type, actor_id = text.split(":", 1)
+                    actor_type = actor_type.strip().lower()
+                    actor_id = actor_id.strip()
+                    if actor_type in {"user", "bot"} and actor_id:
+                        key = f"{actor_type}:{actor_id}"
+                        if key not in keys:
+                            keys.append(key)
+        return keys
+
+    @staticmethod
+    def _world_event_occurred_at(ctx: Any) -> int:
+        raw: Any = getattr(ctx, "occurred_at", None)
+        if raw is None:
+            social = getattr(ctx, "social_context", None)
+            if isinstance(social, Mapping):
+                raw = (
+                    social.get("occurredAt")
+                    or social.get("occurred_at")
+                    or social.get("nowMs")
+                    or social.get("now_ms")
+                )
+        if raw is not None:
+            try:
+                value = int(raw)
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+        return int(time.time() * 1000)
+
+    async def _invoke_scene_event_adapter(
+        self,
+        ctx: Any,
+        method_name: str,
+        fields: dict[str, Any],
+    ) -> Any:
+        from .world_tools import _with_snake_aliases
+
+        world_tools = self._scene_event_world_tools()
+        invoke = getattr(world_tools, "_invoke_adapter", None)
+        if not callable(invoke):
+            return None
+        try:
+            result = invoke(
+                ctx,
+                method_name,
+                _with_snake_aliases(fields),
+            )
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+        except Exception as exc:  # noqa: BLE001 - world event best effort
+            self._audit(
+                "error",
+                ctx,
+                {
+                    "tool": "send_reply",
+                    "world_event": method_name,
+                    "message": str(exc),
+                },
+            )
+            return None
+
     async def send_reply(
         self,
         text: str,
@@ -696,9 +838,17 @@ class ChatTools:
         reply_to_index: int | None = None,
         image_path: str | None = None,
         file_path: str | None = None,
+        scene_action: str | None = None,
+        scene_action_targets: Any = None,
+        scene_action_kind: str | None = None,
+        end_world_event_id: str | None = None,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
         raw_text = "" if text is None else str(text)
+        scene_action_clean = " ".join(str(scene_action or "").split()).strip()
+        end_event_id = str(end_world_event_id or "").strip()
+        if not raw_text.strip() and scene_action_clean:
+            raw_text = f"（{scene_action_clean}）"
         has_image = bool(image_path is not None and str(image_path).strip())
         has_file = bool(file_path is not None and str(file_path).strip())
         if has_image and has_file:
@@ -921,6 +1071,7 @@ class ChatTools:
             )
         ctx.sent_count = int(getattr(ctx, "sent_count", 0) or 0) + 1
         ctx.last_sent_text = clean_text
+        ctx.last_sent_message_id = message_id
         self._append_self_sent(
             self.store,
             self._bot_id(),
@@ -958,6 +1109,45 @@ class ChatTools:
             response["image_path"] = resolved_image_path
         if resolved_file_path is not None:
             response["file_path"] = resolved_file_path
+        if scene_action_clean or end_event_id:
+            ctx.scene_action_reported = True
+            event_result: Any = None
+            if scene_action_clean:
+                target_keys = await self._resolve_scene_event_targets(
+                    ctx, scene_action_targets
+                )
+                kind_value = (
+                    "instant"
+                    if str(scene_action_kind or "").strip().lower()
+                    == "instant"
+                    else "ongoing"
+                )
+                fields: dict[str, Any] = {
+                    "conversationId": str(
+                        getattr(ctx, "channel_id", "") or ""
+                    ),
+                    "sourceMessageId": message_id,
+                    "occurredAt": self._world_event_occurred_at(ctx),
+                    "description": scene_action_clean,
+                    "targetIds": target_keys,
+                    "kind": kind_value,
+                    "source": "tool",
+                }
+                if end_event_id:
+                    fields["endEventIds"] = [end_event_id]
+                event_result = await self._invoke_scene_event_adapter(
+                    ctx, "report_world_event", fields
+                )
+            elif end_event_id:
+                fields = {
+                    "eventId": end_event_id,
+                    "event_id": end_event_id,
+                }
+                event_result = await self._invoke_scene_event_adapter(
+                    ctx, "end_world_event", fields
+                )
+            if event_result is not None:
+                response["scene_event"] = event_result
         return response
 
     async def send_card(

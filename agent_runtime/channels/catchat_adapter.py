@@ -70,6 +70,14 @@ _WORLD_FIELD_ALIASES: dict[str, str] = {
     "expected_places_version": "expectedPlacesVersion",
     "actor_type": "actorType",
     "actor_id": "actorId",
+    "occurred_at": "occurredAt",
+    "duration_seconds": "durationSeconds",
+    "target_ids": "targetIds",
+    "end_event_ids": "endEventIds",
+    "event_id": "eventId",
+    "scene_action_targets": "sceneActionTargets",
+    "scene_action_kind": "sceneActionKind",
+    "end_world_event_id": "endWorldEventId",
 }
 
 
@@ -2760,6 +2768,48 @@ class CatChatAdapter(ChannelAdapter):
         body = _camelize_world_fields(fields)
         result = await self._world_request(
             "POST", "/internal/world/user-note", json_body=body
+        )
+        self.invalidate_world_view_cache()
+        return result
+
+    async def report_world_event(
+        self,
+        payload: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        fields = _camelize_world_fields(payload, kwargs)
+        result = await self._world_request(
+            "POST", "/internal/world/events", json_body=fields
+        )
+        self.invalidate_world_view_cache()
+        return result
+
+    async def end_world_event(
+        self,
+        event_id: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        if isinstance(event_id, Mapping):
+            target = str(
+                event_id.get("eventId")
+                or event_id.get("event_id")
+                or event_id.get("id")
+                or ""
+            ).strip()
+        else:
+            target = str(event_id or "").strip()
+        if not target:
+            target = str(
+                kwargs.get("eventId") or kwargs.get("event_id") or ""
+            ).strip()
+        if not target:
+            return {
+                "ok": False,
+                "error": "validation_error",
+                "message": "eventId 不能为空",
+            }
+        result = await self._world_request(
+            "POST", f"/internal/world/events/{target}/end"
         )
         self.invalidate_world_view_cache()
         return result

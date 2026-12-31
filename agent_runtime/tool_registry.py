@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 from collections.abc import Callable, Mapping
@@ -40,6 +41,9 @@ class TurnContext:
     batch_events: list[Any] = field(default_factory=list)
     social_context: dict[str, Any] = field(default_factory=dict)
     world_tool_called: bool = False
+    scene_action_reported: bool = False
+    last_sent_message_id: str | None = None
+    occurred_at: int | None = None
 
     @property
     def channel(self) -> str:
@@ -709,6 +713,37 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
 TOOL_ORDER = list(TOOL_SCHEMAS.keys())
 
 
+_SEND_REPLY_WORLD_EXTRA_PROPERTIES: dict[str, Any] = {
+    "scene_action": _str_prop(
+        "可选：你在当前面对面物理现场刚做出的可观察肢体动作"
+        "（只描述自己的动作，绝不替别人写反应/心理；普通网聊勿填）"
+    ),
+    "scene_action_targets": _array_str_prop(
+        "可选：动作涉及的在场对象昵称列表（如 [\"南枝\"]、[\"用户\"]），"
+        "将自动解析为 actorType:actorId 列表"
+    ),
+    "scene_action_kind": {
+        "type": "string",
+        "enum": ["ongoing", "instant"],
+        "description": "可选：ongoing 持续动作（默认）或 instant 瞬时动作",
+        "default": "ongoing",
+    },
+    "end_world_event_id": _str_prop(
+        "可选：若你的动作结束了当前视野里某条 ongoing 现场事件"
+        "（如推开对方），填写该事件 ID"
+    ),
+}
+
+
+def send_reply_parameters(world_state_enabled: bool) -> dict[str, Any]:
+    parameters = copy.deepcopy(TOOL_SCHEMAS["send_reply"][1])
+    if world_state_enabled:
+        properties = parameters.setdefault("properties", {})
+        for key, value in _SEND_REPLY_WORLD_EXTRA_PROPERTIES.items():
+            properties[key] = copy.deepcopy(value)
+    return parameters
+
+
 class ToolRegistry:
     """Registers OpenAI tools and safely parses/executes model tool calls."""
 
@@ -866,6 +901,10 @@ class ToolRegistry:
             if name in world_names and not self.enable_world_state:
                 continue
             description, parameters = TOOL_SCHEMAS[name]
+            if name == "send_reply":
+                parameters = send_reply_parameters(
+                    self.enable_world_state
+                )
             self._tools[name] = self._make_tool(
                 name, description, parameters, handlers[name]
             )
@@ -942,6 +981,10 @@ class ToolRegistry:
         else:
             for name in world_names:
                 self._tools.pop(name, None)
+        if "send_reply" in self._tools:
+            self._tools["send_reply"]["parameters"] = send_reply_parameters(
+                self.enable_world_state
+            )
 
     set_actor = bind_actor
 
@@ -1151,6 +1194,18 @@ class ToolRegistry:
             reply_to_index=args.get("reply_to_index"),
             image_path=args.get("image_path"),
             file_path=args.get("file_path"),
+            scene_action=args.get(
+                "scene_action", args.get("sceneAction")
+            ),
+            scene_action_targets=args.get(
+                "scene_action_targets", args.get("sceneActionTargets")
+            ),
+            scene_action_kind=args.get(
+                "scene_action_kind", args.get("sceneActionKind")
+            ),
+            end_world_event_id=args.get(
+                "end_world_event_id", args.get("endWorldEventId")
+            ),
         )
 
     async def _tool_stay_silent(self, args: dict[str, Any], ctx: TurnContext) -> Any:
@@ -1782,6 +1837,18 @@ class ToolRegistry:
                 args["limit"] = self._normalize_web_search_limit(
                     args.get("limit")
                 )
+            if (
+                name == "send_reply"
+                and self.enable_world_state
+                and "text" not in args
+                and (
+                    args.get("scene_action")
+                    or args.get("sceneAction")
+                    or args.get("end_world_event_id")
+                    or args.get("endWorldEventId")
+                )
+            ):
+                args["text"] = ""
             args = self._coerce_arguments(args, tool["parameters"])
         except Exception as exc:  # noqa: BLE001 - bad args return JSON error
             return self._error_json(

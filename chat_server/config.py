@@ -16,6 +16,7 @@ DEFAULT_FEED_BOT_POST_HOURLY_LIMIT = 6
 DEFAULT_JWT_EXPIRE_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_WORLD_PROPOSAL_TTL_MINUTES = 20
 DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS = 180
+DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS = 150
 
 
 def env_first(
@@ -146,6 +147,9 @@ class ServerConfig:
     world_user_note_cooldown_seconds: int = (
         DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS
     )
+    world_event_ongoing_ttl_seconds: int = (
+        DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS
+    )
 
     def __post_init__(self) -> None:
         self.host = str(self.host)
@@ -169,6 +173,9 @@ class ServerConfig:
         )
         self.world_user_note_cooldown_seconds = max(
             0, int(self.world_user_note_cooldown_seconds)
+        )
+        self.world_event_ongoing_ttl_seconds = max(
+            30, min(600, int(self.world_event_ongoing_ttl_seconds))
         )
 
     @property
@@ -293,5 +300,10 @@ class ServerConfig:
                 "CATCHAT_WORLD_USER_NOTE_COOLDOWN_SECONDS",
                 DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS,
                 legacy="CLAWCHAT_WORLD_USER_NOTE_COOLDOWN_SECONDS",
+            ),
+            world_event_ongoing_ttl_seconds=_env_int(
+                source,
+                "CATCHAT_WORLD_EVENT_ONGOING_TTL_SECONDS",
+                DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS,
             ),
         )

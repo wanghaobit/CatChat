@@ -9,6 +9,7 @@ import com.catchat.app.data.remote.UpdateGlobalRuntimeRequest
 import com.catchat.app.data.remote.UpdateUserWorldRequest
 import com.catchat.app.data.remote.WorldNearbyActor
 import com.catchat.app.data.remote.WorldNearbyScene
+import com.catchat.app.data.remote.WorldObservableEvent
 import com.catchat.app.data.remote.WorldSceneMember
 import com.catchat.app.data.remote.WorldSceneView
 import com.catchat.app.data.remote.WorldSelfState
@@ -22,6 +23,7 @@ import com.catchat.app.ui.common.worldEffectiveLocation
 import com.catchat.app.ui.common.worldHasPerceivedState
 import com.catchat.app.ui.common.worldIndependentNearbyActors
 import com.catchat.app.ui.common.worldNearbyNames
+import com.catchat.app.ui.common.worldObservableEventsForPlace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -632,5 +634,161 @@ class WorldUiTest {
         assertFalse(componentsSource.contains("OutlinedTextField"))
         assertFalse(componentsSource.contains("FilterChip"))
         assertFalse(componentsSource.contains("recentPlaces"))
+    }
+
+    @Test
+    fun decodesWorldObservableEventsWithTargetsAndSafeDefaults() {
+        val json = """
+            {
+              "enabled": true,
+              "placeId": "place:stairs",
+              "observableEvents": [
+                {
+                  "id": "we_001",
+                  "placeId": "place:stairs",
+                  "actorType": "bot",
+                  "actorId": "b-a",
+                  "actorName": "苏禾",
+                  "targets": [
+                    {
+                      "actorType": "bot",
+                      "actorId": "b-b",
+                      "displayName": "南枝"
+                    }
+                  ],
+                  "description": "走过去一把抱住了南枝",
+                  "kind": "ongoing",
+                  "createdAt": 1780000000000,
+                  "expiresAt": 1780000150000
+                }
+              ]
+            }
+        """.trimIndent()
+        val view = AppJson.decodeFromString<WorldUserView>(json)
+        assertEquals(1, view.observableEvents.size)
+        val event = view.observableEvents.single()
+        assertEquals("we_001", event.id)
+        assertEquals("place:stairs", event.placeId)
+        assertEquals("bot", event.actorType)
+        assertEquals("b-a", event.actorId)
+        assertEquals("苏禾", event.actorName)
+        assertEquals("走过去一把抱住了南枝", event.description)
+        assertEquals("ongoing", event.kind)
+        assertEquals(1780000000000L, event.createdAt)
+        assertEquals(1780000150000L, event.expiresAt)
+        assertEquals("南枝", event.targets.single().displayName)
+        assertEquals("b-b", event.targets.single().actorId)
+
+        val legacy = AppJson.decodeFromString<WorldUserView>(
+            """{"enabled":true,"self":{"location":"楼梯间"}}"""
+        )
+        assertTrue(legacy.observableEvents.isEmpty())
+        val minimalEvent = AppJson.decodeFromString<WorldObservableEvent>(
+            """{"id":"we_min","description":"挥了挥手"}"""
+        )
+        assertEquals("", minimalEvent.placeId)
+        assertEquals("bot", minimalEvent.actorType)
+        assertEquals("", minimalEvent.actorId)
+        assertEquals("", minimalEvent.actorName)
+        assertTrue(minimalEvent.targets.isEmpty())
+        assertEquals("ongoing", minimalEvent.kind)
+        assertEquals(0L, minimalEvent.createdAt)
+        assertEquals(0L, minimalEvent.expiresAt)
+        val fullyDefault = WorldObservableEvent()
+        assertEquals("", fullyDefault.id)
+        assertEquals("bot", fullyDefault.actorType)
+        assertEquals("ongoing", fullyDefault.kind)
+    }
+
+    @Test
+    fun observableEventsFilterByPlaceDescriptionAndEnabledAndDrivePerceivedState() {
+        val stairsHug = WorldObservableEvent(
+            id = "we_stairs",
+            placeId = "place:stairs",
+            actorName = "苏禾",
+            description = "走过去一把抱住了南枝"
+        )
+        val labAction = WorldObservableEvent(
+            id = "we_lab",
+            placeId = "place:lab",
+            actorName = "程飒",
+            description = "递过来一把扳手"
+        )
+        val blankDescription = WorldObservableEvent(
+            id = "we_blank",
+            placeId = "place:stairs",
+            description = "   "
+        )
+        val stairsWave = WorldObservableEvent(
+            id = "we_wave",
+            placeId = "place:stairs",
+            actorName = "陆遥",
+            description = "挥了挥手",
+            kind = "instant"
+        )
+        val view = WorldUserView(
+            enabled = true,
+            placeId = "place:stairs",
+            observableEvents = listOf(
+                stairsHug,
+                labAction,
+                blankDescription,
+                stairsWave
+            )
+        )
+        assertTrue(worldObservableEventsForPlace(null).isEmpty())
+        assertTrue(
+            worldObservableEventsForPlace(
+                view.copy(enabled = false)
+            ).isEmpty()
+        )
+        assertEquals(
+            listOf("we_stairs", "we_lab", "we_wave"),
+            worldObservableEventsForPlace(view).map { it.id }
+        )
+        assertEquals(
+            listOf("we_stairs", "we_wave"),
+            worldObservableEventsForPlace(view, "place:stairs")
+                .map { it.id }
+        )
+        assertEquals(
+            listOf("we_lab"),
+            worldObservableEventsForPlace(view, "place:lab")
+                .map { it.id }
+        )
+        assertTrue(
+            worldObservableEventsForPlace(view, "place:other").isEmpty()
+        )
+
+        val onlyEvent = WorldUserView(
+            enabled = true,
+            observableEvents = listOf(stairsHug)
+        )
+        assertTrue(worldHasPerceivedState(onlyEvent))
+        assertFalse(
+            worldHasPerceivedState(onlyEvent.copy(enabled = false))
+        )
+        val onlyBlank = WorldUserView(
+            enabled = true,
+            observableEvents = listOf(blankDescription)
+        )
+        assertFalse(worldHasPerceivedState(onlyBlank))
+
+        val componentsFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt")
+        ).first { it.isFile }
+        val componentsSource = componentsFile.readText()
+        assertTrue(componentsSource.contains("world_observable_title"))
+        assertTrue(componentsSource.contains("worldObservableEventsForPlace"))
+
+        val roomFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt")
+        ).first { it.isFile }
+        val roomSource = roomFile.readText()
+        assertTrue(roomSource.contains("worldObservableEventsForPlace"))
+        assertTrue(roomSource.contains("isWorldChat && observableEvents.isNotEmpty()"))
+        assertTrue(roomSource.contains("world_chat_observable_prefix"))
     }
 }

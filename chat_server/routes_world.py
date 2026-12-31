@@ -19,6 +19,7 @@ from .deps import (
 )
 from .errors import ApiError, unauthorized
 from .schemas import (
+    WorldEventReportRequest,
     WorldPlaceResolveRequest,
     WorldPresenceUpdateRequest,
     WorldProposalCreateRequest,
@@ -322,6 +323,61 @@ async def world_user_note(
         source=payload.source,
         presence_action=payload.presence_action,
         destination=payload.destination,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+        response = dict(result)
+        response.pop("events", None)
+        return response
+    return dict(result)
+
+
+@router.post("/internal/world/events")
+async def world_report_event(
+    payload: WorldEventReportRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    result = await db.write_transaction(
+        world.report_world_event,
+        str(bot["id"]),
+        conversation_id=payload.conversation_id,
+        place_id=payload.place_id,
+        source_message_id=payload.source_message_id,
+        occurred_at=payload.occurred_at,
+        description=payload.description,
+        target_ids=payload.target_ids,
+        kind=payload.kind,
+        duration_seconds=payload.duration_seconds,
+        end_event_ids=payload.end_event_ids,
+        source=payload.source,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+        response = dict(result)
+        response.pop("events", None)
+        return response
+    return dict(result)
+
+
+@router.post("/internal/world/events/{event_id}/end")
+async def world_end_event(
+    event_id: str,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    result = await db.write_transaction(
+        world.end_world_event,
+        str(bot["id"]),
+        event_id,
     )
     if isinstance(result, Mapping):
         await _dispatch_events(

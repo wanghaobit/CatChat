@@ -235,6 +235,20 @@ class ChannelAdapter(ABC):
     ) -> Any:
         raise NotImplementedError
 
+    async def report_world_event(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
+    async def end_world_event(
+        self,
+        event_id: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
 
 class CLIChannelAdapter(ChannelAdapter):
     """In-process adapter for terminal turns (standalone or local bus attach)."""

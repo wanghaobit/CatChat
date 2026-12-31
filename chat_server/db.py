@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS world_actors (
     transient_location TEXT,
     transient_activity TEXT,
     transient_expires_at INTEGER,
+    place_arrived_at INTEGER,
     updated_at INTEGER NOT NULL,
     expires_at INTEGER,
     PRIMARY KEY (actor_type, actor_id)
@@ -344,6 +345,27 @@ CREATE TABLE IF NOT EXISTS world_transitions (
 );
 CREATE INDEX IF NOT EXISTS idx_world_transitions_ts
     ON world_transitions(ts DESC);
+
+CREATE TABLE IF NOT EXISTS world_events (
+    id TEXT PRIMARY KEY,
+    place_id TEXT NOT NULL REFERENCES world_places(id) ON DELETE CASCADE,
+    conversation_id TEXT,
+    source_message_id TEXT,
+    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot')),
+    actor_id TEXT NOT NULL,
+    target_keys_json TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('instant', 'ongoing')) DEFAULT 'ongoing',
+    status TEXT NOT NULL CHECK(status IN ('active', 'ended')) DEFAULT 'active',
+    occurred_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ended_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_world_events_place_active
+    ON world_events(place_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_world_events_source_msg
+    ON world_events(source_message_id);
 """
 
 _MESSAGES_TABLE_SQL = """
@@ -606,6 +628,7 @@ class ChatDatabase:
                 ("destination_place_id", "TEXT"),
                 ("destination_location", "TEXT"),
                 ("last_encounter_greet_at", "INTEGER"),
+                ("place_arrived_at", "INTEGER"),
             ):
                 if column not in actor_columns:
                     self.conn.execute(
@@ -641,6 +664,7 @@ class ChatDatabase:
             ("transient_expires_at", "INTEGER"),
             ("source_conversation_id", "TEXT"),
             ("last_source_message_ts", "INTEGER"),
+            ("place_arrived_at", "INTEGER"),
         ):
             if column not in columns:
                 self.conn.execute(
@@ -859,6 +883,7 @@ class ChatDatabase:
                 ("destination_place_id", "TEXT"),
                 ("destination_location", "TEXT"),
                 ("last_encounter_greet_at", "INTEGER"),
+                ("place_arrived_at", "INTEGER"),
             ):
                 if column not in world_actor_columns:
                     self.conn.execute(

@@ -32,6 +32,7 @@ import com.catchat.app.AppContainer
 import com.catchat.app.R
 import com.catchat.app.data.remote.WorldNearbyActor
 import com.catchat.app.data.remote.WorldNearbyScene
+import com.catchat.app.data.remote.WorldObservableEvent
 import com.catchat.app.data.remote.WorldSceneMember
 import com.catchat.app.data.remote.WorldUserView
 import kotlinx.coroutines.launch
@@ -158,6 +159,21 @@ fun shouldShowWorldBanner(view: WorldUserView?): Boolean {
         hasMeaningfulNearbyScenes(view)
 }
 
+fun worldObservableEventsForPlace(
+    view: WorldUserView?,
+    placeId: String? = null
+): List<WorldObservableEvent> {
+    if (view == null || !view.enabled) return emptyList()
+    val expectedPlaceId = cleanWorldText(placeId)
+    return view.observableEvents.filter { event ->
+        cleanWorldText(event.description).isNotEmpty() &&
+            (
+                expectedPlaceId.isEmpty() ||
+                    cleanWorldText(event.placeId) == expectedPlaceId
+                )
+    }
+}
+
 fun worldHasPerceivedState(view: WorldUserView?): Boolean {
     if (view == null || !view.enabled) return false
     return worldEffectiveLocation(view).isNotEmpty() ||
@@ -166,7 +182,8 @@ fun worldHasPerceivedState(view: WorldUserView?): Boolean {
         worldCompanionNames(view).isNotEmpty() ||
         worldNearbyNames(view).isNotEmpty() ||
         hasMeaningfulNearbyActors(view) ||
-        hasMeaningfulNearbyScenes(view)
+        hasMeaningfulNearbyScenes(view) ||
+        worldObservableEventsForPlace(view).isNotEmpty()
 }
 
 fun shouldShowWorldLeaveAction(view: WorldUserView?): Boolean {
@@ -377,10 +394,27 @@ fun WorldStatusSheet(
                             Text(text = "• $line")
                         }
                     }
+                    val observableEvents = worldObservableEventsForPlace(activeView)
+                    if (observableEvents.isNotEmpty()) {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.world_observable_title
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        observableEvents.forEach { event ->
+                            Text(text = "• ${cleanWorldText(event.description)}")
+                        }
+                    }
                     if (
                         companions.isEmpty() &&
                         scenes.isEmpty() &&
-                        independentActors.isEmpty()
+                        independentActors.isEmpty() &&
+                        observableEvents.isEmpty()
                     ) {
                         Text(
                             text = stringResource(

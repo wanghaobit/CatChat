@@ -16,7 +16,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from .tools.world_tools import WorldTools
+from .ephemeral_runner import EphemeralContextRunner
+from .tools.world_tools import WorldTools, _with_snake_aliases
 
 _EXCLUSION_RE = re.compile(
     r"(上次|上回|昨天|昨晚|前天|前几天|以前|之前|小时候|曾经|改天|下次|"
@@ -77,6 +78,33 @@ def matches_world_change_gate(
             # A bare "到了吗" / "出门吗" question is not a state assertion.
             if re.search(r"(?:吗|么|没|没有)\s*[？?]?$", clause):
                 continue
+            return True
+    return False
+
+
+_SCENE_PAREN_RE = re.compile(r"[（(]\s*([^（）()\n]{1,40}?)\s*[）)]")
+_SCENE_ACTION_VERB_RE = re.compile(
+    r"(抱|拥|搂|亲|吻|摸|拍|推|拉|牵|握|靠|蹭|戳|敲|递|拿|端|喂|"
+    r"擦|揉|抚|抓|扶|背|扛|举|扔|踢|打|捏|掐|挠|整理|脱|穿|戴|"
+    r"坐|站|蹲|走|跑|跳|转身|低头|抬头|笑|哭|眨眼|盯|凑|贴|拽|"
+    r"拖|按|压|依偎|松|躲|藏|探|伸手|挥手|招手|比划|接|抱紧|"
+    r"推开|拥抱|靠近|轻吻|揉揉|摸摸|拍拍|牵住|抱住|按住|"
+    r"关|合|打开|放下|举起|拿出|晃|摇|扯|伸直|弯|躺|趴|"
+    r"hug|kiss|pat|hold|push|pull|wave|smile|nod|lean)"
+)
+
+
+def matches_scene_action_gate(text: Any) -> bool:
+    """Strict gate for explicit parenthetical physical scene actions."""
+
+    raw = str(text or "")
+    if not raw:
+        return False
+    for match in _SCENE_PAREN_RE.finditer(raw):
+        inner = str(match.group(1) or "").strip()
+        if not inner:
+            continue
+        if _SCENE_ACTION_VERB_RE.search(inner.lower()):
             return True
     return False
 
@@ -530,6 +558,581 @@ class WorldFallbackExtractor:
         except Exception:  # noqa: BLE001
             return original_ctx
 
+    def _find_chat_adapter(self) -> Any:
+        actor = self.actor
+        if actor is None:
+            return None
+        adapters = getattr(actor, "adapters", None) or {}
+        if isinstance(adapters, Mapping):
+            for key in ("catchat", "clawchat"):
+                if adapters.get(key) is not None:
+                    return adapters[key]
+            if len(adapters) == 1:
+                return next(iter(adapters.values()))
+        getter = getattr(actor, "get_adapter", None)
+        if callable(getter):
+            try:
+                return getter("catchat", None)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _is_world_chat_context(
+        self, ctx: Any, explicit_kind: str | None = None
+    ) -> bool:
+        if str(explicit_kind or "").strip().lower() == "world":
+            return True
+        if ctx is None:
+            return False
+        for attr in ("conversation_kind", "conversationKind", "channel_kind"):
+            value = getattr(ctx, attr, None)
+            if str(value or "").strip().lower() == "world":
+                return True
+        social = getattr(ctx, "social_context", None)
+        if isinstance(social, Mapping):
+            for key in (
+                "conversation_kind",
+                "conversationKind",
+                "channel_kind",
+            ):
+                if str(social.get(key) or "").strip().lower() == "world":
+                    return True
+        events = getattr(ctx, "batch_events", None)
+        if isinstance(events, list):
+            for event in events:
+                meta: Mapping[str, Any] = {}
+                if isinstance(event, Mapping):
+                    raw_meta = event.get("meta") or event.get("meta_json")
+                else:
+                    raw_meta = getattr(event, "meta", None) or getattr(
+                        event, "meta_json", None
+                    )
+                if isinstance(raw_meta, Mapping):
+                    meta = raw_meta
+                elif isinstance(raw_meta, str) and raw_meta.strip():
+                    try:
+                        parsed = json.loads(raw_meta)
+                        if isinstance(parsed, Mapping):
+                            meta = parsed
+                    except (TypeError, ValueError):
+                        meta = {}
+                for key in (
+                    "conversation_kind",
+                    "conversationKind",
+                ):
+                    if str(meta.get(key) or "").strip().lower() == "world":
+                        return True
+        adapter = self._find_chat_adapter()
+        conv_id = str(getattr(ctx, "channel_id", "") or "")
+        if adapter is not None and conv_id:
+            kinds = getattr(adapter, "_conversation_kinds", None)
+            if isinstance(kinds, Mapping) and str(
+                kinds.get(conv_id) or ""
+            ).strip().lower() == "world":
+                return True
+            if str(
+                getattr(adapter, "conversation_kind", "") or ""
+            ).strip().lower() == "world":
+                return True
+        label = str(getattr(ctx, "channel_label", "") or "")
+        return bool("现场临时群" in label or "群聊「📍" in label)
+
+    @staticmethod
+    def _member_identity_values(member: Any) -> tuple[str, str]:
+        if not isinstance(member, Mapping):
+            return "", ""
+        profile = member.get("profile")
+        profile_map = profile if isinstance(profile, Mapping) else member
+        actor_id = str(
+            profile_map.get("id")
+            or member.get("actorId")
+            or member.get("actor_id")
+            or member.get("memberId")
+            or member.get("member_id")
+            or ""
+        ).strip()
+        actor_name = str(
+            profile_map.get("displayName")
+            or profile_map.get("display_name")
+            or profile_map.get("name")
+            or member.get("displayName")
+            or member.get("display_name")
+            or ""
+        ).strip()
+        return actor_id, actor_name
+
+    def _is_physical_copresence_context(
+        self, ctx: Any, world_view: Any = None
+    ) -> bool:
+        view: Mapping[str, Any] | None = None
+        if isinstance(world_view, Mapping):
+            view = world_view
+        else:
+            social = (
+                getattr(ctx, "social_context", None) if ctx is not None else None
+            )
+            if isinstance(social, Mapping):
+                for key in ("world_view", "worldView"):
+                    if isinstance(social.get(key), Mapping):
+                        view = social[key]
+                        break
+            if view is None:
+                adapter = self._find_chat_adapter()
+                for attr in ("world_view", "_world_view_cache"):
+                    candidate = getattr(adapter, attr, None)
+                    if isinstance(candidate, Mapping):
+                        view = candidate
+                        break
+            if view is None and self.actor is not None:
+                for attr in ("world_view", "_world_view_cache"):
+                    candidate = getattr(self.actor, attr, None)
+                    if isinstance(candidate, Mapping):
+                        view = candidate
+                        break
+        if not isinstance(view, Mapping) or not view:
+            return False
+        physical_scene = view.get("physicalScene", view.get("physical_scene"))
+        if not isinstance(physical_scene, Mapping):
+            compat = view.get("scene")
+            if isinstance(compat, Mapping) and str(
+                compat.get("mode") or "physical"
+            ).strip().lower() != "virtual":
+                physical_scene = compat
+        view_self = view.get("self")
+        view_self_id = ""
+        if isinstance(view_self, Mapping):
+            view_self_id = str(
+                view_self.get("actorId")
+                or view_self.get("actor_id")
+                or view_self.get("id")
+                or ""
+            ).strip()
+        self_bot_id = ""
+        if self.actor is not None:
+            self_bot_id = str(
+                getattr(self.actor, "bot_id", "")
+                or getattr(
+                    getattr(self.actor, "bot_config", None), "id", ""
+                )
+                or ""
+            ).strip()
+        companions: list[Any] = []
+        if isinstance(physical_scene, Mapping):
+            raw = physical_scene.get("companions")
+            if isinstance(raw, list):
+                companions.extend(raw)
+            members = physical_scene.get("members")
+            if isinstance(members, list):
+                companions.extend(members)
+        for key in ("physicalCompanions", "physical_companions"):
+            raw = view.get(key)
+            if isinstance(raw, list):
+                companions.extend(raw)
+        companion_ids: set[str] = set()
+        companion_names: set[str] = set()
+        for item in companions:
+            if isinstance(item, Mapping):
+                cid = str(
+                    item.get("actorId")
+                    or item.get("actor_id")
+                    or item.get("id")
+                    or ""
+                ).strip()
+                cname = str(
+                    item.get("displayName")
+                    or item.get("display_name")
+                    or item.get("name")
+                    or ""
+                ).strip()
+            else:
+                cid = ""
+                cname = str(item or "").strip()
+            if cid and (
+                cid == view_self_id or (self_bot_id and cid == self_bot_id)
+            ):
+                continue
+            if cid:
+                companion_ids.add(cid)
+            if cname:
+                companion_names.add(cname)
+        if not companion_ids and not companion_names:
+            return False
+        conv_id = str(getattr(ctx, "channel_id", "") or "")
+        members: list[Any] = []
+        if ctx is not None:
+            social = getattr(ctx, "social_context", None)
+            if isinstance(social, Mapping):
+                for key in (
+                    "members",
+                    "conversation_members",
+                    "group_members",
+                    "channel_members",
+                ):
+                    candidate = social.get(key)
+                    if isinstance(candidate, list):
+                        members = list(candidate)
+                        break
+            if not members:
+                events = getattr(ctx, "batch_events", None)
+                if isinstance(events, list):
+                    for event in reversed(events):
+                        meta: Mapping[str, Any] = {}
+                        if isinstance(event, Mapping):
+                            raw_meta = event.get("meta") or event.get(
+                                "meta_json"
+                            )
+                        else:
+                            raw_meta = getattr(event, "meta", None) or getattr(
+                                event, "meta_json", None
+                            )
+                        if isinstance(raw_meta, Mapping):
+                            meta = raw_meta
+                        elif isinstance(raw_meta, str) and raw_meta.strip():
+                            try:
+                                parsed = json.loads(raw_meta)
+                                if isinstance(parsed, Mapping):
+                                    meta = parsed
+                            except (TypeError, ValueError):
+                                meta = {}
+                        candidate = meta.get("members")
+                        conv = meta.get("conversation")
+                        if isinstance(conv, Mapping):
+                            candidate = conv.get("members") or candidate
+                        if isinstance(candidate, list):
+                            members = list(candidate)
+                            break
+        adapter = self._find_chat_adapter()
+        if not members and adapter is not None and conv_id:
+            cache = getattr(adapter, "_conversation_members", None)
+            if isinstance(cache, Mapping) and isinstance(
+                cache.get(conv_id), list
+            ):
+                members = list(cache[conv_id] or [])
+        matched = False
+        for member in members:
+            mid, mname = self._member_identity_values(member)
+            if mid and (
+                mid == view_self_id
+                or (self_bot_id and mid == self_bot_id)
+            ):
+                continue
+            if mid and mid in companion_ids:
+                matched = True
+                break
+            if mname and mname in companion_names:
+                matched = True
+                break
+        if not matched and ctx is not None:
+            last_user = self._last_user_event(ctx)
+            sender_id = str(last_user.get("sender_id") or "").strip()
+            if sender_id and sender_id in companion_ids:
+                matched = True
+        return matched
+
+    @staticmethod
+    def _scene_target_values(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, (list, tuple, set)):
+            return [
+                str(item).strip()
+                for item in value
+                if str(item or "").strip()
+            ]
+        return [str(value).strip()] if str(value or "").strip() else []
+
+    async def _resolve_scene_targets(
+        self, world_tools: Any, ctx: Any, raw_targets: Any
+    ) -> list[str]:
+        targets = self._scene_target_values(raw_targets)
+        if not targets:
+            return []
+        resolver = getattr(world_tools, "_resolve_targets", None)
+        resolved: Any = []
+        if callable(resolver):
+            try:
+                resolved = resolver(ctx, targets)
+                if inspect.isawaitable(resolved):
+                    resolved = await resolved
+            except Exception:  # noqa: BLE001
+                resolved = []
+        keys: list[str] = []
+        if isinstance(resolved, list):
+            for item in resolved:
+                if not isinstance(item, Mapping):
+                    continue
+                actor_type = str(
+                    item.get("actorType")
+                    or item.get("actor_type")
+                    or ""
+                ).strip().lower()
+                actor_id = str(
+                    item.get("actorId")
+                    or item.get("actor_id")
+                    or ""
+                ).strip()
+                if actor_type in {"user", "bot"} and actor_id:
+                    key = f"{actor_type}:{actor_id}"
+                    if key not in keys:
+                        keys.append(key)
+        if not keys:
+            for text in targets:
+                if ":" not in text:
+                    continue
+                actor_type, actor_id = text.split(":", 1)
+                actor_type = actor_type.strip().lower()
+                actor_id = actor_id.strip()
+                if actor_type in {"user", "bot"} and actor_id:
+                    key = f"{actor_type}:{actor_id}"
+                    if key not in keys:
+                        keys.append(key)
+        return keys
+
+    @staticmethod
+    def _build_scene_action_messages(
+        bot_text: str,
+        user_text: str,
+        channel_label: str = "",
+    ) -> list[dict[str, Any]]:
+        system = (
+            "你是现场可观察动作提取器。只输出严格 JSON，不要解释或 markdown。"
+            "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的身体动作；"
+            "绝不替别人写反应或心理，不编造未发生动作。"
+            "普通网聊、比喻或没有明确括号动作时填 false。"
+            "输出 schema：{"
+            "\"has_scene_action\": bool, \"description\": str, "
+            "\"targets\": [str], \"kind\": \"ongoing\"|\"instant\", "
+            "\"duration_seconds\": int, \"reason\": str"
+            "}。"
+        )
+        user = (
+            f"Bot 刚发出的消息：{str(bot_text or '')[:1200]}\n"
+            f"对方最近的消息：{str(user_text or '')[:1200]}\n"
+            f"所在会话：{channel_label or '现场'}\n"
+            "只输出 JSON 提取结果。"
+        )
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+
+    @staticmethod
+    def _validate_scene_action_payload(
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        has_flag = payload.get(
+            "has_scene_action",
+            payload.get("hasSceneAction", payload.get("has_action")),
+        )
+        description = ""
+        for key in (
+            "description",
+            "action",
+            "scene_action",
+            "sceneAction",
+            "text",
+        ):
+            value = payload.get(key)
+            if value is not None and str(value).strip():
+                description = " ".join(str(value).split()).strip()
+                break
+        if has_flag is False:
+            return None
+        if has_flag is None and not description:
+            return None
+        if has_flag is not None and not _as_bool(has_flag):
+            return None
+        if not description:
+            return None
+        raw_targets: Any = None
+        for key in (
+            "targets",
+            "target_names",
+            "targetNames",
+            "scene_action_targets",
+            "sceneActionTargets",
+            "target_ids",
+        ):
+            if payload.get(key) is not None:
+                raw_targets = payload.get(key)
+                break
+        targets = (
+            [str(item).strip() for item in raw_targets if str(item or "").strip()]
+            if isinstance(raw_targets, (list, tuple, set))
+            else (
+                [str(raw_targets).strip()]
+                if isinstance(raw_targets, str) and raw_targets.strip()
+                else []
+            )
+        )
+        kind = str(payload.get("kind") or "ongoing").strip().lower()
+        if kind not in {"ongoing", "instant"}:
+            kind = "ongoing"
+        duration: int | None = None
+        raw_duration = payload.get(
+            "duration_seconds", payload.get("durationSeconds")
+        )
+        if raw_duration is not None and not isinstance(raw_duration, bool):
+            try:
+                duration = int(raw_duration)
+            except (TypeError, ValueError):
+                duration = None
+        return {
+            "description": description[:80],
+            "targets": targets,
+            "kind": kind,
+            "duration_seconds": duration,
+            "reason": str(payload.get("reason") or "")[:200],
+        }
+
+    async def _run_scene_action_extraction(
+        self, captured: dict[str, Any]
+    ) -> dict[str, Any]:
+        channel_type = captured.get("channel_type")
+        channel_id = captured.get("conversation_id")
+        llm = self._resolve_triage_llm()
+        if llm is None:
+            detail = {
+                "status": "skipped_no_llm",
+                "action": "extract_scene_action",
+                "gate": True,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        runner = EphemeralContextRunner(
+            actor=self.actor,
+            store=self.store,
+            triage_llm=llm,
+        )
+        messages = self._build_scene_action_messages(
+            str(captured.get("bot_text") or ""),
+            str(captured.get("user_text") or ""),
+            str(captured.get("channel_label") or ""),
+        )
+        try:
+            raw = await runner.decide(
+                messages[0]["content"],
+                messages[1]["content"],
+                max_tokens=160,
+                purpose="scene_action_extract",
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = {
+                "status": "error",
+                "stage": "scene_action_llm",
+                "action": "extract_scene_action",
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "gate": True,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        parsed = dict(raw) if isinstance(raw, Mapping) else {}
+        validated = self._validate_scene_action_payload(parsed)
+        if validated is None:
+            detail = {
+                "status": "no_scene_action",
+                "action": "extract_scene_action",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        world_tools = self._resolve_world_tools()
+        if world_tools is None:
+            detail = {
+                "status": "skipped_no_world_tools",
+                "action": "extract_scene_action",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        fallback_ctx = self._fallback_ctx(captured, captured.get("ctx"))
+        target_keys = await self._resolve_scene_targets(
+            world_tools, fallback_ctx, validated["targets"]
+        )
+        occurred_value = int(
+            captured.get("occurred_at")
+            or captured.get("turn_start_ms")
+            or self._now_ms()
+        )
+        source_message_id = (
+            captured.get("event_source_message_id")
+            or captured.get("source_message_id")
+        )
+        fields: dict[str, Any] = {
+            "conversationId": str(
+                captured.get("conversation_id") or ""
+            ),
+            "occurredAt": occurred_value,
+            "description": validated["description"],
+            "targetIds": target_keys,
+            "kind": validated["kind"],
+            "source": "fallback",
+        }
+        if source_message_id:
+            fields["sourceMessageId"] = str(source_message_id)
+        if validated["duration_seconds"] is not None:
+            fields["durationSeconds"] = int(
+                validated["duration_seconds"]
+            )
+        invoke = getattr(world_tools, "_invoke_adapter", None)
+        result: Any = None
+        if callable(invoke):
+            try:
+                result = invoke(
+                    fallback_ctx,
+                    "report_world_event",
+                    _with_snake_aliases(fields),
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": str(exc)}
+        applied = bool(
+            isinstance(result, Mapping)
+            and result.get("ok") is not False
+            and not result.get("ignored")
+        )
+        detail = {
+            "status": "applied" if applied else "not_applied",
+            "action": "extract_scene_action",
+            "description": validated["description"],
+            "targets": target_keys,
+            "kind": validated["kind"],
+            "occurred_at": occurred_value,
+            "source_message_id": source_message_id,
+            "reason": validated["reason"],
+            "gate": True,
+            "applied": applied,
+            "result": dict(result) if isinstance(result, Mapping) else result,
+        }
+        self._audit(
+            detail,
+            channel_type=channel_type,
+            channel_id=channel_id,
+        )
+        return detail
+
     async def _run_triage(self, captured: dict[str, Any]) -> dict[str, Any]:
         llm = self._resolve_triage_llm()
         channel_type = captured.get("channel_type")
@@ -757,15 +1360,44 @@ class WorldFallbackExtractor:
                 or ""
             )
         # Stage 0: zero-overhead fast exits.
-        if not self.enabled or not self.fallback_enabled:
-            return None
-        if ctx is not None and bool(
-            getattr(ctx, "world_tool_called", False)
-        ):
+        if not self.enabled:
             return None
         if not str(bot_text or "").strip():
             return None
-        if not matches_world_change_gate(bot_text, user_text):
+        scene_action_reported = bool(
+            kwargs.get("scene_action_reported")
+            or (
+                getattr(ctx, "scene_action_reported", False)
+                if ctx is not None
+                else False
+            )
+        )
+        if scene_action_reported:
+            return None
+        world_tool_called = bool(
+            getattr(ctx, "world_tool_called", False)
+        ) if ctx is not None else False
+        conversation_kind = (
+            kwargs.get("conversation_kind")
+            or kwargs.get("conversationKind")
+        )
+        world_view = kwargs.get("world_view") or kwargs.get(
+            "worldView"
+        )
+        can_extract_scene_action = bool(
+            self.event_extract_enabled
+            and matches_scene_action_gate(bot_text)
+            and (
+                self._is_world_chat_context(ctx, conversation_kind)
+                or self._is_physical_copresence_context(ctx, world_view)
+            )
+        )
+        can_presence_fallback = bool(
+            self.fallback_enabled
+            and not world_tool_called
+            and matches_world_change_gate(bot_text, user_text)
+        )
+        if not can_extract_scene_action and not can_presence_fallback:
             return None
         llm = self._resolve_triage_llm()
         if llm is None:
@@ -782,6 +1414,22 @@ class WorldFallbackExtractor:
             channel_type = getattr(ctx, "channel_type", None)
         if turn_start_ms is None:
             turn_start_ms = self._now_ms()
+        occurred_at_raw = kwargs.get("occurred_at") or kwargs.get(
+            "occurredAt"
+        )
+        try:
+            occurred_at_value = (
+                int(occurred_at_raw)
+                if occurred_at_raw is not None
+                else int(turn_start_ms)
+            )
+        except (TypeError, ValueError):
+            occurred_at_value = int(turn_start_ms)
+        event_source_message_id = (
+            kwargs.get("event_source_message_id")
+            or kwargs.get("eventSourceMessageId")
+            or source_message_id
+        )
         timezone = ""
         if self.actor is not None:
             effective = getattr(self.actor, "effective_timezone", None)
@@ -799,31 +1447,72 @@ class WorldFallbackExtractor:
             "bot_text": str(bot_text or ""),
             "user_text": str(user_text or ""),
             "turn_start_ms": int(turn_start_ms),
+            "occurred_at": occurred_at_value,
             "user_id": user_id,
             "source_message_id": source_message_id,
+            "event_source_message_id": event_source_message_id,
             "conversation_id": conversation_id,
             "channel_type": channel_type,
+            "channel_label": str(
+                getattr(ctx, "channel_label", "") or ""
+            ),
             "timezone": timezone,
         }
-        self._audit(
-            {
-                "status": "scheduled",
-                "gate": True,
-                "bot_text": captured["bot_text"][:500],
-                "user_text": captured["user_text"][:500],
-                "turn_start_ms": captured["turn_start_ms"],
-            },
-            channel_type=channel_type,
-            channel_id=conversation_id,
-        )
-        task = asyncio.create_task(
-            self._run_triage(captured),
-            name="world-fallback-triage",
-        )
-        self._tasks.add(task)
-        self.last_task = task
-        task.add_done_callback(self._on_task_done)
-        return task
+        last_task: asyncio.Task[Any] | None = None
+        if can_presence_fallback:
+            self._audit(
+                {
+                    "status": "scheduled",
+                    "gate": True,
+                    "bot_text": captured["bot_text"][:500],
+                    "user_text": captured["user_text"][:500],
+                    "turn_start_ms": captured["turn_start_ms"],
+                },
+                channel_type=channel_type,
+                channel_id=conversation_id,
+            )
+            task = asyncio.create_task(
+                self._run_triage(captured),
+                name="world-fallback-triage",
+            )
+            self._tasks.add(task)
+            task.add_done_callback(self._on_task_done)
+            last_task = task
+        if can_extract_scene_action:
+            self._audit(
+                {
+                    "status": "scheduled",
+                    "action": "extract_scene_action",
+                    "gate": True,
+                    "bot_text": captured["bot_text"][:500],
+                    "user_text": captured["user_text"][:500],
+                    "turn_start_ms": captured["turn_start_ms"],
+                    "occurred_at": occurred_at_value,
+                    "conversation_kind": str(
+                        conversation_kind or ""
+                    ).strip().lower()
+                    or None,
+                    "world_chat": self._is_world_chat_context(
+                        ctx, conversation_kind
+                    ),
+                    "physical_copresence": (
+                        self._is_physical_copresence_context(
+                            ctx, world_view
+                        )
+                    ),
+                },
+                channel_type=channel_type,
+                channel_id=conversation_id,
+            )
+            event_task = asyncio.create_task(
+                self._run_scene_action_extraction(captured),
+                name="world-scene-action-extract",
+            )
+            self._tasks.add(event_task)
+            event_task.add_done_callback(self._on_task_done)
+            last_task = event_task
+        self.last_task = last_task
+        return last_task
 
     schedule = maybe_schedule
 
@@ -859,5 +1548,6 @@ class WorldFallbackExtractor:
 
 __all__ = [
     "WorldFallbackExtractor",
+    "matches_scene_action_gate",
     "matches_world_change_gate",
 ]

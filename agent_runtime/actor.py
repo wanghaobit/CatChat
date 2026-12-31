@@ -2482,6 +2482,10 @@ class BotActor:
     ) -> dict[str, Any]:
         turn_start_ms = _now_ms()
         self._ensure_initial_epoch()
+        try:
+            ctx.occurred_at = turn_start_ms
+        except Exception:  # noqa: BLE001, S110 - test doubles
+            pass
         heartbeat_event_ids = _heartbeat_event_ids(batch)
         self.store.increment_turns()
         typing_attempted = False
@@ -2823,24 +2827,43 @@ class BotActor:
                         },
                     )
                     reply_text = ""
+            fallback_extractor = getattr(
+                self, "world_fallback_extractor", None
+            )
+            event_extract_enabled = bool(
+                getattr(
+                    fallback_extractor,
+                    "event_extract_enabled",
+                    getattr(self, "world_event_extract_enabled", True),
+                )
+            )
             if (
                 self.world_state_enabled
-                and self.world_fallback_enabled
-                and self.world_fallback_extractor is not None
+                and (
+                    self.world_fallback_enabled
+                    or event_extract_enabled
+                )
+                and fallback_extractor is not None
             ):
                 try:
                     user_info = self._last_user_turn_info(batch)
-                    self.world_fallback_extractor.maybe_schedule(
+                    fallback_extractor.maybe_schedule(
                         ctx=ctx,
                         bot_text=reply_text,
                         user_text=user_info.get("text", ""),
                         turn_start_ms=turn_start_ms,
+                        occurred_at=getattr(ctx, "occurred_at", None)
+                        or turn_start_ms,
                         user_id=user_info.get("sender_id") or None,
                         source_message_id=user_info.get(
                             "source_message_id"
                         ),
+                        event_source_message_id=getattr(
+                            ctx, "last_sent_message_id", None
+                        ),
                         conversation_id=ctx.channel_id,
                         channel_type=ctx.channel_type,
+                        world_view=world_view,
                     )
                 except Exception as exc:  # noqa: BLE001 - fallback is best effort
                     self._record_audit_error(

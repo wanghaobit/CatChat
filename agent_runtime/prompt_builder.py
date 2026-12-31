@@ -1080,6 +1080,57 @@ def render_world_anchor(
         )
     scene_sentences.extend(nearby_lines)
 
+    raw_observable_events = _mapping_get(
+        world_view, "observableEvents", "observable_events"
+    )
+    observable_events = (
+        [
+            item
+            for item in raw_observable_events
+            if isinstance(item, Mapping)
+        ]
+        if isinstance(raw_observable_events, list)
+        else []
+    )
+    for event in observable_events:
+        actor_name = _meaningful_text(
+            _mapping_get(
+                event,
+                "actorName",
+                "actor_name",
+                "displayName",
+                "display_name",
+            )
+        ) or _meaningful_text(
+            _mapping_get(event, "actorId", "actor_id")
+        )
+        description = _meaningful_text(
+            _mapping_get(
+                event,
+                "description",
+                "action",
+                "sceneAction",
+                "scene_action",
+            )
+        )
+        if not description:
+            continue
+        event_id = _meaningful_text(
+            _mapping_get(event, "id", "eventId", "event_id")
+        )
+        kind = str(_mapping_get(event, "kind") or "ongoing").strip().lower()
+        subject = f"你看到{actor_name}" if actor_name else "你看到有人"
+        phrase = (
+            f"{subject}正在这里「{description}」"
+            if kind != "instant"
+            else f"{subject}在这里「{description}」"
+        )
+        if event_id:
+            phrase += f"[{event_id}]"
+        phrase += "。"
+        if phrase not in scene_sentences:
+            scene_sentences.append(phrase)
+
     note = _meaningful_text(
         _mapping_get(
             self_view, "lastTransitionNote", "last_transition_note"

@@ -98,6 +98,8 @@ import com.catchat.app.data.remote.ApiException
 import com.catchat.app.data.remote.CardActionRequest
 import com.catchat.app.data.remote.SlashCommandDescriptor
 import com.catchat.app.data.remote.SlashCommandReceipt
+import com.catchat.app.data.remote.WorldObservableEvent
+import com.catchat.app.data.remote.WorldUserView
 import com.catchat.app.data.repo.ChatRepository
 import com.catchat.app.data.repo.OutboxState
 import com.catchat.app.ui.common.AuthImage
@@ -135,12 +137,14 @@ import com.catchat.app.ui.common.shouldShowGroupManageButton
 import com.catchat.app.ui.common.shouldShowTimeDivider
 import com.catchat.app.ui.common.showToast
 import com.catchat.app.ui.common.worldChatArchiveMessageRes
+import com.catchat.app.ui.common.worldObservableEventsForPlace
 import com.catchat.app.ui.common.skillSlashCommands
 import com.catchat.app.ui.common.slashCommandFillText
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -208,6 +212,68 @@ fun ChatRoomScreen(
     val isAdmin = currentUser?.role == "admin"
     val isGroup = conversation?.type == "group"
     val isWorldChat = isWorldConversationKind(conversation?.kind)
+    val worldView by remember(conversationId, isWorldChat) {
+        if (isWorldChat) {
+            container.worldRepository.worldView
+        } else {
+            flowOf<WorldUserView?>(null)
+        }
+    }.collectAsState(initial = null)
+    val rawObservableEvents = remember(
+        isWorldChat,
+        conversation?.worldPlaceId,
+        worldView
+    ) {
+        if (isWorldChat) {
+            worldObservableEventsForPlace(
+                worldView,
+                conversation?.worldPlaceId
+            )
+        } else {
+            emptyList()
+        }
+    }
+    var worldEventClockTick by remember(conversationId) {
+        mutableStateOf(0L)
+    }
+    val worldViewBaseNowMs = worldView?.nowMs ?: 0L
+    val worldViewReceivedAtElapsed = remember(worldViewBaseNowMs) {
+        SystemClock.elapsedRealtime()
+    }
+    val observableEvents = remember(
+        rawObservableEvents,
+        worldViewBaseNowMs,
+        worldViewReceivedAtElapsed,
+        worldEventClockTick
+    ) {
+        val serverNow = if (worldViewBaseNowMs > 0L) {
+            worldViewBaseNowMs +
+                (SystemClock.elapsedRealtime() - worldViewReceivedAtElapsed)
+        } else {
+            System.currentTimeMillis()
+        }
+        rawObservableEvents.filter { event ->
+            event.expiresAt <= 0L || event.expiresAt > serverNow
+        }
+    }
+    LaunchedEffect(observableEvents) {
+        val nextExpiry = observableEvents
+            .mapNotNull { event ->
+                event.expiresAt.takeIf { it > 0L }
+            }
+            .minOrNull() ?: return@LaunchedEffect
+        val serverNow = if (worldViewBaseNowMs > 0L) {
+            worldViewBaseNowMs +
+                (SystemClock.elapsedRealtime() - worldViewReceivedAtElapsed)
+        } else {
+            System.currentTimeMillis()
+        }
+        val waitMs = nextExpiry - serverNow
+        if (waitMs > 0L) {
+            delay(waitMs + 100L)
+        }
+        worldEventClockTick += 1L
+    }
     val members = remember(conversation?.membersJson) {
         parseMembers(conversation?.membersJson ?: "[]")
     }
@@ -988,6 +1054,12 @@ fun ChatRoomScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            if (isWorldChat && observableEvents.isNotEmpty()) {
+                WorldObservableEventsStrip(
+                    events = observableEvents,
+                    onClick = { showWorldMembersDialog = true }
+                )
+            }
             if (receiptEntries.isNotEmpty()) {
                 Column(
                     modifier = Modifier
@@ -1345,6 +1417,55 @@ fun ChatRoomScreen(
             )
         }
     }
+}
+
+@Composable
+private fun WorldObservableEventsStrip(
+    events: List<WorldObservableEvent>,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val descriptions = events
+        .map { it.description.trim() }
+        .filter { it.isNotEmpty() }
+        .take(2)
+    if (descriptions.isEmpty()) return
+    val prefix = stringResource(R.string.world_chat_observable_prefix)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shadowElevation = 0.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = 12.dp,
+                vertical = 6.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = prefix,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = descriptions.joinToString(" · "),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    )
 }
 
 @Composable

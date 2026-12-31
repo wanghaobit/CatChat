@@ -205,6 +205,25 @@ def _filter_snapshot_for_bot(
         for place in places
         if str(place.get("id") or "") in related_place_ids
     ]
+    if isinstance(snapshot.get("worldChats"), list):
+        filtered["worldChats"] = [
+            chat
+            for chat in snapshot.get("worldChats") or []
+            if isinstance(chat, Mapping)
+            and str(
+                chat.get("worldPlaceId")
+                or chat.get("world_place_id")
+                or ""
+            ) in related_place_ids
+        ]
+    if isinstance(snapshot.get("worldEvents"), list):
+        filtered["worldEvents"] = [
+            event
+            for event in snapshot.get("worldEvents") or []
+            if isinstance(event, Mapping)
+            and str(event.get("placeId") or event.get("place_id") or "")
+            in related_place_ids
+        ]
     return filtered
 
 
@@ -237,6 +256,10 @@ def _print_table(
     out(
         f"  {tr('world.labels.time')}: "
         f"{_format_timestamp(now_ms, tz_name)}"
+    )
+    out(
+        f"  {tr('world.labels.places_version')} (placesVersion): "
+        f"{snapshot.get('placesVersion', 0)}"
     )
     out("")
 
@@ -346,9 +369,18 @@ def _print_table(
             or place.get("owner_actor_key")
             or tr("world.none")
         )
+        scope = str(place.get("scope") or "local")
+        raw_aliases = place.get("aliases")
+        aliases = (
+            ", ".join(str(item) for item in raw_aliases)
+            if isinstance(raw_aliases, list) and raw_aliases
+            else tr("world.none")
+        )
         out(
             f"  - {place_name} | "
             f"{tr('world.labels.place')} id={place.get('id') or '-'} | "
+            f"{tr('world.labels.scope')} (scope): {scope} | "
+            f"{tr('world.labels.aliases')} (aliases): {aliases} | "
             f"{tr('world.labels.visibility')} (visibility): {visibility} | "
             f"{tr('world.labels.owner')} (ownerActorKey): {owner}"
         )
@@ -490,6 +522,87 @@ def _print_table(
             out(
                 f"      {tr('world.labels.transition')}: {note}"
             )
+    out("")
+
+    world_chats = [
+        chat
+        for chat in (snapshot.get("worldChats") or [])
+        if isinstance(chat, Mapping)
+    ]
+    out(tr("world.sections.world_chats"))
+    if not world_chats:
+        out(f"  {tr('world.empty_world_chats')}")
+    for chat in world_chats:
+        chat_members = [
+            member
+            for member in (chat.get("members") or [])
+            if isinstance(member, Mapping)
+        ]
+        member_text = ", ".join(
+            str(
+                member.get("displayName")
+                or member.get("actorId")
+                or "?"
+            )
+            for member in chat_members
+        ) or tr("world.none")
+        created_at = chat.get("createdAt", chat.get("created_at"))
+        out(
+            f"  - {chat.get('title') or tr('world.unknown')} | "
+            f"id={chat.get('id') or '-'} | "
+            f"{tr('world.labels.place')} (worldPlaceId): "
+            f"{chat.get('worldPlaceId') or chat.get('world_place_id') or tr('world.none')} | "
+            f"{tr('world.labels.members')}: {member_text} | "
+            f"{tr('world.labels.time')}: "
+            f"{_format_timestamp(created_at, tz_name)}"
+        )
+    out("")
+
+    world_events = [
+        event
+        for event in (snapshot.get("worldEvents") or [])
+        if isinstance(event, Mapping)
+    ]
+    out(tr("world.sections.world_events"))
+    if not world_events:
+        out(f"  {tr('world.empty_world_events')}")
+    for event in world_events:
+        kind_raw = str(event.get("kind") or "ongoing")
+        kind_key = f"world.kind.{kind_raw}"
+        kind_label = tr(kind_key)
+        if kind_label == kind_key:
+            kind_label = kind_raw
+        target_names = ", ".join(
+            str(
+                target.get("displayName")
+                or target.get("actorId")
+                or "?"
+            )
+            for target in (event.get("targets") or [])
+            if isinstance(target, Mapping)
+        ) or tr("world.none")
+        expires_at = event.get("expiresAt", event.get("expires_at"))
+        try:
+            remaining = (
+                int(expires_at) - now_ms
+                if expires_at is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            remaining = None
+        out(
+            f"  - {event.get('id') or '-'} | "
+            f"{tr('world.labels.kind')}: {kind_label} | "
+            f"{tr('world.labels.actor')}: "
+            f"{event.get('actorName') or event.get('actorId') or '?'} | "
+            f"{tr('world.labels.targets')}: {target_names} | "
+            f"{tr('world.labels.place')}: "
+            f"{event.get('placeId') or event.get('place_id') or tr('world.none')} | "
+            f"{tr('world.labels.description')}: "
+            f"{event.get('description') or ''} | "
+            f"{tr('world.labels.expires')}: "
+            f"{_format_duration(remaining, lang)}"
+        )
     out("")
 
     proposals = [

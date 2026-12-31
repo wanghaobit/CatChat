@@ -28,6 +28,10 @@ TIER_MAX_TTL_MINUTES = {
 }
 USER_NOTE_DEFAULT_TTL_MINUTES = 120
 COALESCE_WINDOW_MS = 15 * 60 * 1000
+WORLD_EVENT_INSTANT_TTL_SECONDS = 30
+WORLD_EVENT_ONGOING_MIN_SECONDS = 30
+WORLD_EVENT_ONGOING_MAX_SECONDS = 600
+WORLD_EVENT_DESCRIPTION_MAX_LENGTH = 80
 _HHMM_RE = re.compile(r"^(\d{2}):(\d{2})$")
 
 
@@ -1414,10 +1418,12 @@ class WorldStateArbitrator:
             current_place_id = str(row.get("place_id") or "").strip()
             if current_place_id != str(place.get("id") or ""):
                 conn.execute(
-                    "UPDATE world_actors SET place_id = ? "
+                    "UPDATE world_actors SET place_id = ?, "
+                    "place_arrived_at = ? "
                     "WHERE actor_type = ? AND actor_id = ?",
                     (
                         str(place["id"]),
+                        int(now_ms),
                         actor_type,
                         actor_id,
                     ),
@@ -1927,6 +1933,300 @@ class WorldStateArbitrator:
             "placeId": place_id,
         }
 
+    def _sync_place_arrived_at_tx(
+        self,
+        conn: Any,
+        actor_type: str,
+        actor_id: str,
+        old_place_id: str | None,
+        old_movement: str,
+        new_place_id: str | None,
+        new_movement: str,
+        now_ms: int,
+    ) -> None:
+        old_present = bool(old_place_id) and old_movement == "present"
+        new_present = bool(new_place_id) and new_movement == "present"
+        if new_present and (
+            not old_present or str(old_place_id or "") != str(new_place_id or "")
+        ):
+            conn.execute(
+                "UPDATE world_actors SET place_arrived_at = ? "
+                "WHERE actor_type = ? AND actor_id = ?",
+                (int(now_ms), actor_type, actor_id),
+            )
+        elif not new_present:
+            conn.execute(
+                "UPDATE world_actors SET place_arrived_at = NULL "
+                "WHERE actor_type = ? AND actor_id = ?",
+                (actor_type, actor_id),
+            )
+
+    def _record_place_leave_tx(
+        self,
+        conn: Any,
+        actor_type: str,
+        actor_id: str,
+        actor_name: str,
+        old_place_id: str,
+        old_place_name: str | None,
+        new_place_id: str | None,
+        new_movement: str,
+        now_ms: int,
+    ) -> None:
+        if not old_place_id:
+            return
+        self._insert_transition(
+            conn,
+            now_ms,
+            actor_type,
+            actor_id,
+            "place_leave",
+            summary=(
+                f"{actor_name} 离开了{old_place_name or ''}"
+                if old_place_name
+                else f"{actor_name} 离开了现场"
+            ),
+            detail={
+                "placeId": str(old_place_id),
+                "newPlaceId": new_place_id,
+                "movementState": new_movement,
+            },
+        )
+
+    @staticmethod
+    def _world_event_target_keys(row: Mapping[str, Any]) -> list[str]:
+        return [
+            str(item)
+            for item in _parse_json_list(row.get("target_keys_json"))
+            if str(item or "").strip()
+        ]
+
+    @staticmethod
+    def _world_event_actor_key(row: Mapping[str, Any]) -> str:
+        return (
+            f"{str(row.get('actor_type') or '').strip()}:"
+            f"{str(row.get('actor_id') or '').strip()}"
+        )
+
+    def _world_event_view(
+        self, conn: Any, row: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        actor_type = str(row.get("actor_type") or "")
+        actor_id = str(row.get("actor_id") or "")
+        targets: list[dict[str, Any]] = []
+        for key in self._world_event_target_keys(row):
+            target_type, target_id = self._parse_actor_key(key)
+            if not target_type or not target_id:
+                continue
+            targets.append(
+                {
+                    "actorType": target_type,
+                    "actorId": target_id,
+                    "displayName": self._display_name(
+                        conn, target_type, target_id
+                    ),
+                }
+            )
+        return {
+            "id": str(row["id"]),
+            "placeId": str(row.get("place_id") or ""),
+            "actorType": actor_type,
+            "actorId": actor_id,
+            "actorName": self._display_name(
+                conn, actor_type, actor_id
+            ),
+            "targets": targets,
+            "description": str(row.get("description") or ""),
+            "kind": str(row.get("kind") or "ongoing"),
+            "createdAt": int(row.get("created_at") or 0),
+            "expiresAt": int(row.get("expires_at") or 0),
+        }
+
+    def _end_world_events_for_departure_tx(
+        self,
+        conn: Any,
+        actor_key: str,
+        old_place_id: str | None,
+        now_ms: int,
+    ) -> None:
+        place_id = str(old_place_id or "").strip()
+        if not place_id or not actor_key:
+            return
+        rows = conn.execute(
+            "SELECT * FROM world_events WHERE place_id = ? "
+            "AND status = 'active' AND kind = 'ongoing'",
+            (place_id,),
+        ).fetchall()
+        for raw in rows:
+            row = dict(raw)
+            keys = {
+                self._world_event_actor_key(row),
+                *self._world_event_target_keys(row),
+            }
+            if actor_key not in keys:
+                continue
+            conn.execute(
+                "UPDATE world_events SET status = 'ended', ended_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (int(now_ms), str(row["id"])),
+            )
+
+    def _observable_events_tx(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        projection: Mapping[str, Any],
+        place: Mapping[str, Any] | None,
+        now_ms: int,
+    ) -> list[dict[str, Any]]:
+        if place is None:
+            return []
+        if str(place.get("visibility") or "open") != "open":
+            return []
+        if str(place.get("scope") or "local") != "local":
+            return []
+        if str(row.get("movement_state") or "present").lower() != "present":
+            return []
+        physical_scene = projection.get("physical_scene")
+        virtual_scene = projection.get("virtual_scene")
+        if virtual_scene is not None and physical_scene is None:
+            return []
+        try:
+            arrived_at = int(row.get("place_arrived_at") or 0)
+        except (TypeError, ValueError):
+            arrived_at = 0
+        rows = conn.execute(
+            "SELECT * FROM world_events WHERE place_id = ? "
+            "AND status = 'active' AND expires_at > ? "
+            "ORDER BY occurred_at ASC, id ASC",
+            (str(place["id"]), int(now_ms)),
+        ).fetchall()
+        visible: list[dict[str, Any]] = []
+        for raw in rows:
+            event = dict(raw)
+            kind = str(event.get("kind") or "ongoing").lower()
+            try:
+                occurred_at = int(event.get("occurred_at") or 0)
+            except (TypeError, ValueError):
+                occurred_at = 0
+            if kind == "instant" and arrived_at > occurred_at:
+                continue
+            visible.append(self._world_event_view(conn, event))
+        return visible
+
+    def _append_world_event_events_tx(
+        self,
+        conn: Any,
+        place_id: str,
+        now_ms: int,
+        events: list[dict[str, Any]],
+        *,
+        actor_type: str,
+        actor_id: str,
+        caller_bot_id: str,
+        event_id: str,
+        description: str,
+        kind: str,
+        reason: str = "world_event",
+        extra_user_ids: list[str] | None = None,
+        tz_name: str | None = None,
+        tz_map: Mapping[Any, Any] | None = None,
+    ) -> None:
+        present = self._actors_at_place_tx(
+            conn, place_id, now_ms, tz_map
+        )
+        bot_ids = [
+            str(item["actorId"])
+            for item in present
+            if item["actorType"] == "bot"
+            and str(item["actorId"]) != str(caller_bot_id or "")
+            and not (
+                (item.get("projection") or {}).get("virtual_scene")
+                is not None
+                and (item.get("projection") or {}).get("physical_scene")
+                is None
+            )
+        ]
+        online_ids = self._online_bot_ids_for_world()
+        recipients = [
+            bot_id
+            for bot_id in bot_ids
+            if online_ids is None or bot_id in online_ids
+        ]
+        if recipients:
+            events.append(
+                self._make_event(
+                    "world.scene.updated",
+                    recipients,
+                    reason=reason,
+                    eventId=event_id,
+                    placeId=place_id,
+                    actorType=actor_type,
+                    actorId=actor_id,
+                    actorName=self._display_name(
+                        conn, actor_type, actor_id
+                    ),
+                    description=description,
+                    kind=kind,
+                    message=f"[现场动态] {description}",
+                )
+            )
+        self._emit_place_user_view_events_tx(
+            conn,
+            place_id,
+            now_ms,
+            events,
+            extra_user_ids=extra_user_ids,
+            tz_name=tz_name,
+            tz_map=tz_map,
+        )
+
+    def _is_stale_world_event_tx(
+        self,
+        conn: Any,
+        place_id: str,
+        participant_keys: set[str],
+        occurred_at: int,
+    ) -> bool:
+        ended_rows = conn.execute(
+            "SELECT actor_type, actor_id, target_keys_json, ended_at "
+            "FROM world_events WHERE place_id = ? AND status = 'ended' "
+            "AND ended_at IS NOT NULL AND ended_at > ?",
+            (place_id, int(occurred_at)),
+        ).fetchall()
+        for raw in ended_rows:
+            row = dict(raw)
+            keys = {
+                self._world_event_actor_key(row),
+                *self._world_event_target_keys(row),
+            }
+            if keys & participant_keys:
+                return True
+        for key in participant_keys:
+            actor_type, actor_id = self._parse_actor_key(key)
+            if not actor_type or not actor_id:
+                continue
+            rows = conn.execute(
+                "SELECT ts, event_kind, detail_json FROM world_transitions "
+                "WHERE actor_type = ? AND actor_id = ? AND ts > ? "
+                "ORDER BY ts ASC, id ASC",
+                (actor_type, actor_id, int(occurred_at)),
+            ).fetchall()
+            for raw in rows:
+                row = dict(raw)
+                if str(row.get("event_kind") or "") != "place_leave":
+                    continue
+                detail = _parse_json_obj(row.get("detail_json"))
+                detail_place = str(
+                    detail.get("placeId")
+                    or detail.get("place_id")
+                    or detail.get("oldPlaceId")
+                    or ""
+                )
+                if detail_place == str(place_id):
+                    return True
+        return False
+
     def _notify_place_transition_tx(
         self,
         conn: Any,
@@ -1947,6 +2247,16 @@ class WorldStateArbitrator:
             return
         actor_key = self._actor_key(actor_type, actor_id)
         actor_name = self._display_name(conn, actor_type, actor_id)
+        self._sync_place_arrived_at_tx(
+            conn,
+            actor_type,
+            actor_id,
+            old_place_id,
+            old_movement,
+            new_place_id,
+            new_movement,
+            now_ms,
+        )
         old_present = (
             bool(old_place_id) and old_movement == "present"
         )
@@ -1997,6 +2307,20 @@ class WorldStateArbitrator:
         if actor_type == "user":
             affected_users.append(actor_id)
         if departed and old_place is not None:
+            self._end_world_events_for_departure_tx(
+                conn, actor_key, str(old_place["id"]), now_ms
+            )
+            self._record_place_leave_tx(
+                conn,
+                actor_type,
+                actor_id,
+                actor_name,
+                str(old_place["id"]),
+                str(old_place.get("display_name") or ""),
+                new_place_id,
+                new_movement,
+                now_ms,
+            )
             old_actors = self._actors_at_place_tx(
                 conn,
                 str(old_place["id"]),
@@ -2283,7 +2607,8 @@ class WorldStateArbitrator:
         tz_name: str | None = None,
     ) -> tuple[str | None, str]:
         conn.execute(
-            "UPDATE world_actors SET place_id = NULL "
+            "UPDATE world_actors SET place_id = NULL, "
+            "place_arrived_at = NULL "
             "WHERE actor_type = ? AND actor_id = ?",
             (actor_type, actor_id),
         )
@@ -2313,9 +2638,16 @@ class WorldStateArbitrator:
         conn.execute(
             "UPDATE world_actors SET place_id = ?, "
             "movement_state = 'present', destination_place_id = NULL, "
-            "destination_location = NULL, updated_at = ? "
+            "destination_location = NULL, updated_at = ?, "
+            "place_arrived_at = ? "
             "WHERE actor_type = ? AND actor_id = ?",
-            (place_id, now_ms, actor_type, actor_id),
+            (
+                place_id,
+                now_ms,
+                now_ms if place_id else None,
+                actor_type,
+                actor_id,
+            ),
         )
         return place_id, "present"
 
@@ -2479,6 +2811,402 @@ class WorldStateArbitrator:
     # ------------------------------------------------------------------
     # Lazy clock materialization
     # ------------------------------------------------------------------
+    def _normalize_world_event_targets_tx(
+        self,
+        conn: Any,
+        raw_targets: Any,
+        conversation_id: str,
+        caller_key: str,
+    ) -> list[str]:
+        if raw_targets is None:
+            items: list[Any] = []
+        elif isinstance(raw_targets, str):
+            items = [raw_targets]
+        elif isinstance(raw_targets, (list, tuple, set)):
+            items = list(raw_targets)
+        else:
+            items = [raw_targets]
+        result: list[str] = []
+        for item in items:
+            if isinstance(item, Mapping):
+                actor_type = str(
+                    item.get("actor_type")
+                    or item.get("actorType")
+                    or item.get("type")
+                    or ""
+                ).strip().lower()
+                actor_id = str(
+                    item.get("actor_id")
+                    or item.get("actorId")
+                    or item.get("id")
+                    or ""
+                ).strip()
+            else:
+                text = str(item or "").strip()
+                if ":" in text:
+                    actor_type, actor_id = text.split(":", 1)
+                    actor_type = actor_type.strip().lower()
+                    actor_id = actor_id.strip()
+                else:
+                    actor_type, actor_id = "bot", text
+            if not actor_id:
+                continue
+            if actor_type == "bot":
+                row = conn.execute(
+                    "SELECT id FROM bots WHERE id = ? OR account_id = ? LIMIT 1",
+                    (actor_id, actor_id),
+                ).fetchone()
+                if row is None:
+                    raise validation_error("目标 Bot 不存在")
+                key = self._actor_key("bot", str(row["id"]))
+            elif actor_type == "user":
+                row = conn.execute(
+                    "SELECT id FROM users WHERE id = ? OR username = ? LIMIT 1",
+                    (actor_id, actor_id),
+                ).fetchone()
+                if row is None:
+                    if (
+                        actor_id.lower()
+                        in {"", "current", "user", "me", "self", "我"}
+                        and conversation_id
+                    ):
+                        user = self._resolve_user_actor(
+                            conn, actor_id, conversation_id
+                        )
+                        key = self._actor_key("user", str(user["id"]))
+                    else:
+                        raise validation_error("目标用户不存在")
+                else:
+                    key = self._actor_key("user", str(row["id"]))
+            else:
+                raise validation_error(
+                    "targetIds 必须为 actorType:actorId 形式"
+                )
+            if key == caller_key or key in result:
+                continue
+            result.append(key)
+        return result
+
+    def report_world_event(
+        self,
+        caller_bot_id: str,
+        *,
+        conversation_id: str | None = None,
+        place_id: str | None = None,
+        source_message_id: str | None = None,
+        occurred_at: int | None = None,
+        description: str = "",
+        target_ids: Any = None,
+        kind: str = "ongoing",
+        duration_seconds: int | None = None,
+        end_event_ids: Any = None,
+        source: str = "tool",
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        now = self._now(now_ms)
+        caller_id = str(caller_bot_id or "").strip()
+        if not caller_id:
+            raise validation_error("缺少调用 Bot 身份")
+        kind_value = str(kind or "ongoing").strip().lower()
+        if kind_value not in {"instant", "ongoing"}:
+            raise validation_error("kind 必须是 instant 或 ongoing")
+        clean_desc = " ".join(
+            str(description or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .split()
+        )[:WORLD_EVENT_DESCRIPTION_MAX_LENGTH]
+        if not clean_desc:
+            raise validation_error("description 不能为空")
+        source_msg = (
+            str(source_message_id).strip()
+            if source_message_id is not None
+            and str(source_message_id).strip()
+            else None
+        )
+        conv_id = (
+            str(conversation_id).strip()
+            if conversation_id is not None
+            and str(conversation_id).strip()
+            else None
+        )
+        tz_map = None
+        try:
+            occurred_value = (
+                int(occurred_at) if occurred_at is not None else int(now)
+            )
+        except (TypeError, ValueError) as exc:
+            raise validation_error("occurredAt 必须是毫秒时间戳") from exc
+        with self.db._db_lock, self.db.conn:
+            conn = self.db.conn
+            materialized = self._materialize_tx(conn, now, tz_map)
+            caller_row = self._fetch_actor(conn, "bot", caller_id)
+            if (
+                caller_row is None
+                or str(caller_row.get("movement_state") or "")
+                .strip()
+                .lower()
+                != "present"
+            ):
+                raise ApiError(
+                    "NOT_IN_LOCAL_PLACE",
+                    "你当前不在开放现场地点，无法记录现场事件",
+                    400,
+                )
+            caller_place, _projection = self._actor_effective_place_tx(
+                conn, caller_row, now, tz_map
+            )
+            requested_place_id = str(
+                place_id or ""
+            ).strip()
+            if requested_place_id:
+                place_row = self._place_row_by_id(
+                    conn, requested_place_id
+                )
+                if place_row is None:
+                    raise ApiError(
+                        "NOT_IN_LOCAL_PLACE",
+                        "你当前不在开放现场地点，无法记录现场事件",
+                        400,
+                    )
+                current_place_id = (
+                    str(caller_place["id"])
+                    if caller_place is not None
+                    else ""
+                )
+                if current_place_id != str(place_row["id"]):
+                    raise ApiError(
+                        "NOT_IN_LOCAL_PLACE",
+                        "你当前不在开放现场地点，无法记录现场事件",
+                        400,
+                    )
+            elif caller_place is not None:
+                place_row = caller_place
+            else:
+                place_row = None
+            if (
+                place_row is None
+                or str(place_row.get("visibility") or "open") != "open"
+                or str(place_row.get("scope") or "local") != "local"
+            ):
+                raise ApiError(
+                    "NOT_IN_LOCAL_PLACE",
+                    "你当前不在开放现场地点，无法记录现场事件",
+                    400,
+                )
+            place_id_value = str(place_row["id"])
+            caller_key = self._actor_key("bot", caller_id)
+            target_keys = self._normalize_world_event_targets_tx(
+                conn, target_ids, conv_id or "", caller_key
+            )
+            if source_msg:
+                existing = conn.execute(
+                    "SELECT * FROM world_events WHERE source_message_id = ? "
+                    "ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (source_msg,),
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "ok": True,
+                        "ignored": False,
+                        "deduplicated": True,
+                        "event": self._world_event_view(
+                            conn, dict(existing)
+                        ),
+                        "events": materialized,
+                    }
+            config_ttl = int(
+                getattr(
+                    self.config,
+                    "world_event_ongoing_ttl_seconds",
+                    150,
+                )
+            )
+            if kind_value == "instant":
+                duration_value = WORLD_EVENT_INSTANT_TTL_SECONDS
+            else:
+                if duration_seconds is None:
+                    duration_value = config_ttl
+                else:
+                    try:
+                        duration_value = int(duration_seconds)
+                    except (TypeError, ValueError):
+                        duration_value = config_ttl
+                duration_value = max(
+                    WORLD_EVENT_ONGOING_MIN_SECONDS,
+                    min(
+                        WORLD_EVENT_ONGOING_MAX_SECONDS,
+                        duration_value,
+                    ),
+                )
+            expires_at = occurred_value + duration_value * 1000
+            if expires_at <= now:
+                return {
+                    "ok": True,
+                    "ignored": True,
+                    "reason": "stale_event_ignored",
+                    "events": materialized,
+                }
+            participant_keys = {caller_key, *target_keys}
+            if self._is_stale_world_event_tx(
+                conn,
+                place_id_value,
+                participant_keys,
+                occurred_value,
+            ):
+                return {
+                    "ok": True,
+                    "ignored": True,
+                    "reason": "stale_event_ignored",
+                    "events": materialized,
+                }
+            end_ids_raw: list[Any]
+            if end_event_ids is None:
+                end_ids_raw = []
+            elif isinstance(end_event_ids, str):
+                end_ids_raw = [end_event_ids]
+            elif isinstance(end_event_ids, (list, tuple, set)):
+                end_ids_raw = list(end_event_ids)
+            else:
+                end_ids_raw = [end_event_ids]
+            ended_ids: list[str] = []
+            for raw_end_id in end_ids_raw:
+                end_id = str(raw_end_id or "").strip()
+                if not end_id:
+                    continue
+                end_row = conn.execute(
+                    "SELECT * FROM world_events WHERE id = ?",
+                    (end_id,),
+                ).fetchone()
+                if end_row is None:
+                    continue
+                end_event = dict(end_row)
+                if (
+                    str(end_event.get("place_id") or "")
+                    != place_id_value
+                    or str(end_event.get("status") or "") != "active"
+                ):
+                    continue
+                end_keys = {
+                    self._world_event_actor_key(end_event),
+                    *self._world_event_target_keys(end_event),
+                }
+                if caller_key not in end_keys:
+                    continue
+                conn.execute(
+                    "UPDATE world_events SET status = 'ended', "
+                    "ended_at = ? WHERE id = ? AND status = 'active'",
+                    (int(now), end_id),
+                )
+                ended_ids.append(end_id)
+            event_id = f"we_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                "INSERT INTO world_events("
+                "id, place_id, conversation_id, source_message_id, "
+                "actor_type, actor_id, target_keys_json, description, "
+                "kind, status, occurred_at, created_at, expires_at, "
+                "ended_at) VALUES (?, ?, ?, ?, 'bot', ?, ?, ?, ?, "
+                "'active', ?, ?, ?, NULL)",
+                (
+                    event_id,
+                    place_id_value,
+                    conv_id,
+                    source_msg,
+                    caller_id,
+                    _json_dump(target_keys),
+                    clean_desc,
+                    kind_value,
+                    int(occurred_value),
+                    int(now),
+                    int(expires_at),
+                ),
+            )
+            event_row = conn.execute(
+                "SELECT * FROM world_events WHERE id = ?", (event_id,)
+            ).fetchone()
+            assert event_row is not None
+            event_view = self._world_event_view(
+                conn, dict(event_row)
+            )
+            events = list(materialized)
+            self._append_world_event_events_tx(
+                conn,
+                place_id_value,
+                now,
+                events,
+                actor_type="bot",
+                actor_id=caller_id,
+                caller_bot_id=caller_id,
+                event_id=event_id,
+                description=clean_desc,
+                kind=kind_value,
+            )
+            response: dict[str, Any] = {
+                "ok": True,
+                "ignored": False,
+                "event": event_view,
+                "events": events,
+            }
+            if ended_ids:
+                response["endedEventIds"] = ended_ids
+            return response
+
+    def end_world_event(
+        self,
+        caller_bot_id: str,
+        event_id: str,
+        *,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        now = self._now(now_ms)
+        caller_id = str(caller_bot_id or "").strip()
+        target_event_id = str(event_id or "").strip()
+        if not target_event_id:
+            raise validation_error("eventId 不能为空")
+        with self.db._db_lock, self.db.conn:
+            conn = self.db.conn
+            materialized = self._materialize_tx(conn, now)
+            row = conn.execute(
+                "SELECT * FROM world_events WHERE id = ?",
+                (target_event_id,),
+            ).fetchone()
+            if row is None:
+                raise not_found("现场事件不存在")
+            event = dict(row)
+            caller_key = self._actor_key("bot", caller_id)
+            participant_keys = {
+                self._world_event_actor_key(event),
+                *self._world_event_target_keys(event),
+            }
+            if caller_key not in participant_keys:
+                raise forbidden("只有事件发起者或目标人物可以结束该事件")
+            events = list(materialized)
+            if str(event.get("status") or "") == "active":
+                conn.execute(
+                    "UPDATE world_events SET status = 'ended', "
+                    "ended_at = ? WHERE id = ? AND status = 'active'",
+                    (int(now), target_event_id),
+                )
+                self._append_world_event_events_tx(
+                    conn,
+                    str(event.get("place_id") or ""),
+                    now,
+                    events,
+                    actor_type=str(event.get("actor_type") or "bot"),
+                    actor_id=str(event.get("actor_id") or ""),
+                    caller_bot_id=caller_id,
+                    event_id=target_event_id,
+                    description=str(event.get("description") or ""),
+                    kind=str(event.get("kind") or "ongoing"),
+                    reason="world_event_ended",
+                )
+            return {
+                "ok": True,
+                "eventId": target_event_id,
+                "status": "ended",
+                "events": events,
+            }
+
     def _materialize_tx(
         self,
         conn: Any,
@@ -2486,6 +3214,13 @@ class WorldStateArbitrator:
         tz_map: Mapping[Any, Any] | None = None,
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
+
+        # 0) Expire short-lived observable world events.
+        conn.execute(
+            "UPDATE world_events SET status = 'ended', ended_at = ? "
+            "WHERE status = 'active' AND expires_at <= ?",
+            (int(now_ms), int(now_ms)),
+        )
 
         # 1) Expire waiting proposals.
         expired_proposals = conn.execute(
@@ -2547,9 +3282,21 @@ class WorldStateArbitrator:
                 if old_location
                 else "刚才的活动已结束，现已回来"
             )
+            scene_place_id = str(scene.get("place_id") or "")
             for member in members:
                 actor_type = str(member["actor_type"])
                 actor_id = str(member["actor_id"])
+                member_row = self._fetch_actor(
+                    conn, actor_type, actor_id
+                ) or {}
+                old_member_place_id = str(
+                    member_row.get("place_id")
+                    or scene_place_id
+                    or ""
+                )
+                old_member_movement = str(
+                    member_row.get("movement_state") or "present"
+                )
                 if actor_type == "bot":
                     bot_members.append(actor_id)
                 if mode_value == "physical":
@@ -2568,6 +3315,39 @@ class WorldStateArbitrator:
                         (note, now_ms, actor_type, actor_id),
                     )
                 if mode_value == "physical":
+                    self._sync_place_arrived_at_tx(
+                        conn,
+                        actor_type,
+                        actor_id,
+                        old_member_place_id,
+                        old_member_movement,
+                        None,
+                        "unknown",
+                        now_ms,
+                    )
+                    if old_member_place_id:
+                        actor_key = self._actor_key(
+                            actor_type, actor_id
+                        )
+                        self._end_world_events_for_departure_tx(
+                            conn,
+                            actor_key,
+                            old_member_place_id,
+                            now_ms,
+                        )
+                        self._record_place_leave_tx(
+                            conn,
+                            actor_type,
+                            actor_id,
+                            self._display_name(
+                                conn, actor_type, actor_id
+                            ),
+                            old_member_place_id,
+                            old_location,
+                            None,
+                            "unknown",
+                            now_ms,
+                        )
                     refreshed = self._fetch_actor(
                         conn, actor_type, actor_id
                     )
@@ -2739,6 +3519,10 @@ class WorldStateArbitrator:
             else:
                 new_place_id = None
                 new_movement = "unknown"
+            old_place_id = str(row.get("place_id") or "")
+            old_movement = str(
+                row.get("movement_state") or "present"
+            )
             conn.execute(
                 "UPDATE world_actors SET personal_location = ?, "
                 "personal_activity = ?, tier = ?, confidence = ?, "
@@ -2759,6 +3543,46 @@ class WorldStateArbitrator:
                     actor_id,
                 ),
             )
+            self._sync_place_arrived_at_tx(
+                conn,
+                actor_type,
+                actor_id,
+                old_place_id,
+                old_movement,
+                new_place_id,
+                new_movement,
+                now_ms,
+            )
+            if (
+                old_place_id
+                and old_movement == "present"
+                and (
+                    str(new_place_id or "") != old_place_id
+                    or new_movement != "present"
+                )
+            ):
+                self._end_world_events_for_departure_tx(
+                    conn,
+                    actor_key,
+                    old_place_id,
+                    now_ms,
+                )
+                old_place_row = self._place_row_by_id(
+                    conn, old_place_id
+                )
+                self._record_place_leave_tx(
+                    conn,
+                    actor_type,
+                    actor_id,
+                    self._display_name(conn, actor_type, actor_id),
+                    old_place_id,
+                    str(
+                        (old_place_row or {}).get("display_name") or ""
+                    ),
+                    new_place_id,
+                    new_movement,
+                    now_ms,
+                )
             self._insert_transition(
                 conn,
                 now_ms,
@@ -2806,11 +3630,37 @@ class WorldStateArbitrator:
             if place is None:
                 continue
             if str(actor.get("place_id") or "") != str(place["id"]):
+                old_place_id = str(actor.get("place_id") or "")
                 conn.execute(
-                    "UPDATE world_actors SET place_id = ? "
+                    "UPDATE world_actors SET place_id = ?, "
+                    "place_arrived_at = ? "
                     "WHERE actor_type = ? AND actor_id = ?",
-                    (str(place["id"]), actor_type, actor_id),
+                    (str(place["id"]), now_ms, actor_type, actor_id),
                 )
+                if old_place_id:
+                    self._end_world_events_for_departure_tx(
+                        conn,
+                        self._actor_key(actor_type, actor_id),
+                        old_place_id,
+                        now_ms,
+                    )
+                    old_place_row = self._place_row_by_id(
+                        conn, old_place_id
+                    )
+                    self._record_place_leave_tx(
+                        conn,
+                        actor_type,
+                        actor_id,
+                        self._display_name(conn, actor_type, actor_id),
+                        old_place_id,
+                        str(
+                            (old_place_row or {}).get("display_name")
+                            or ""
+                        ),
+                        str(place["id"]),
+                        "present",
+                        now_ms,
+                    )
         self.world_chats.reconcile_world_chats_tx(
             conn, now_ms, events
         )
@@ -3022,6 +3872,7 @@ class WorldStateArbitrator:
                 "destination_place_id": None,
                 "destination_location": None,
                 "last_encounter_greet_at": None,
+                "place_arrived_at": None,
                 "updated_at": now_ms,
                 "expires_at": None,
             }
@@ -3069,6 +3920,9 @@ class WorldStateArbitrator:
             place_row,
             now_ms,
             tz_map,
+        )
+        observable_events = self._observable_events_tx(
+            conn, row, projection, place_row, now_ms
         )
         movement_state = str(
             row.get("movement_state") or "present"
@@ -3180,6 +4034,7 @@ class WorldStateArbitrator:
             "virtualCompanions": virtual_companions,
             "nearbyActors": nearby_actors,
             "nearbyScenes": nearby_scenes,
+            "observableEvents": observable_events,
             "physicalScene": physical_scene_view,
             "virtualScene": virtual_scene_view,
             "scene": scene_view,
@@ -3502,6 +4357,16 @@ class WorldStateArbitrator:
                 "destination_place_id = NULL, destination_location = NULL, "
                 "updated_at = ? WHERE actor_type = ? AND actor_id = ?",
                 (scene_id, new_place_id, now_ms, actor_type, actor_id),
+            )
+            self._sync_place_arrived_at_tx(
+                conn,
+                actor_type,
+                actor_id,
+                old_place_id,
+                old_movement,
+                new_place_id,
+                "present",
+                now_ms,
             )
             if new_place_id:
                 self.world_chats.clear_suppression_tx(
@@ -6933,6 +7798,7 @@ class WorldStateArbitrator:
                         "lastEncounterGreetAt": actor.get(
                             "last_encounter_greet_at"
                         ),
+                        "placeArrivedAt": actor.get("place_arrived_at"),
                         "personalLocation": str(
                             actor.get("personal_location")
                             or "unknown"
@@ -7067,6 +7933,16 @@ class WorldStateArbitrator:
                         "createdAt": int(chat.get("created_at") or 0),
                     }
                 )
+            world_event_rows = conn.execute(
+                "SELECT * FROM world_events WHERE status = 'active' "
+                "AND expires_at > ? "
+                "ORDER BY occurred_at DESC, id DESC",
+                (int(now),),
+            ).fetchall()
+            world_events = [
+                self._world_event_view(conn, dict(raw_event))
+                for raw_event in world_event_rows
+            ]
             return {
                 "enabled": True,
                 "nowMs": int(now),
@@ -7079,6 +7955,7 @@ class WorldStateArbitrator:
                 "proposals": proposals,
                 "recentTransitions": transitions,
                 "worldChats": world_chats,
+                "worldEvents": world_events,
             }
 
 

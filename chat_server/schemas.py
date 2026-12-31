@@ -544,6 +544,19 @@ class WorldUserPresenceUpdateRequest(CamelModel):
     timezone: str | None = None
 
 
+class WorldEventReportRequest(CamelModel):
+    conversation_id: str | None = None
+    place_id: str | None = None
+    source_message_id: str | None = None
+    occurred_at: int | None = None
+    description: str = ""
+    target_ids: list[Any] = Field(default_factory=list)
+    kind: Literal["instant", "ongoing"] = "ongoing"
+    duration_seconds: int | None = None
+    end_event_ids: list[Any] = Field(default_factory=list)
+    source: str = "tool"
+
+
 class WorldPlaceResolveRequest(CamelModel):
     raw_location: str = ""
     decision: str = ""

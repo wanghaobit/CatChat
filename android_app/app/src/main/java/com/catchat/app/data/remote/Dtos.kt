@@ -760,6 +760,20 @@ data class WorldSelfState(
 )
 
 @Serializable
+data class WorldObservableEvent(
+    val id: String = "",
+    val placeId: String = "",
+    val actorType: String = "bot",
+    val actorId: String = "",
+    val actorName: String = "",
+    val targets: List<WorldSceneMember> = emptyList(),
+    val description: String = "",
+    val kind: String = "ongoing",
+    val createdAt: Long = 0L,
+    val expiresAt: Long = 0L
+)
+
+@Serializable
 data class WorldUserView(
     val enabled: Boolean = false,
     val self: WorldSelfState? = null,
@@ -774,6 +788,7 @@ data class WorldUserView(
     val virtualCompanions: List<WorldSceneMember> = emptyList(),
     val nearbyActors: List<WorldNearbyActor> = emptyList(),
     val nearbyScenes: List<WorldNearbyScene> = emptyList(),
+    val observableEvents: List<WorldObservableEvent> = emptyList(),
     val recentPlaces: List<String> = emptyList(),
     val nowMs: Long = 0L,
     val destinationPlaceId: String? = null,
