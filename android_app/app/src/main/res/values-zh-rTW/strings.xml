@@ -607,4 +607,12 @@
     <string name="world_drawer_location_title">目前位置</string>
     <string name="world_drawer_location_unset">未設定</string>
     <string name="world_drawer_location_with_nearby">%1$s · 附近 %2$d 人</string>
+    <string name="drawer_world_state_title">共享世界狀態</string>
+    <string name="drawer_world_state_desc">管理員專屬：熱開啟或關閉現實地點與同處感知，無需重啟</string>
+    <string name="drawer_world_state_enabled">共享世界狀態已開啟</string>
+    <string name="drawer_world_state_disabled">共享世界狀態已關閉</string>
+    <string name="drawer_world_state_switch_failed">切換失敗：%1$s</string>
+    <string name="world_sheet_title">目前感知</string>
+    <string name="world_sheet_empty">還沒有感知到你的位置狀態</string>
+    <string name="world_sheet_leave">離開目前位置</string>
 </resources>

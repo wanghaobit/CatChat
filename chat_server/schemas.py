@@ -430,6 +430,9 @@ class UpdateRuntimeGlobalRequest(RuntimeLooseModel):
     timezone: str | None = None
     providers: dict[str, Any] | None = None
     default_llm: dict[str, Any] | None = None
+    world_state_enabled: bool | None = None
+    world_fallback_enabled: bool | None = None
+    world_event_extract_enabled: bool | None = None
 
 
 class UpdateRuntimeBotRequest(RuntimeLooseModel):
@@ -473,6 +476,8 @@ class ConversationStateResponse(CamelModel):
 # ---------------------------------------------------------------------------
 class WorldPresenceUpdateRequest(CamelModel):
     location: str | None = None
+    place_id: str | None = None
+    place_scope: Literal["local", "area"] | None = None
     activity: str | None = None
     tier: str | None = None
     ttl_minutes: int | None = None
@@ -496,6 +501,8 @@ class WorldProposalCreateRequest(CamelModel):
     targets: list[Any] = Field(default_factory=list)
     mode: str = "physical"
     location: str = ""
+    place_id: str | None = None
+    place_scope: Literal["local", "area"] | None = None
     activity: str = ""
     ttl_minutes: int | None = None
     join_policy: str = "partial_ok"
@@ -515,6 +522,8 @@ class WorldUserNoteRequest(CamelModel):
     user_id: str = ""
     conversation_id: str = ""
     location: str = ""
+    place_id: str | None = None
+    place_scope: Literal["local", "area"] | None = None
     activity: str = ""
     ttl_minutes: int | None = None
     source_message_id: str | None = None
@@ -532,3 +541,14 @@ class WorldUserPresenceUpdateRequest(CamelModel):
     destination: str | None = None
     ttl_minutes: int | None = None
     timezone: str | None = None
+
+
+class WorldPlaceResolveRequest(CamelModel):
+    raw_location: str = ""
+    decision: str = ""
+    place_id: str | None = None
+    canonical_name: str | None = None
+    scope: Literal["local", "area"] = "local"
+    visibility: Literal["open", "private"] = "open"
+    add_alias: bool = True
+    expected_places_version: int | None = None

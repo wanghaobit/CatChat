@@ -185,6 +185,12 @@ class WorldFallbackExtractor:
                 )
         self.enabled = bool(enabled)
         self.fallback_enabled = bool(fallback_enabled)
+        event_extract = getattr(
+            self.runtime_config, "world_event_extract_enabled", True
+        ) if self.runtime_config is not None else getattr(
+            actor, "world_event_extract_enabled", True
+        )
+        self.event_extract_enabled = bool(event_extract)
         self._clock = clock
         self._tasks: set[asyncio.Task[Any]] = set()
         self._task_results: dict[asyncio.Task[Any], Any] = {}

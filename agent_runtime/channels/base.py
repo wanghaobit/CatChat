@@ -217,6 +217,19 @@ class ChannelAdapter(ABC):
     ) -> Any:
         raise NotImplementedError
 
+    async def get_world_config(self) -> Any:
+        raise NotImplementedError
+
+    async def get_world_places(self) -> Any:
+        raise NotImplementedError
+
+    async def resolve_world_place(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
 
 class CLIChannelAdapter(ChannelAdapter):
     """In-process adapter for terminal turns (standalone or local bus attach)."""

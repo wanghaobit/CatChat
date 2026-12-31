@@ -1173,7 +1173,11 @@ def test_admin_runtime_proxy_permissions_and_forwarding(
         "/api/admin/runtime/config", headers=admin_headers
     )
     assert config_resp.status_code == 200
-    assert config_resp.json() == bridge.config_view
+    config_body = config_resp.json()
+    assert config_body["global"] == {"worldStateEnabled": False}
+    assert {
+        key: value for key, value in config_body.items() if key != "global"
+    } == bridge.config_view
     assert bridge.config_calls == 1
 
     # PUT global (camelCase passthrough incl. extra fields + nested dicts)

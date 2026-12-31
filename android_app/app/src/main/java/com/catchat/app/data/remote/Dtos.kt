@@ -52,7 +52,10 @@ data class UserProfile(
     val online: Boolean = false,
     val avatarUrl: String? = null,
     val timezone: String = ""
-)
+) {
+    val isAdmin: Boolean
+        get() = role.equals("admin", ignoreCase = true)
+}
 
 @Serializable
 data class BotProfile(
@@ -632,8 +635,17 @@ data class RuntimeBotConfigView(
 )
 
 @Serializable
+data class RuntimeGlobalConfigDto(
+    val timezone: String = "",
+    val worldStateEnabled: Boolean? = null,
+    val worldFallbackEnabled: Boolean? = null,
+    val worldEventExtractEnabled: Boolean? = null
+)
+
+@Serializable
 data class RuntimeConfigView(
     val timezone: String = "",
+    val global: RuntimeGlobalConfigDto = RuntimeGlobalConfigDto(),
     val providers: Map<String, ProviderConfigView> = emptyMap(),
     val defaultLlm: LlmConfigView = LlmConfigView(),
     val bots: List<RuntimeBotConfigView> = emptyList()
@@ -671,7 +683,10 @@ data class LlmConfigUpdate(
 data class UpdateGlobalRuntimeRequest(
     val timezone: String? = null,
     val providers: Map<String, ProviderConfigUpdate>? = null,
-    val defaultLlm: LlmConfigUpdate? = null
+    val defaultLlm: LlmConfigUpdate? = null,
+    val worldStateEnabled: Boolean? = null,
+    val worldFallbackEnabled: Boolean? = null,
+    val worldEventExtractEnabled: Boolean? = null
 )
 
 @Serializable

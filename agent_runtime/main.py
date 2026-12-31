@@ -33,7 +33,7 @@ from .config import (
 from .llm_client import OpenAICompatibleClient
 from .runtime_overrides import (
     apply_overrides_to_config,
-    build_public_config_view,
+    get_runtime_config_snapshot,
     load_runtime_overrides,
     test_llm_connectivity,
     update_bot_runtime_config,
@@ -353,6 +353,13 @@ class AgentRuntimeManager:
                 if not bool(getattr(bot, "enabled", True)):
                     continue
                 await self._start_bot_actor(bot)
+            try:
+                await self._sync_world_config_from_server()
+            except Exception as exc:  # noqa: BLE001 - startup alignment best effort
+                logger.warning(
+                    "failed to align world config with chat_server: %s",
+                    exc,
+                )
             if self.start_control_bus:
                 await self._start_control_bus()
             self._start_trash_purge_loop()
@@ -361,6 +368,43 @@ class AgentRuntimeManager:
         except Exception:
             await self.stop()
             raise
+
+    async def _sync_world_config_from_server(self) -> None:
+        seen: set[int] = set()
+        for adapter in list(self.adapters.values()):
+            if adapter is None or id(adapter) in seen:
+                continue
+            seen.add(id(adapter))
+            getter = getattr(adapter, "get_world_config", None)
+            if not callable(getter):
+                continue
+            try:
+                result = await _maybe_await(getter())
+            except Exception as exc:  # noqa: BLE001 - optional config endpoint
+                logger.debug("world config align skipped: %s", exc)
+                continue
+            if not isinstance(result, Mapping):
+                continue
+            if result.get("ok") is False:
+                continue
+            if "worldStateEnabled" not in result:
+                continue
+            enabled = bool(result.get("worldStateEnabled"))
+            if bool(self.config.world_state_enabled) == enabled:
+                return
+            try:
+                await update_global_runtime_config(
+                    self, {"worldStateEnabled": enabled}
+                )
+            except Exception:  # noqa: BLE001 - fallback direct mutation
+                self.config.world_state_enabled = enabled
+                for actor in list(self.actors.values()):
+                    setter = getattr(
+                        actor, "set_world_state_enabled", None
+                    )
+                    if callable(setter):
+                        setter(enabled)
+            return
 
     async def _start_control_bus(self) -> None:
         cfg = uvicorn.Config(
@@ -999,7 +1043,7 @@ class AgentRuntimeManager:
 
         @app.get("/local/config")
         async def get_local_config() -> dict[str, Any]:
-            return build_public_config_view(self.config, self.actors)
+            return get_runtime_config_snapshot(self)
 
         @app.put("/local/config/global")
         async def put_local_config_global(request: Request) -> Any:

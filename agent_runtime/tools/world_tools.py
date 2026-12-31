@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Mapping
 from typing import Any
 
 from ..channels.base import is_chat_channel
+from ..ephemeral_runner import EphemeralContextRunner
 
 _TIER_DEFAULT_TTL = {"transient": 15, "activity": 90, "stable": 240}
 _UUID_RE = re.compile(
@@ -25,6 +27,61 @@ _USER_ALIASES = {
     "主人",
     "owner",
 }
+
+_PRIVATE_GENERIC_LOCATIONS = frozenset(
+    {
+        "家里",
+        "家",
+        "自己家",
+        "住处",
+        "自己住处",
+        "宿舍",
+        "自己宿舍",
+        "卧室",
+        "自己卧室",
+        "房间",
+        "自己房间",
+        "书桌",
+        "床上",
+        "浴室",
+        "厕所",
+        "洗手间",
+        "卫生间",
+        "公司",
+        "办公室",
+        "工位",
+        "路上",
+        "外面",
+        "地铁",
+        "公交",
+        "车上",
+        "unknown",
+        "未知",
+    }
+)
+_PLACE_PUNCT_RE = re.compile(
+    r"[，,。.!！?？、：:；;\"'“”‘’()（）【】\[\]<>《》·—\-_~`]"
+)
+
+
+def _normalize_place_key(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"\s+", " ", text)
+    text = _PLACE_PUNCT_RE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _coerce_decision_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value or "").strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -75,6 +132,7 @@ class WorldTools:
         runtime_config: Any | None = None,
         chat_tools: Any | None = None,
         clock: Any | None = None,
+        ephemeral_runner: Any | None = None,
     ) -> None:
         self.actor = actor
         self._workspace_override = workspace
@@ -87,6 +145,7 @@ class WorldTools:
         )
         self.chat_tools = chat_tools or getattr(actor, "chat_tools", None)
         self._clock = clock
+        self._ephemeral_runner = ephemeral_runner
 
     # ------------------------------------------------------------------
     # Dependency helpers
@@ -693,6 +752,429 @@ class WorldTools:
         return resolved
 
     # ------------------------------------------------------------------
+    # 4-layer place reuse resolver (Stage 1B)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _clean_location_text(value: Any) -> str:
+        return re.sub(r"\s+", " ", str(value or "").strip())[:80]
+
+    @staticmethod
+    def _recent_place_excerpts(ctx: Any, limit: int = 3) -> list[str]:
+        events = getattr(ctx, "batch_events", None)
+        if not isinstance(events, list):
+            return []
+        excerpts: list[str] = []
+        for event in events:
+            if isinstance(event, Mapping):
+                raw = (
+                    event.get("content")
+                    or event.get("text")
+                    or ""
+                )
+                sender_type = str(
+                    event.get("sender_type")
+                    or event.get("senderType")
+                    or ""
+                ).strip()
+            else:
+                raw = getattr(event, "content", None) or getattr(
+                    event, "text", ""
+                )
+                sender_type = str(
+                    getattr(event, "sender_type", "") or ""
+                ).strip()
+            text = re.sub(r"\s+", " ", str(raw or "").strip())
+            if not text:
+                continue
+            excerpts.append(
+                f"{sender_type}: {text}" if sender_type else text
+            )
+        return excerpts[-max(0, int(limit)) :]
+
+    @staticmethod
+    def _public_places_for_prompt(places: list[Any]) -> list[dict[str, Any]]:
+        safe: list[dict[str, Any]] = []
+        for item in places:
+            if not isinstance(item, Mapping):
+                continue
+            aliases = item.get("aliases")
+            safe.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "name": str(
+                        item.get("name") or item.get("displayName") or ""
+                    ),
+                    "scope": str(item.get("scope") or "local"),
+                    "aliases": [
+                        str(alias)
+                        for alias in (aliases or [])
+                        if str(alias or "").strip()
+                    ]
+                    if isinstance(aliases, list)
+                    else [],
+                }
+            )
+        return safe
+
+    def _place_system_prompt(self) -> str:
+        return (
+            "你是 CatChat 世界的无状态地点归并判定分支。"
+            "只根据待解析地名、对话摘录和开放地点纯清单，决定复用已有地点还是新建。"
+            "只输出严格 JSON，不要 Markdown，不要解释："
+            '{"decision":"reuse"|"create","place_id":"可选已有地点ID",'
+            '"canonical_name":"新建或标准名","scope":"local"|"area",'
+            '"add_alias":true|false}。'
+            "local 表示可面对面相遇的具体小地点；area 表示学校、城市、大区域等泛区域。"
+            "如果地名有歧义、无法确定或不确定是否同一地点，保守选择 create 且 scope=area。"
+        )
+
+    def _place_user_prompt(
+        self,
+        raw_location: str,
+        places: list[dict[str, Any]],
+        excerpts: list[str],
+    ) -> str:
+        payload = {
+            "rawLocation": raw_location,
+            "recentExcerpts": excerpts,
+            "openPlaces": places,
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    def _get_ephemeral_runner(self) -> Any:
+        if self._ephemeral_runner is not None:
+            return self._ephemeral_runner
+        return EphemeralContextRunner(actor=self.actor, store=self.store)
+
+    async def _call_adapter_world_method(
+        self,
+        ctx: Any,
+        method_name: str,
+        fields: dict[str, Any] | None = None,
+    ) -> Any:
+        fields = dict(fields or {})
+        try:
+            return await self._invoke_adapter(
+                ctx,
+                method_name,
+                _with_snake_aliases(fields) if fields else {},
+            )
+        except Exception:  # noqa: BLE001 - optional adapter capability
+            return None
+
+    async def _get_world_places_for_resolution(
+        self, ctx: Any
+    ) -> dict[str, Any] | None:
+        result = await self._call_adapter_world_method(
+            ctx, "get_world_places", {}
+        )
+        if not isinstance(result, Mapping):
+            return None
+        if result.get("ok") is False:
+            return None
+        if not isinstance(result.get("places"), list):
+            return None
+        return dict(result)
+
+    async def _resolve_world_place_call(
+        self, ctx: Any, fields: dict[str, Any]
+    ) -> Any:
+        return await self._call_adapter_world_method(
+            ctx, "resolve_world_place", fields
+        )
+
+    @staticmethod
+    def _resolution_from_place(
+        place: Mapping[str, Any], layer: str
+    ) -> dict[str, Any]:
+        place_id = str(
+            place.get("id")
+            or place.get("placeId")
+            or place.get("place_id")
+            or ""
+        ).strip()
+        scope = str(place.get("scope") or "local").strip().lower()
+        if scope not in {"local", "area"}:
+            scope = "local"
+        return {
+            "placeId": place_id or None,
+            "placeScope": scope,
+            "layer": layer,
+        }
+
+    async def _degrade_place_to_area(
+        self,
+        ctx: Any,
+        raw_location: str,
+        places_version: int | None,
+        *,
+        reason: str = "l4_failed",
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "rawLocation": raw_location,
+            "decision": "create",
+            "scope": "area",
+            "visibility": "open",
+            "addAlias": False,
+        }
+        if places_version is not None:
+            fields["expectedPlacesVersion"] = int(places_version)
+        result = await self._resolve_world_place_call(ctx, fields)
+        if isinstance(result, Mapping) and result.get("ok") is not False:
+            place = result.get("place")
+            if isinstance(place, Mapping):
+                resolved = self._resolution_from_place(
+                    place, "L4_area_fallback"
+                )
+                if resolved.get("placeId"):
+                    resolved["placeScope"] = "area"
+                    resolved["fallbackReason"] = reason
+                    return resolved
+                return {
+                    "placeId": None,
+                    "placeScope": "area",
+                    "layer": "L4_area_fallback",
+                    "fallbackReason": reason,
+                }
+        return {
+            "placeId": None,
+            "placeScope": "area",
+            "layer": "L4_area_fallback",
+            "fallbackReason": reason,
+        }
+
+    async def _submit_l4_place_decision(
+        self,
+        ctx: Any,
+        *,
+        raw_location: str,
+        decision: Mapping[str, Any],
+        places_version: int | None,
+        excerpts: list[str],
+        runner: Any,
+        allow_conflict_retry: bool,
+        layer: str,
+    ) -> dict[str, Any] | None:
+        action = str(decision.get("decision") or "").strip().lower()
+        if action not in {"reuse", "create"}:
+            return None
+        scope = str(decision.get("scope") or "local").strip().lower()
+        if scope not in {"local", "area"}:
+            return None
+        place_id = str(
+            decision.get("place_id") or decision.get("placeId") or ""
+        ).strip()
+        if action == "reuse" and not place_id:
+            return None
+        canonical = self._clean_location_text(
+            decision.get("canonical_name")
+            or decision.get("canonicalName")
+            or ""
+        )
+        add_alias = _coerce_decision_bool(
+            decision.get("add_alias", decision.get("addAlias", True)),
+            True,
+        )
+        fields: dict[str, Any] = {
+            "rawLocation": raw_location,
+            "decision": action,
+            "scope": scope,
+            "visibility": "open",
+            "addAlias": bool(add_alias),
+        }
+        if action == "reuse":
+            fields["placeId"] = place_id
+        if canonical:
+            fields["canonicalName"] = canonical
+        if places_version is not None:
+            fields["expectedPlacesVersion"] = int(places_version)
+        result = await self._resolve_world_place_call(ctx, fields)
+        if isinstance(result, Mapping):
+            if result.get("ok") is not False:
+                place_raw = result.get("place")
+                place = (
+                    place_raw if isinstance(place_raw, Mapping) else result
+                )
+                resolved = self._resolution_from_place(place, layer)
+                if not resolved.get("placeId"):
+                    resolved["placeId"] = str(
+                        result.get("placeId") or place_id or ""
+                    ).strip() or None
+                if not resolved.get("placeScope"):
+                    resolved["placeScope"] = scope
+                return resolved
+            error_code = str(result.get("error") or "").strip()
+            status = result.get("status")
+            if (
+                allow_conflict_retry
+                and error_code == "PLACES_VERSION_CONFLICT"
+            ):
+                details = result.get("details")
+                details_map = (
+                    details if isinstance(details, Mapping) else {}
+                )
+                raw_version = (
+                    details_map.get("placesVersion")
+                    if "placesVersion" in details_map
+                    else result.get("placesVersion")
+                )
+                try:
+                    conflict_version = (
+                        int(raw_version)
+                        if raw_version is not None
+                        else None
+                    )
+                except (TypeError, ValueError):
+                    conflict_version = None
+                new_places_raw = (
+                    details_map.get("newPlaces")
+                    if "newPlaces" in details_map
+                    else result.get("newPlaces")
+                )
+                new_places = (
+                    self._public_places_for_prompt(list(new_places_raw))
+                    if isinstance(new_places_raw, list)
+                    else []
+                )
+                if conflict_version is not None and new_places:
+                    retry_decision = await runner.decide(
+                        self._place_system_prompt(),
+                        self._place_user_prompt(
+                            raw_location, new_places, excerpts
+                        ),
+                        max_tokens=160,
+                        purpose="place_resolve_retry",
+                    )
+                    if isinstance(retry_decision, Mapping):
+                        retry_result = (
+                            await self._submit_l4_place_decision(
+                                ctx,
+                                raw_location=raw_location,
+                                decision=retry_decision,
+                                places_version=conflict_version,
+                                excerpts=excerpts,
+                                runner=runner,
+                                allow_conflict_retry=False,
+                                layer=f"{layer}_retry",
+                            )
+                        )
+                        if retry_result is not None:
+                            return retry_result
+                        return {
+                            "placeId": None,
+                            "placeScope": "area",
+                            "layer": "L4_area_fallback",
+                            "fallbackReason": "places_version_conflict",
+                        }
+                    return await self._degrade_place_to_area(
+                        ctx,
+                        raw_location,
+                        conflict_version,
+                        reason="places_version_conflict",
+                    )
+            _ = status
+        return None
+
+    async def _resolve_write_place(
+        self,
+        ctx: Any,
+        raw_location: Any,
+        *,
+        visibility: str | None = None,
+        explicit_place_id: str | None = None,
+        explicit_place_scope: str | None = None,
+    ) -> dict[str, Any] | None:
+        raw_text = self._clean_location_text(raw_location)
+        if not raw_text:
+            return None
+        explicit_id = str(explicit_place_id or "").strip()
+        explicit_scope = str(explicit_place_scope or "").strip().lower()
+        if explicit_scope not in {"local", "area"}:
+            explicit_scope = ""
+        if explicit_id:
+            return {
+                "placeId": explicit_id,
+                "placeScope": explicit_scope or None,
+                "layer": "L1_explicit_place_id",
+            }
+        if str(visibility or "").strip().lower() == "private":
+            return {
+                "placeId": None,
+                "placeScope": None,
+                "layer": "L1_private_visibility",
+            }
+        normalized = _normalize_place_key(raw_text)
+        if not normalized or normalized in _PRIVATE_GENERIC_LOCATIONS:
+            return {
+                "placeId": None,
+                "placeScope": None,
+                "layer": "L1_private_generic",
+            }
+        places_result = await self._get_world_places_for_resolution(ctx)
+        if places_result is None:
+            return None
+        raw_places = list(places_result.get("places") or [])
+        places = self._public_places_for_prompt(raw_places)
+        try:
+            places_version = int(places_result.get("placesVersion"))
+        except (TypeError, ValueError):
+            places_version = None
+        # L2: normalized exact standard name
+        name_matches = [
+            place
+            for place in places
+            if _normalize_place_key(place.get("name")) == normalized
+        ]
+        if len(name_matches) == 1:
+            return self._resolution_from_place(
+                name_matches[0], "L2_standard_name"
+            )
+        # L3: unique alias match; ambiguous aliases proceed to L4.
+        alias_matches: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for place in places:
+            aliases = place.get("aliases") or []
+            if not isinstance(aliases, list):
+                continue
+            if any(
+                _normalize_place_key(alias) == normalized
+                for alias in aliases
+            ):
+                place_id_key = str(place.get("id") or "")
+                if place_id_key not in seen_ids:
+                    seen_ids.add(place_id_key)
+                    alias_matches.append(place)
+        if len(alias_matches) == 1:
+            return self._resolution_from_place(
+                alias_matches[0], "L3_unique_alias"
+            )
+        # L4: one stateless ephemeral branch, then versioned resolve API.
+        excerpts = self._recent_place_excerpts(ctx, 3)
+        runner = self._get_ephemeral_runner()
+        decision = await runner.decide(
+            self._place_system_prompt(),
+            self._place_user_prompt(raw_text, places, excerpts),
+            max_tokens=160,
+            purpose="place_resolve",
+        )
+        if isinstance(decision, Mapping):
+            resolved = await self._submit_l4_place_decision(
+                ctx,
+                raw_location=raw_text,
+                decision=decision,
+                places_version=places_version,
+                excerpts=excerpts,
+                runner=runner,
+                allow_conflict_retry=True,
+                layer="L4_ephemeral",
+            )
+            if resolved is not None:
+                return resolved
+        return await self._degrade_place_to_area(
+            ctx, raw_text, places_version
+        )
+
+    # ------------------------------------------------------------------
     # 1) update_my_presence
     # ------------------------------------------------------------------
     async def update_my_presence(
@@ -715,6 +1197,8 @@ class WorldTools:
         if_not_updated_since: int | None = None,
         source: str = "tool",
         timezone: str | None = None,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         if isinstance(location, Mapping) and activity is None:
@@ -740,6 +1224,12 @@ class WorldTools:
                 payload.get("movement_state", movement_state),
             )
             destination = payload.get("destination", destination)
+            place_id = payload.get(
+                "placeId", payload.get("place_id", place_id)
+            )
+            place_scope = payload.get(
+                "placeScope", payload.get("place_scope", place_scope)
+            )
             home_location = payload.get(
                 "homeLocation", payload.get("home_location", home_location)
             )
@@ -776,6 +1266,12 @@ class WorldTools:
                 movement_state = kwargs.get("movement_state")
         if destination is None:
             destination = kwargs.get("destination")
+        if place_id is None:
+            place_id = kwargs.get("placeId") or kwargs.get("place_id")
+        if place_scope is None:
+            place_scope = kwargs.get("placeScope") or kwargs.get(
+                "place_scope"
+            )
         if home_location is None:
             home_location = kwargs.get("homeLocation")
         if home_activity is None:
@@ -785,6 +1281,22 @@ class WorldTools:
         if if_not_updated_since is None:
             if_not_updated_since = kwargs.get("ifNotUpdatedSince")
         tz_value = timezone if timezone is not None else self._timezone(ctx)
+        resolution: dict[str, Any] | None = None
+        if scene_action not in {"leave", "end_activity"}:
+            target_location: Any = None
+            if movement_state == "en_route":
+                if destination and str(destination).strip():
+                    target_location = destination
+            elif location is not None and str(location).strip():
+                target_location = location
+            if target_location is not None:
+                resolution = await self._resolve_write_place(
+                    ctx,
+                    target_location,
+                    visibility=visibility,
+                    explicit_place_id=place_id,
+                    explicit_place_scope=place_scope,
+                )
         fields: dict[str, Any] = {}
         for key, value in (
             ("location", location),
@@ -797,6 +1309,8 @@ class WorldTools:
             ("visibility", visibility),
             ("movementState", movement_state),
             ("destination", destination),
+            ("placeId", resolution.get("placeId") if resolution else None),
+            ("placeScope", resolution.get("placeScope") if resolution else None),
             ("homeLocation", home_location),
             ("homeActivity", home_activity),
             ("routineSlots", routine_slots),
@@ -824,6 +1338,11 @@ class WorldTools:
                 "visibility": visibility,
                 "movementState": movement_state,
                 "destination": destination,
+                "placeId": resolution.get("placeId") if resolution else None,
+                "placeScope": resolution.get("placeScope") if resolution else None,
+                "placeResolutionLayer": (
+                    resolution.get("layer") if resolution else None
+                ),
                 "homeLocation": home_location,
                 "homeActivity": home_activity,
                 "source": source,
@@ -863,6 +1382,8 @@ class WorldTools:
         timezone: str | None = None,
         conversation_id: str | None = None,
         trigger_message_id: str | None = None,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
@@ -878,6 +1399,12 @@ class WorldTools:
             conversation_id = kwargs.get("conversationId")
         if trigger_message_id is None:
             trigger_message_id = kwargs.get("triggerMessageId")
+        if place_id is None:
+            place_id = kwargs.get("placeId") or kwargs.get("place_id")
+        if place_scope is None:
+            place_scope = kwargs.get("placeScope") or kwargs.get(
+                "place_scope"
+            )
         conv_id = str(conversation_id or getattr(ctx, "channel_id", "") or "")
         trigger_id = (
             trigger_message_id
@@ -886,15 +1413,36 @@ class WorldTools:
         )
         resolved_targets = await self._resolve_targets(ctx, targets)
         tz_value = timezone if timezone is not None else self._timezone(ctx)
+        proposal_resolution: dict[str, Any] | None = None
+        if str(location or "").strip():
+            proposal_resolution = await self._resolve_write_place(
+                ctx,
+                location,
+                explicit_place_id=place_id,
+                explicit_place_scope=place_scope,
+            )
         fields: dict[str, Any] = {
             "conversationId": conv_id,
             "triggerMessageId": trigger_id,
             "targets": resolved_targets,
             "mode": str(mode or "physical"),
             "location": str(location or ""),
+            "placeId": (
+                proposal_resolution.get("placeId")
+                if proposal_resolution
+                else None
+            ),
+            "placeScope": (
+                proposal_resolution.get("placeScope")
+                if proposal_resolution
+                else None
+            ),
             "activity": str(activity or ""),
             "joinPolicy": str(join_policy or "partial_ok"),
             "proposerIsUser": bool(proposer_is_user),
+        }
+        fields = {
+            key: value for key, value in fields.items() if value is not None
         }
         if ttl_minutes is not None:
             fields["ttlMinutes"] = int(ttl_minutes)
@@ -913,6 +1461,21 @@ class WorldTools:
                 "targets": resolved_targets,
                 "mode": fields["mode"],
                 "location": fields["location"],
+                "placeId": (
+                    proposal_resolution.get("placeId")
+                    if proposal_resolution
+                    else None
+                ),
+                "placeScope": (
+                    proposal_resolution.get("placeScope")
+                    if proposal_resolution
+                    else None
+                ),
+                "placeResolutionLayer": (
+                    proposal_resolution.get("layer")
+                    if proposal_resolution
+                    else None
+                ),
                 "activity": fields["activity"],
                 "ttlMinutes": ttl_minutes,
                 "joinPolicy": fields["joinPolicy"],
@@ -1065,6 +1628,8 @@ class WorldTools:
         if_not_updated_since: int | None = None,
         source: str = "tool",
         timezone: str | None = None,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
@@ -1083,6 +1648,12 @@ class WorldTools:
                 or presence_action
             )
             destination = payload.get("destination", destination)
+            place_id = payload.get(
+                "placeId", payload.get("place_id", place_id)
+            )
+            place_scope = payload.get(
+                "placeScope", payload.get("place_scope", place_scope)
+            )
         if ttl_minutes is None:
             ttl_minutes = kwargs.get("ttlMinutes")
         if not presence_action or presence_action == "present":
@@ -1093,6 +1664,12 @@ class WorldTools:
             )
         if destination is None:
             destination = kwargs.get("destination")
+        if place_id is None:
+            place_id = kwargs.get("placeId") or kwargs.get("place_id")
+        if place_scope is None:
+            place_scope = kwargs.get("placeScope") or kwargs.get(
+                "place_scope"
+            )
         if user_id is None:
             user_id = kwargs.get("userId") or kwargs.get("user_id")
         if conversation_id is None:
@@ -1133,6 +1710,24 @@ class WorldTools:
             except (TypeError, ValueError):
                 source_ts_value = None
         tz_value = timezone if timezone is not None else self._timezone(ctx)
+        action_value = str(presence_action or "present").strip().lower()
+        note_resolution: dict[str, Any] | None = None
+        if action_value != "leave":
+            note_target: Any = None
+            if action_value == "depart":
+                if destination and str(destination).strip():
+                    note_target = destination
+                elif str(location or "").strip():
+                    note_target = location
+            elif str(location or "").strip():
+                note_target = location
+            if note_target is not None:
+                note_resolution = await self._resolve_write_place(
+                    ctx,
+                    note_target,
+                    explicit_place_id=place_id,
+                    explicit_place_scope=place_scope,
+                )
         fields: dict[str, Any] = {
             "userId": sender_id,
             "conversationId": conv_id,
@@ -1140,6 +1735,11 @@ class WorldTools:
             "activity": str(activity or ""),
             "presenceAction": str(presence_action or "present"),
         }
+        if note_resolution is not None:
+            if note_resolution.get("placeId"):
+                fields["placeId"] = note_resolution["placeId"]
+            if note_resolution.get("placeScope"):
+                fields["placeScope"] = note_resolution["placeScope"]
         if destination is not None:
             fields["destination"] = str(destination)
         if ttl_minutes is not None:
@@ -1170,6 +1770,21 @@ class WorldTools:
                 "ttlMinutes": ttl_minutes,
                 "presenceAction": fields["presenceAction"],
                 "destination": destination,
+                "placeId": (
+                    note_resolution.get("placeId")
+                    if note_resolution
+                    else None
+                ),
+                "placeScope": (
+                    note_resolution.get("placeScope")
+                    if note_resolution
+                    else None
+                ),
+                "placeResolutionLayer": (
+                    note_resolution.get("layer")
+                    if note_resolution
+                    else None
+                ),
                 "source": source,
                 "deduplicated": (
                     result.get("deduplicated")

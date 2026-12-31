@@ -1,31 +1,19 @@
-@file:OptIn(
-    androidx.compose.material3.ExperimentalMaterial3Api::class,
-    androidx.compose.foundation.layout.ExperimentalLayoutApi::class
-)
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.common
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,16 +23,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
 import com.catchat.app.R
+import com.catchat.app.data.remote.WorldNearbyActor
 import com.catchat.app.data.remote.WorldNearbyScene
 import com.catchat.app.data.remote.WorldSceneMember
 import com.catchat.app.data.remote.WorldUserView
@@ -154,8 +140,8 @@ private fun hasMeaningfulNearbyScenes(view: WorldUserView): Boolean =
     }
 
 /**
- * Zero-intrusion gate for the top environment capsule: disabled or empty
- * worlds must render nothing at all (0dp).
+ * Legacy pure utility retained for callers/tests. ChatsScreen no longer renders
+ * any top world banner.
  */
 fun shouldShowWorldBanner(view: WorldUserView?): Boolean {
     if (view == null || !view.enabled) return false
@@ -172,82 +158,61 @@ fun shouldShowWorldBanner(view: WorldUserView?): Boolean {
         hasMeaningfulNearbyScenes(view)
 }
 
-private fun nearbyActorActivity(actor: com.catchat.app.data.remote.WorldNearbyActor): String =
+fun worldHasPerceivedState(view: WorldUserView?): Boolean {
+    if (view == null || !view.enabled) return false
+    return worldEffectiveLocation(view).isNotEmpty() ||
+        worldEffectiveActivity(view).isNotEmpty() ||
+        (worldIsEnRoute(view) && worldDestinationLocation(view).isNotEmpty()) ||
+        worldCompanionNames(view).isNotEmpty() ||
+        worldNearbyNames(view).isNotEmpty() ||
+        hasMeaningfulNearbyActors(view) ||
+        hasMeaningfulNearbyScenes(view)
+}
+
+fun shouldShowWorldLeaveAction(view: WorldUserView?): Boolean {
+    if (view == null || !view.enabled) return false
+    val location = worldEffectiveLocation(view)
+    val destination = worldDestinationLocation(view)
+    val placeId = cleanWorldText(view.placeId).ifEmpty {
+        cleanWorldText(view.self?.placeId)
+    }
+    return location.isNotEmpty() ||
+        placeId.isNotEmpty() ||
+        (worldIsEnRoute(view) && destination.isNotEmpty())
+}
+
+fun worldIndependentNearbyActors(
+    view: WorldUserView?
+): List<WorldNearbyActor> {
+    if (view == null) return emptyList()
+    val scenes = view.nearbyScenes.filter {
+        worldSceneMemberNames(it).isNotEmpty() ||
+            cleanWorldText(it.activity).isNotEmpty()
+    }
+    val sceneMemberIds = scenes.flatMap { scene ->
+        scene.members.mapNotNull { member ->
+            cleanWorldText(member.actorId).takeIf { it.isNotEmpty() }
+                ?: cleanWorldText(member.displayName).takeIf { it.isNotEmpty() }
+        }
+    }.toSet()
+    val sceneMemberNames = scenes.flatMap { worldSceneMemberNames(it) }.toSet()
+    return view.nearbyActors.filter { actor ->
+        val id = cleanWorldText(actor.actorId)
+        val name = cleanWorldText(actor.displayName)
+        id !in sceneMemberIds &&
+            name !in sceneMemberNames &&
+            cleanWorldText(actor.sceneId).isEmpty() &&
+            (name.isNotEmpty() || id.isNotEmpty())
+    }
+}
+
+private fun nearbyActorActivity(actor: WorldNearbyActor): String =
     cleanWorldText(actor.activity).ifEmpty {
         cleanWorldText(actor.sceneActivity)
     }
 
 @Composable
-fun WorldStatusBanner(
-    view: WorldUserView?,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    if (!shouldShowWorldBanner(view)) return
-    val context = LocalContext.current
-    val location = worldEffectiveLocation(view)
-    val destination = worldDestinationLocation(view)
-    val moving = worldIsEnRoute(view) && destination.isNotEmpty()
-    val companions = worldCompanionNames(view)
-    val companionSet = companions.toSet()
-    val nearby = worldNearbyNames(view).filterNot { it in companionSet }
-    val heading = if (moving) {
-        context.getString(R.string.world_banner_heading_to, destination)
-    } else {
-        location.ifEmpty {
-            context.getString(R.string.world_banner_nearby_placeholder)
-        }
-    }
-    val parts = mutableListOf(
-        "${if (moving) "🚶" else "📍"} $heading"
-    )
-    if (companions.isNotEmpty()) {
-        parts.add(
-            context.getString(
-                R.string.world_banner_company,
-                companions.joinToString("、")
-            )
-        )
-    }
-    if (nearby.isNotEmpty()) {
-        parts.add(
-            context.getString(
-                R.string.world_banner_nearby,
-                nearby.joinToString("、")
-            )
-        )
-    }
-    val summary = parts.joinToString(" · ")
-    Surface(
-        modifier = modifier
-            .padding(horizontal = 12.dp)
-            .padding(bottom = 4.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(999.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
-        tonalElevation = 0.dp
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = summary,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
-}
-
-@Composable
-fun WorldStatusDialog(
+fun WorldStatusSheet(
     container: AppContainer,
     view: WorldUserView?,
     onDismiss: () -> Unit
@@ -258,41 +223,7 @@ fun WorldStatusDialog(
         initial = view
     )
     val currentView = liveView ?: view
-    var locationInput by remember {
-        mutableStateOf(worldEffectiveLocation(currentView))
-    }
-    var activityInput by remember {
-        mutableStateOf(worldEffectiveActivity(currentView))
-    }
     var submitting by remember { mutableStateOf(false) }
-
-    fun submitPresent(locationValue: String, activityValue: String?) {
-        val location = locationValue.trim()
-        if (submitting || location.isEmpty()) return
-        submitting = true
-        scope.launch {
-            val succeeded = try {
-                container.worldRepository.updateMyWorldPresence(
-                    action = "present",
-                    location = location,
-                    activity = activityValue?.trim()?.takeIf { it.isNotEmpty() }
-                )
-                showToast(context, context.getString(R.string.world_dialog_saved))
-                true
-            } catch (error: Exception) {
-                showToast(
-                    context,
-                    context.getString(
-                        R.string.world_dialog_update_failed,
-                        localizedApiErrorMessage(context, error)
-                    )
-                )
-                false
-            }
-            submitting = false
-            if (succeeded) onDismiss()
-        }
-    }
 
     fun submitLeave() {
         if (submitting) return
@@ -319,17 +250,31 @@ fun WorldStatusDialog(
 
     AlertDialog(
         onDismissRequest = { if (!submitting) onDismiss() },
-        title = { Text(stringResource(R.string.world_dialog_title)) },
+        title = { Text(stringResource(R.string.world_sheet_title)) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (currentView != null && currentView.enabled) {
-                    val location = worldEffectiveLocation(currentView)
-                    val activity = worldEffectiveActivity(currentView)
-                    val destination = worldDestinationLocation(currentView)
-                    if (worldIsEnRoute(currentView) && destination.isNotEmpty()) {
+                val displayedView = currentView
+                if (
+                    displayedView == null ||
+                    !worldHasPerceivedState(displayedView)
+                ) {
+                    Text(
+                        text = stringResource(R.string.world_sheet_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    val activeView = displayedView
+                    val location = worldEffectiveLocation(activeView)
+                    val activity = worldEffectiveActivity(activeView)
+                    val destination = worldDestinationLocation(activeView)
+                    if (
+                        worldIsEnRoute(activeView) &&
+                        destination.isNotEmpty()
+                    ) {
                         Text(
                             text = "🚶 " + context.getString(
                                 R.string.world_banner_heading_to,
@@ -340,7 +285,9 @@ fun WorldStatusDialog(
                     }
                     if (location.isNotEmpty()) {
                         Text(
-                            text = stringResource(R.string.world_dialog_current_location),
+                            text = stringResource(
+                                R.string.world_dialog_current_location
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -348,43 +295,35 @@ fun WorldStatusDialog(
                     }
                     if (activity.isNotEmpty()) {
                         Text(
-                            text = stringResource(R.string.world_dialog_current_activity),
+                            text = stringResource(
+                                R.string.world_dialog_current_activity
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(text = activity)
                     }
-                    val companions = worldCompanionNames(currentView)
+                    val companions = worldCompanionNames(activeView)
                     if (companions.isNotEmpty()) {
                         Text(
-                            text = stringResource(R.string.world_dialog_companions),
+                            text = stringResource(
+                                R.string.world_dialog_companions
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(text = companions.joinToString("、"))
                     }
-                    val scenes = currentView.nearbyScenes.filter {
+                    val scenes = activeView.nearbyScenes.filter {
                         worldSceneMemberNames(it).isNotEmpty() ||
                             cleanWorldText(it.activity).isNotEmpty()
                     }
-                    val sceneMemberIds = scenes.flatMap { scene ->
-                        scene.members.mapNotNull { member ->
-                            cleanWorldText(member.actorId).takeIf { it.isNotEmpty() }
-                                ?: cleanWorldText(member.displayName).takeIf { it.isNotEmpty() }
-                        }
-                    }.toSet()
-                    val sceneMemberNames = scenes.flatMap { worldSceneMemberNames(it) }.toSet()
-                    val independentActors = currentView.nearbyActors.filter { actor ->
-                        val id = cleanWorldText(actor.actorId)
-                        val name = cleanWorldText(actor.displayName)
-                        id !in sceneMemberIds &&
-                            name !in sceneMemberNames &&
-                            cleanWorldText(actor.sceneId).isEmpty() &&
-                            (name.isNotEmpty() || id.isNotEmpty())
-                    }
+                    val independentActors = worldIndependentNearbyActors(activeView)
                     if (scenes.isNotEmpty()) {
                         Text(
-                            text = stringResource(R.string.world_dialog_nearby_scenes),
+                            text = stringResource(
+                                R.string.world_dialog_nearby_scenes
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -392,7 +331,9 @@ fun WorldStatusDialog(
                             val names = worldSceneMemberNames(scene)
                                 .joinToString("、")
                                 .ifEmpty {
-                                    stringResource(R.string.world_banner_nearby_placeholder)
+                                    stringResource(
+                                        R.string.world_banner_nearby_placeholder
+                                    )
                                 }
                             val sceneActivity = cleanWorldText(scene.activity)
                             val line = if (sceneActivity.isNotEmpty()) {
@@ -409,14 +350,20 @@ fun WorldStatusDialog(
                     }
                     if (independentActors.isNotEmpty()) {
                         Text(
-                            text = stringResource(R.string.world_dialog_nearby_people),
+                            text = stringResource(
+                                R.string.world_dialog_nearby_people
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         independentActors.forEach { actor ->
                             val name = cleanWorldText(actor.displayName)
                                 .ifEmpty { cleanWorldText(actor.actorId) }
-                                .ifEmpty { stringResource(R.string.world_banner_nearby_placeholder) }
+                                .ifEmpty {
+                                    stringResource(
+                                        R.string.world_banner_nearby_placeholder
+                                    )
+                                }
                             val actorActivity = nearbyActorActivity(actor)
                             val line = if (actorActivity.isNotEmpty()) {
                                 context.getString(
@@ -436,107 +383,31 @@ fun WorldStatusDialog(
                         independentActors.isEmpty()
                     ) {
                         Text(
-                            text = stringResource(R.string.world_dialog_empty_nearby),
+                            text = stringResource(
+                                R.string.world_dialog_empty_nearby
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-
-                if (currentView?.recentPlaces?.isNotEmpty() == true) {
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant
-                    )
-                    Text(
-                        text = stringResource(R.string.world_dialog_recent_places),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        currentView?.recentPlaces.orEmpty().forEach { place ->
-                            FilterChip(
-                                selected = locationInput == place,
-                                enabled = !submitting,
-                                onClick = {
-                                    locationInput = place
-                                    submitPresent(
-                                        place,
-                                        activityInput.takeIf { it.isNotBlank() }
-                                    )
-                                },
-                                label = { Text(place) }
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(
-                    color = MaterialTheme.colorScheme.outlineVariant
-                )
-                OutlinedTextField(
-                    value = locationInput,
-                    onValueChange = { locationInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = {
-                        Text(stringResource(R.string.world_dialog_location_label))
-                    },
-                    placeholder = {
-                        Text(
-                            stringResource(
-                                R.string.world_dialog_location_placeholder
-                            )
-                        )
-                    },
-                    enabled = !submitting,
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = activityInput,
-                    onValueChange = { activityInput = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = {
-                        Text(stringResource(R.string.world_dialog_activity_label))
-                    },
-                    placeholder = {
-                        Text(
-                            stringResource(
-                                R.string.world_dialog_activity_placeholder
-                            )
-                        )
-                    },
-                    enabled = !submitting,
-                    singleLine = true
-                )
-                OutlinedButton(
-                    onClick = { submitLeave() },
-                    enabled = !submitting,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(stringResource(R.string.world_dialog_leave))
-                }
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = !submitting && locationInput.trim().isNotEmpty(),
-                onClick = {
-                    submitPresent(
-                        locationInput,
-                        activityInput.takeIf { it.isNotBlank() }
-                    )
+            if (shouldShowWorldLeaveAction(currentView)) {
+                TextButton(
+                    enabled = !submitting,
+                    onClick = { submitLeave() }
+                ) {
+                    if (submitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(stringResource(R.string.world_sheet_leave))
                 }
-            ) {
-                if (submitting) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(Modifier.width(6.dp))
-                }
-                Text(stringResource(R.string.world_dialog_set_present))
             }
         },
         dismissButton = {
@@ -547,5 +418,18 @@ fun WorldStatusDialog(
                 Text(stringResource(R.string.common_close))
             }
         }
+    )
+}
+
+@Composable
+fun WorldStatusDialog(
+    container: AppContainer,
+    view: WorldUserView?,
+    onDismiss: () -> Unit
+) {
+    WorldStatusSheet(
+        container = container,
+        view = view,
+        onDismiss = onDismiss
     )
 }

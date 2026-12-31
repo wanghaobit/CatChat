@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Tune
@@ -79,7 +80,7 @@ import com.catchat.app.data.remote.UserProfile
 import com.catchat.app.data.repo.MediaFileNames
 import com.catchat.app.ui.common.AppLanguage
 import com.catchat.app.ui.common.UserAvatar
-import com.catchat.app.ui.common.WorldStatusDialog
+import com.catchat.app.ui.common.WorldStatusSheet
 import com.catchat.app.ui.common.formatByteSize
 import com.catchat.app.ui.common.worldDestinationLocation
 import com.catchat.app.ui.common.worldEffectiveLocation
@@ -119,6 +120,10 @@ fun UserSettingsDrawer(
         initial = null
     )
     var showWorldDialog by remember { mutableStateOf(false) }
+    var worldEnabled by remember {
+        mutableStateOf(worldView?.enabled == true)
+    }
+    var worldToggleLoading by remember { mutableStateOf(false) }
 
     var me by remember {
         mutableStateOf(currentUser ?: container.prefs.currentUser())
@@ -148,6 +153,75 @@ fun UserSettingsDrawer(
             cacheSize = runCatching {
                 container.mediaRepository.computeCacheSizeBytes()
             }.getOrDefault(0L)
+        }
+    }
+
+    fun toggleWorldState(target: Boolean) {
+        if (worldToggleLoading || me?.isAdmin != true) return
+        val previous = worldEnabled
+        worldEnabled = target
+        worldToggleLoading = true
+        scope.launch {
+            try {
+                val updated = container.apiClient.updateRuntimeWorldStateEnabled(
+                    target
+                )
+                val effective = updated.global.worldStateEnabled ?: target
+                if (!effective) {
+                    container.worldRepository.applyWorldEnabled(false)
+                }
+                runCatching {
+                    container.worldRepository.refreshWorldView()
+                }
+                worldEnabled = effective
+                showToast(
+                    context,
+                    context.getString(
+                        if (effective) {
+                            R.string.drawer_world_state_enabled
+                        } else {
+                            R.string.drawer_world_state_disabled
+                        }
+                    )
+                )
+            } catch (error: Exception) {
+                worldEnabled = previous
+                showToast(
+                    context,
+                    context.getString(
+                        R.string.drawer_world_state_switch_failed,
+                        localizedApiErrorMessage(context, error)
+                    )
+                )
+            } finally {
+                worldToggleLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(worldView?.enabled) {
+        val enabled = worldView?.enabled
+        if (enabled != null && !worldToggleLoading) {
+            worldEnabled = enabled
+        }
+    }
+
+    LaunchedEffect(isOpen, me?.isAdmin) {
+        if (isOpen && me?.isAdmin == true) {
+            val remoteEnabled = runCatching {
+                container.apiClient.getRuntimeConfig()
+            }.getOrNull()?.global?.worldStateEnabled
+            if (remoteEnabled != null && !worldToggleLoading) {
+                worldEnabled = remoteEnabled
+                if (worldView?.enabled != remoteEnabled) {
+                    if (!remoteEnabled) {
+                        container.worldRepository.applyWorldEnabled(false)
+                    }
+                    runCatching {
+                        container.worldRepository.refreshWorldView()
+                    }
+                }
+            }
         }
     }
 
@@ -705,7 +779,54 @@ fun UserSettingsDrawer(
                                 onCheckedChange = { toggleKeepalive(it) }
                             )
                         }
-                        if (me?.role == "admin") {
+                        if (me?.isAdmin == true) {
+                            Spacer(Modifier.size(10.dp))
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant
+                            )
+                            Spacer(Modifier.size(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Public,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.drawer_world_state_title
+                                        ),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.drawer_world_state_desc
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (worldToggleLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Switch(
+                                    checked = worldEnabled,
+                                    enabled = !worldToggleLoading,
+                                    onCheckedChange = { target ->
+                                        toggleWorldState(target)
+                                    }
+                                )
+                            }
                             Spacer(Modifier.size(10.dp))
                             HorizontalDivider(
                                 color = MaterialTheme.colorScheme.outlineVariant
@@ -767,7 +888,7 @@ fun UserSettingsDrawer(
         }
 
         if (showWorldDialog) {
-            WorldStatusDialog(
+            WorldStatusSheet(
                 container = container,
                 view = worldView,
                 onDismiss = { showWorldDialog = false }

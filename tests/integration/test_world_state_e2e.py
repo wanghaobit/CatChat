@@ -87,6 +87,34 @@ async def _stop_uvicorn(
                 pass
 
 
+def _place_resolution_reply(
+    messages: list[dict[str, Any]],
+) -> LLMResponse | None:
+    if not messages:
+        return None
+    system = str(messages[0].get("content") or "")
+    if "无状态地点归并判定" not in system:
+        return None
+    raw_location = ""
+    try:
+        payload = json.loads(str(messages[-1].get("content") or ""))
+        raw_location = str(payload.get("rawLocation") or "").strip()
+    except (TypeError, ValueError):
+        raw_location = ""
+    return LLMResponse(
+        content=json.dumps(
+            {
+                "decision": "create",
+                "canonical_name": raw_location or "地点",
+                "scope": "local",
+                "add_alias": True,
+            },
+            ensure_ascii=False,
+        ),
+        usage=LLMUsage(),
+    )
+
+
 class _MainLLM:
     def __init__(self, bot_id: str) -> None:
         self.bot_id = bot_id
@@ -101,6 +129,9 @@ class _MainLLM:
         model_override: str | None = None,
         max_tokens: int | None = None,
     ) -> LLMResponse:
+        place_reply = _place_resolution_reply(messages)
+        if place_reply is not None:
+            return place_reply
         self.calls.append(
             {
                 "messages": messages,
@@ -145,6 +176,9 @@ class _FallbackTriageLLM:
     async def complete(
         self, messages: list[dict[str, Any]], **kwargs: Any
     ) -> LLMResponse:
+        place_reply = _place_resolution_reply(messages)
+        if place_reply is not None:
+            return place_reply
         self.calls.append({"messages": messages, **kwargs})
         self.started.set()
         await self.release.wait()
@@ -1942,6 +1976,9 @@ class _XiaoyingDepartLLM:
         model_override: str | None = None,
         max_tokens: int | None = None,
     ) -> LLMResponse:
+        place_reply = _place_resolution_reply(messages)
+        if place_reply is not None:
+            return place_reply
         self.calls.append(
             {
                 "messages": messages,

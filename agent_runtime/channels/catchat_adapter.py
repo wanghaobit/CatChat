@@ -62,6 +62,12 @@ _WORLD_FIELD_ALIASES: dict[str, str] = {
     "source_message_id": "sourceMessageId",
     "source_message_ts": "sourceMessageTs",
     "proposal_id": "proposalId",
+    "place_id": "placeId",
+    "place_scope": "placeScope",
+    "raw_location": "rawLocation",
+    "canonical_name": "canonicalName",
+    "add_alias": "addAlias",
+    "expected_places_version": "expectedPlacesVersion",
     "actor_type": "actorType",
     "actor_id": "actorId",
 }
@@ -2399,12 +2405,25 @@ class CatChatAdapter(ChannelAdapter):
                     {"path": path, "code": exc.code, "status": exc.status_code},
                 )
                 return None
-            return {
+            details: Any = None
+            payload = getattr(exc, "payload", None)
+            if isinstance(payload, Mapping):
+                error_obj = payload.get("error")
+                if isinstance(error_obj, Mapping):
+                    details = error_obj.get("details")
+            result: dict[str, Any] = {
                 "ok": False,
                 "error": exc.code,
                 "message": str(exc),
                 "status": exc.status_code,
+                "details": details,
             }
+            if isinstance(details, Mapping):
+                if "placesVersion" in details:
+                    result["placesVersion"] = details.get("placesVersion")
+                if "newPlaces" in details:
+                    result["newPlaces"] = details.get("newPlaces")
+            return result
         except Exception as exc:  # noqa: BLE001 - world API is best effort
             self._audit(
                 "error",
@@ -2415,6 +2434,22 @@ class CatChatAdapter(ChannelAdapter):
                 "error": "world_request_failed",
                 "message": str(exc),
             }
+
+    async def get_world_config(self) -> Any:
+        return await self._world_request("GET", "/internal/world/config")
+
+    async def get_world_places(self) -> Any:
+        return await self._world_request("GET", "/internal/world/places")
+
+    async def resolve_world_place(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        fields = _camelize_world_fields(payload, kwargs)
+        return await self._world_request(
+            "POST", "/internal/world/places/resolve", json_body=fields
+        )
 
     async def get_world_view(
         self, timezone: str | None = None

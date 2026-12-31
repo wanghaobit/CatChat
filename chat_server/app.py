@@ -57,15 +57,38 @@ def _error_response(
     )
 
 
+def _parse_persisted_bool(value: object) -> bool:
+    return str(value or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _sync_world_state_enabled_from_db(
+    config: ServerConfig, db: ChatDatabase
+) -> None:
+    """SQLite app_settings is the single authoritative switch source."""
+
+    persisted = db.get_app_setting("world_state_enabled", None)
+    if persisted is not None:
+        config.world_state_enabled = _parse_persisted_bool(persisted)
+
+
 def create_app(config: ServerConfig | None = None) -> FastAPI:
     config = config or ServerConfig.from_env()
     db = ChatDatabase(config)
+    _sync_world_state_enabled_from_db(config, db)
     coord = GroupCoordinator(config)
     hub = WebSocketHub(config, db, coord=coord)
     world = WorldStateArbitrator(db, config, hub=hub)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        _sync_world_state_enabled_from_db(
+            application.state.config, application.state.db
+        )
         # Mount a default bridge unless a test/caller injected one first.
         if getattr(application.state, "runtime_bridge", None) is None:
             application.state.runtime_bridge = RuntimeBusBridge(

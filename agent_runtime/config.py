@@ -829,6 +829,7 @@ class RuntimeConfig(BaseModel):
     timezone: str = ""
     world_state_enabled: bool = False
     world_fallback_enabled: bool = False
+    world_event_extract_enabled: bool = True
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
@@ -843,6 +844,13 @@ class RuntimeConfig(BaseModel):
         cls, value: Any, info: ValidationInfo
     ) -> bool:
         return _parse_bool(value, False)
+
+    @field_validator("world_event_extract_enabled", mode="before")
+    @classmethod
+    def _coerce_world_event_extract_bool(
+        cls, value: Any, info: ValidationInfo
+    ) -> bool:
+        return _parse_bool(value, True)
 
     @field_validator("bots_dir", mode="before")
     @classmethod
@@ -898,6 +906,17 @@ class RuntimeConfig(BaseModel):
             if raw_fallback != "":
                 self.world_fallback_enabled = _parse_bool(
                     raw_fallback, False
+                )
+        if "world_event_extract_enabled" not in fields_set:
+            raw_event = env_first(
+                None,
+                "CATCHAT_WORLD_EVENT_EXTRACT_ENABLED",
+                "CLAWCHAT_WORLD_EVENT_EXTRACT_ENABLED",
+                "",
+            )
+            if raw_event != "":
+                self.world_event_extract_enabled = _parse_bool(
+                    raw_event, True
                 )
         return self
 
@@ -968,6 +987,13 @@ class RuntimeConfig(BaseModel):
             merged["world_fallback_enabled"] = runtime_section.get(
                 "worldFallbackEnabled"
             )
+        if (
+            "world_event_extract_enabled" not in runtime_section
+            and "worldEventExtractEnabled" in runtime_section
+        ):
+            merged["world_event_extract_enabled"] = runtime_section.get(
+                "worldEventExtractEnabled"
+            )
         raw_state_yaml = merged.get("world_state_enabled")
         if "world_state_enabled" not in merged or raw_state_yaml is None:
             raw_state = env_first(
@@ -1002,6 +1028,26 @@ class RuntimeConfig(BaseModel):
         else:
             merged["world_fallback_enabled"] = _parse_bool(
                 raw_fallback_yaml, False
+            )
+        raw_event_yaml = merged.get("world_event_extract_enabled")
+        if (
+            "world_event_extract_enabled" not in merged
+            or raw_event_yaml is None
+        ):
+            raw_event = env_first(
+                source_env,
+                "CATCHAT_WORLD_EVENT_EXTRACT_ENABLED",
+                "CLAWCHAT_WORLD_EVENT_EXTRACT_ENABLED",
+                "",
+            )
+            merged["world_event_extract_enabled"] = (
+                _parse_bool(raw_event, True)
+                if raw_event != ""
+                else True
+            )
+        else:
+            merged["world_event_extract_enabled"] = _parse_bool(
+                raw_event_yaml, True
             )
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section

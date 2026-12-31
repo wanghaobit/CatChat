@@ -3,6 +3,9 @@ package com.catchat.app
 import com.catchat.app.data.remote.ApiClient
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.RealtimeClient
+import com.catchat.app.data.remote.RuntimeConfigView
+import com.catchat.app.data.remote.RuntimeGlobalConfigDto
+import com.catchat.app.data.remote.UpdateGlobalRuntimeRequest
 import com.catchat.app.data.remote.UpdateUserWorldRequest
 import com.catchat.app.data.remote.WorldNearbyActor
 import com.catchat.app.data.remote.WorldNearbyScene
@@ -13,8 +16,11 @@ import com.catchat.app.data.remote.WorldUserView
 import com.catchat.app.data.remote.WsEvent
 import com.catchat.app.data.repo.WorldRepository
 import com.catchat.app.ui.common.shouldShowWorldBanner
+import com.catchat.app.ui.common.shouldShowWorldLeaveAction
 import com.catchat.app.ui.common.worldCompanionNames
 import com.catchat.app.ui.common.worldEffectiveLocation
+import com.catchat.app.ui.common.worldHasPerceivedState
+import com.catchat.app.ui.common.worldIndependentNearbyActors
 import com.catchat.app.ui.common.worldNearbyNames
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -438,7 +444,193 @@ class WorldUiTest {
         assertTrue(repository.worldView.value?.enabled == true)
         server.takeRequest()
 
+        // Local on/off switching updates the StateFlow immediately.
+        repository.applyWorldEnabled(false)
+        assertEquals(false, repository.worldView.value?.enabled)
+        assertEquals(
+            "301实验室",
+            repository.worldView.value?.self?.location
+        )
+        repository.setWorldEnabled(true)
+        assertEquals(true, repository.worldView.value?.enabled)
+
         repository.resetInMemoryState()
         assertNull(repository.worldView.value)
+    }
+
+    @Test
+    fun decodesRuntimeGlobalConfigWorldSwitchesAndAdminFlag() {
+        val runtimeJson = """
+            {
+              "timezone": "Asia/Shanghai",
+              "global": {
+                "timezone": "Asia/Shanghai",
+                "worldStateEnabled": true,
+                "worldFallbackEnabled": false,
+                "worldEventExtractEnabled": true
+              },
+              "providers": {},
+              "defaultLlm": {},
+              "bots": []
+            }
+        """.trimIndent()
+        val config = AppJson.decodeFromString<RuntimeConfigView>(runtimeJson)
+        assertEquals("Asia/Shanghai", config.global.timezone)
+        assertEquals(true, config.global.worldStateEnabled)
+        assertEquals(false, config.global.worldFallbackEnabled)
+        assertEquals(true, config.global.worldEventExtractEnabled)
+
+        // Legacy payload without global still decodes with safe defaults.
+        val legacy = AppJson.decodeFromString<RuntimeConfigView>(
+            """{"timezone":"UTC","providers":{},"defaultLlm":{},"bots":[]}"""
+        )
+        assertNull(legacy.global.worldStateEnabled)
+        assertNull(legacy.global.worldFallbackEnabled)
+        assertNull(legacy.global.worldEventExtractEnabled)
+
+        // UpdateGlobalRuntimeRequest supports the hot switch fields too.
+        val payload = UpdateGlobalRuntimeRequest(
+            worldStateEnabled = false,
+            worldFallbackEnabled = true,
+            worldEventExtractEnabled = false
+        )
+        val encoded = Json.parseToJsonElement(
+            AppJson.encodeToString(payload)
+        ).jsonObject
+        assertEquals("false", encoded["worldStateEnabled"]?.jsonPrimitive?.content)
+        assertEquals("true", encoded["worldFallbackEnabled"]?.jsonPrimitive?.content)
+        assertEquals("false", encoded["worldEventExtractEnabled"]?.jsonPrimitive?.content)
+        assertEquals(RuntimeGlobalConfigDto(worldStateEnabled = false).worldStateEnabled, false)
+
+        val admin = com.catchat.app.data.remote.UserProfile(role = "admin")
+        assertTrue(admin.isAdmin)
+        assertFalse(com.catchat.app.data.remote.UserProfile(role = "user").isAdmin)
+    }
+
+    @Test
+    fun apiClientUpdatesRuntimeWorldStateSwitch() = runBlocking {
+        val responseJson = """
+            {
+              "timezone": "Asia/Shanghai",
+              "global": {"worldStateEnabled": false},
+              "providers": {},
+              "defaultLlm": {},
+              "bots": []
+            }
+        """.trimIndent()
+        enqueueJson(responseJson)
+        val updated = client.updateRuntimeWorldStateEnabled(false)
+        assertEquals(false, updated.global.worldStateEnabled)
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("/api/admin/runtime/global", request.path)
+        assertEquals("Bearer token-world", request.getHeader("Authorization"))
+        val body = Json.parseToJsonElement(
+            request.body.readUtf8()
+        ).jsonObject
+        assertEquals(setOf("worldStateEnabled"), body.keys)
+        assertEquals("false", body["worldStateEnabled"]?.jsonPrimitive?.content)
+
+        enqueueJson(
+            responseJson.replace(
+                "\"worldStateEnabled\": false",
+                "\"worldStateEnabled\": true"
+            )
+        )
+        val enabled = client.updateRuntimeGlobal(worldStateEnabled = true)
+        assertEquals(true, enabled.global.worldStateEnabled)
+        val request2 = server.takeRequest()
+        assertEquals("PUT", request2.method)
+        assertEquals("/api/admin/runtime/global", request2.path)
+        val body2 = Json.parseToJsonElement(
+            request2.body.readUtf8()
+        ).jsonObject
+        assertEquals(setOf("worldStateEnabled"), body2.keys)
+        assertEquals("true", body2["worldStateEnabled"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun readOnlyStatusHelpersGateContentAndLeaveAction() {
+        val empty = WorldUserView(enabled = true)
+        assertFalse(worldHasPerceivedState(null))
+        assertFalse(worldHasPerceivedState(WorldUserView(enabled = false)))
+        assertFalse(worldHasPerceivedState(empty))
+        assertFalse(shouldShowWorldLeaveAction(null))
+        assertFalse(
+            shouldShowWorldLeaveAction(
+                WorldUserView(
+                    enabled = false,
+                    self = WorldSelfState(location = "301实验室")
+                )
+            )
+        )
+        assertFalse(shouldShowWorldLeaveAction(empty))
+
+        val present = WorldUserView(
+            enabled = true,
+            self = WorldSelfState(
+                location = "301实验室",
+                activity = "调试设备",
+                movementState = "present"
+            ),
+            physicalCompanions = listOf(
+                WorldSceneMember(displayName = "苏禾")
+            ),
+            nearbyScenes = listOf(
+                WorldNearbyScene(
+                    id = "ws-1",
+                    activity = "调试设备",
+                    members = listOf(
+                        WorldSceneMember(actorId = "b-1", displayName = "苏禾"),
+                        WorldSceneMember(actorId = "b-2", displayName = "南枝")
+                    )
+                )
+            ),
+            nearbyActors = listOf(
+                WorldNearbyActor(actorId = "b-2", displayName = "南枝"),
+                WorldNearbyActor(actorId = "b-3", displayName = "程飒", activity = "写论文")
+            )
+        )
+        assertTrue(worldHasPerceivedState(present))
+        assertTrue(shouldShowWorldLeaveAction(present))
+        assertEquals(
+            listOf("程飒"),
+            worldIndependentNearbyActors(present).map { it.displayName }
+        )
+
+        val enRoute = WorldUserView(
+            enabled = true,
+            self = WorldSelfState(
+                location = "unknown",
+                movementState = "en_route",
+                destinationLocation = "301实验室"
+            )
+        )
+        assertTrue(worldHasPerceivedState(enRoute))
+        assertTrue(shouldShowWorldLeaveAction(enRoute))
+
+        val placeOnly = WorldUserView(enabled = true, placeId = "place:301实验室")
+        assertTrue(shouldShowWorldLeaveAction(placeOnly))
+
+        // Chat list must no longer render the legacy top banner or dialog,
+        // and the status sheet must contain no handwritten place form.
+        val chatsFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/chats/ChatsScreen.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/chats/ChatsScreen.kt")
+        ).first { it.isFile }
+        val chatsSource = chatsFile.readText()
+        assertFalse(chatsSource.contains("WorldStatusBanner"))
+        assertFalse(chatsSource.contains("WorldStatusDialog"))
+        assertFalse(chatsSource.contains("WorldStatusSheet"))
+        assertFalse(chatsSource.contains("showWorldDialog"))
+
+        val componentsFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt")
+        ).first { it.isFile }
+        val componentsSource = componentsFile.readText()
+        assertFalse(componentsSource.contains("OutlinedTextField"))
+        assertFalse(componentsSource.contains("FilterChip"))
+        assertFalse(componentsSource.contains("recentPlaces"))
     }
 }

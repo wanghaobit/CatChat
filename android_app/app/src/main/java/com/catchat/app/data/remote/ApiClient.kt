@@ -631,6 +631,19 @@ class ApiClient(
     }
 
     suspend fun updateRuntimeGlobal(
+        worldStateEnabled: Boolean
+    ): RuntimeConfigView =
+        updateRuntimeGlobal(mapOf("worldStateEnabled" to worldStateEnabled))
+
+    suspend fun updateRuntimeWorldStateEnabled(
+        enabled: Boolean
+    ): RuntimeConfigView = updateRuntimeGlobal(worldStateEnabled = enabled)
+
+    suspend fun updateRuntimeWorldState(
+        enabled: Boolean
+    ): RuntimeConfigView = updateRuntimeWorldStateEnabled(enabled)
+
+    suspend fun updateRuntimeGlobal(
         payload: JsonElement
     ): RuntimeConfigView {
         return decode(

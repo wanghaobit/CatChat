@@ -19,6 +19,7 @@ from .deps import (
 )
 from .errors import ApiError, unauthorized
 from .schemas import (
+    WorldPlaceResolveRequest,
     WorldPresenceUpdateRequest,
     WorldProposalCreateRequest,
     WorldProposalRespondRequest,
@@ -45,10 +46,9 @@ def _ensure_enabled(request: Request) -> ServerConfig:
     return config
 
 
-def get_world_bot(request: Request) -> dict[str, Any]:
-    """Authenticate Bot caller; supports existing headers and X-Bot-Token."""
+def _authenticate_world_bot(request: Request) -> dict[str, Any]:
+    """Authenticate Bot caller without checking the world feature switch."""
 
-    _ensure_enabled(request)
     db: ChatDatabase = request.app.state.db
     account_id = str(
         request.headers.get("x-bot-account") or ""
@@ -81,6 +81,13 @@ def get_world_bot(request: Request) -> dict[str, Any]:
             if verify_bot_token(token, bot.get("token_hash", "")):
                 return bot
     raise unauthorized("Bot 鉴权失败")
+
+
+def get_world_bot(request: Request) -> dict[str, Any]:
+    """Authenticate Bot caller; world endpoints 404 when disabled."""
+
+    _ensure_enabled(request)
+    return _authenticate_world_bot(request)
 
 
 def require_world_admin(request: Request) -> dict[str, Any]:
@@ -127,6 +134,46 @@ async def _dispatch_events(
                     await sender(user_key, payload)
 
 
+@router.get("/internal/world/config")
+async def world_config(
+    request: Request,
+    _bot: dict[str, Any] = Depends(_authenticate_world_bot),
+) -> dict[str, Any]:
+    config: ServerConfig = request.app.state.config
+    return {"worldStateEnabled": bool(config.world_state_enabled)}
+
+
+@router.get("/internal/world/places")
+async def world_places(
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    del bot
+    return await db.write_transaction(world.list_open_places)
+
+
+@router.post("/internal/world/places/resolve")
+async def world_place_resolve(
+    payload: WorldPlaceResolveRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    return await db.write_transaction(
+        world.resolve_place,
+        actor_key=f"bot:{bot['id']}",
+        raw_location=payload.raw_location,
+        decision=payload.decision,
+        place_id=payload.place_id,
+        canonical_name=payload.canonical_name,
+        scope=payload.scope,
+        visibility=payload.visibility,
+        add_alias=payload.add_alias,
+        expected_places_version=payload.expected_places_version,
+    )
+
+
 @router.get("/internal/world/view")
 async def world_view(
     timezone: str | None = Query(default=None),
@@ -159,6 +206,8 @@ async def world_update_me(
         "bot",
         str(bot["id"]),
         location=payload.location,
+        place_id=payload.place_id,
+        place_scope=payload.place_scope,
         activity=payload.activity,
         tier=payload.tier,
         ttl_minutes=payload.ttl_minutes,
@@ -201,6 +250,8 @@ async def world_create_proposal(
         payload.targets,
         mode=payload.mode,
         location=payload.location,
+        place_id=payload.place_id,
+        place_scope=payload.place_scope,
         activity=payload.activity,
         ttl_minutes=payload.ttl_minutes,
         join_policy=payload.join_policy,
@@ -260,6 +311,8 @@ async def world_user_note(
         user_id=payload.user_id,
         conversation_id=payload.conversation_id,
         location=payload.location,
+        place_id=payload.place_id,
+        place_scope=payload.place_scope,
         activity=payload.activity,
         ttl_minutes=payload.ttl_minutes,
         source_message_id=payload.source_message_id,

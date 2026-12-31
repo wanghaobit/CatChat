@@ -184,17 +184,36 @@ CREATE TABLE IF NOT EXISTS feed_notifications (
 CREATE INDEX IF NOT EXISTS idx_feed_notif_recipient
     ON feed_notifications(recipient_user_id, created_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS world_places (
     id TEXT PRIMARY KEY,
     normalized_name TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
+    scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'area')),
     owner_actor_key TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_world_places_updated
     ON world_places(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS world_place_aliases (
+    normalized_alias TEXT NOT NULL,
+    place_id TEXT NOT NULL REFERENCES world_places(id) ON DELETE CASCADE,
+    raw_alias TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (normalized_alias, place_id)
+);
+CREATE INDEX IF NOT EXISTS idx_world_place_aliases_alias
+    ON world_place_aliases(normalized_alias);
+CREATE INDEX IF NOT EXISTS idx_world_place_aliases_place
+    ON world_place_aliases(place_id);
 
 CREATE TABLE IF NOT EXISTS world_scenes (
     id TEXT PRIMARY KEY,
@@ -271,6 +290,8 @@ CREATE TABLE IF NOT EXISTS world_proposals (
     target_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
     location TEXT NOT NULL,
     activity TEXT NOT NULL,
+    place_id TEXT REFERENCES world_places(id) ON DELETE SET NULL,
+    place_scope TEXT,
     ttl_minutes INTEGER NOT NULL DEFAULT 90,
     join_policy TEXT NOT NULL CHECK (join_policy IN ('partial_ok', 'all_required')) DEFAULT 'partial_ok',
     status TEXT NOT NULL CHECK (status IN ('proposed', 'committed', 'rejected', 'expired', 'cancelled')) DEFAULT 'proposed',
@@ -433,15 +454,43 @@ class ChatDatabase:
                 normalized_name TEXT NOT NULL UNIQUE,
                 display_name TEXT NOT NULL,
                 visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
+                scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'area')),
                 owner_actor_key TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
             """
         )
+        place_columns = self._table_columns("world_places")
+        if "scope" not in place_columns:
+            self.conn.execute(
+                "ALTER TABLE world_places ADD COLUMN scope TEXT "
+                "NOT NULL DEFAULT 'local' "
+                "CHECK (scope IN ('local', 'area'))"
+            )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_world_places_updated "
             "ON world_places(updated_at DESC)"
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS world_place_aliases (
+                normalized_alias TEXT NOT NULL,
+                place_id TEXT NOT NULL REFERENCES world_places(id)
+                    ON DELETE CASCADE,
+                raw_alias TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (normalized_alias, place_id)
+            )
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_world_place_aliases_alias "
+            "ON world_place_aliases(normalized_alias)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_world_place_aliases_place "
+            "ON world_place_aliases(place_id)"
         )
         scene_exists = self.conn.execute(
             "SELECT 1 FROM sqlite_master "
@@ -667,6 +716,25 @@ class ChatDatabase:
 
         self._migrate_card_actions_table_for_shared_support()
         self._migrate_world_place_columns_before_schema()
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings ("
+            "key TEXT PRIMARY KEY, value TEXT NOT NULL, "
+            "updated_at INTEGER NOT NULL)"
+        )
+        world_proposal_columns = self._table_columns("world_proposals")
+        if world_proposal_columns:
+            for column, definition in (
+                (
+                    "place_id",
+                    "TEXT REFERENCES world_places(id) ON DELETE SET NULL",
+                ),
+                ("place_scope", "TEXT"),
+            ):
+                if column not in world_proposal_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE world_proposals ADD COLUMN "
+                        f"{column} {definition}"
+                    )
         world_scene_columns = self._table_columns("world_scenes")
         if world_scene_columns:
             for column, definition in (
@@ -891,6 +959,74 @@ class ChatDatabase:
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         return dict(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # App-level persistent settings (authoritative hot switches/versions)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _setting_text(value: Any) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return str(value)
+
+    def get_app_setting(
+        self, key: str, default: Any = None
+    ) -> Any:
+        with self._db_lock:
+            row = self.conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        if row is None:
+            return default
+        return row["value"]
+
+    def set_app_setting(self, key: str, value: Any) -> str:
+        text = self._setting_text(value)
+        ts = self._next_timestamp()
+        with self._db_lock, self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO app_settings(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (str(key), text, ts),
+            )
+        return text
+
+    def get_world_places_version(self) -> int:
+        raw = self.get_app_setting("world_places_version", "0")
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError):
+            return 0
+
+    def bump_world_places_version(self) -> int:
+        ts = self._next_timestamp()
+        with self._db_lock, self.conn:
+            row = self.conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                ("world_places_version",),
+            ).fetchone()
+            try:
+                current = max(0, int(row["value"])) if row is not None else 0
+            except (TypeError, ValueError):
+                current = 0
+            version = current + 1
+            self.conn.execute(
+                """
+                INSERT INTO app_settings(key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                ("world_places_version", str(version), ts),
+            )
+        return version
 
     # ------------------------------------------------------------------
     # Users

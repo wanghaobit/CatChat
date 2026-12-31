@@ -104,6 +104,17 @@ class WorldRepository(
             ttlMinutes = request.ttlMinutes
         )
 
+    fun applyWorldEnabled(enabled: Boolean) {
+        val current = _worldView.value
+        _worldView.value = if (current != null) {
+            current.copy(enabled = enabled)
+        } else {
+            WorldUserView(enabled = enabled)
+        }
+    }
+
+    fun setWorldEnabled(enabled: Boolean) = applyWorldEnabled(enabled)
+
     fun resetInMemoryState() {
         _worldView.value = null
     }

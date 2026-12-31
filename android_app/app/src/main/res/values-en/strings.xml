@@ -607,4 +607,12 @@
     <string name="world_drawer_location_title">Current location</string>
     <string name="world_drawer_location_unset">Not set</string>
     <string name="world_drawer_location_with_nearby">%1$s · %2$d nearby</string>
+    <string name="drawer_world_state_title">Shared world state</string>
+    <string name="drawer_world_state_desc">Admin only: toggle real-world place &amp; nearby sensing live without restart</string>
+    <string name="drawer_world_state_enabled">Shared world state enabled</string>
+    <string name="drawer_world_state_disabled">Shared world state disabled</string>
+    <string name="drawer_world_state_switch_failed">Failed to switch: %1$s</string>
+    <string name="world_sheet_title">Current sensing</string>
+    <string name="world_sheet_empty">No location is being sensed yet</string>
+    <string name="world_sheet_leave">Leave current location</string>
 </resources>

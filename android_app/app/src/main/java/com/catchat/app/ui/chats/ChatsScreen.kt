@@ -82,8 +82,6 @@ import com.catchat.app.ui.common.GroupAvatar
 import com.catchat.app.ui.common.MultiFriendSelectionList
 import com.catchat.app.ui.common.SingleFriendPickerDialog
 import com.catchat.app.ui.common.UserAvatar
-import com.catchat.app.ui.common.WorldStatusBanner
-import com.catchat.app.ui.common.WorldStatusDialog
 import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.conversationTitle
 import com.catchat.app.ui.common.formatChatTime
@@ -120,11 +118,7 @@ fun ChatsScreen(
         buildFriendItems(bots, users, currentUserId)
     }
     val conversationsById = remember(conversations) { conversations.associateBy { it.id } }
-    val worldView by container.worldRepository.worldView.collectAsState(
-        initial = null
-    )
 
-    var showWorldDialog by remember { mutableStateOf(false) }
     var plusMenuExpanded by remember { mutableStateOf(false) }
     var showDirectPicker by remember { mutableStateOf(false) }
     var showGroupDialog by remember { mutableStateOf(false) }
@@ -295,12 +289,6 @@ fun ChatsScreen(
                 )
             )
 
-            WorldStatusBanner(
-                view = worldView,
-                onClick = { showWorldDialog = true },
-                modifier = Modifier.fillMaxWidth()
-            )
-
             if (searchQuery.isNotBlank()) {
                 if (searching && searchResults.isEmpty()) {
                     Box(
@@ -398,14 +386,6 @@ fun ChatsScreen(
                 }
             }
         }
-    }
-
-    if (showWorldDialog) {
-        WorldStatusDialog(
-            container = container,
-            view = worldView,
-            onDismiss = { showWorldDialog = false }
-        )
     }
 
     if (showDirectPicker) {

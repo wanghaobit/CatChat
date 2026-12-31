@@ -1329,20 +1329,95 @@ async def get_avatar(
 # ---------------------------------------------------------------------------
 # 3.5 Admin runtime configuration proxy (/api/admin/runtime/*)
 # ---------------------------------------------------------------------------
+def _with_global_world_enabled(
+    result: Any, enabled: bool
+) -> dict[str, Any]:
+    response = (
+        dict(result)
+        if isinstance(result, Mapping)
+        else {"config": result}
+    )
+    global_raw = response.get("global")
+    global_section = (
+        dict(global_raw)
+        if isinstance(global_raw, Mapping)
+        else {}
+    )
+    global_section["worldStateEnabled"] = bool(enabled)
+    response["global"] = global_section
+    return response
+
+
+async def _broadcast_world_view_to_users(
+    request: Request,
+    world: Any,
+) -> None:
+    db: ChatDatabase = request.app.state.db
+    hub: Any = request.app.state.hub
+    online_user_ids = list(
+        getattr(hub, "client_sockets", {}).keys()
+        if isinstance(getattr(hub, "client_sockets", None), Mapping)
+        else []
+    )
+    for user_id in online_user_ids:
+        try:
+            view, _events = await db.write_transaction(
+                world.project_user_view_with_events,
+                str(user_id),
+                None,
+                None,
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort broadcast
+            logger.debug(
+                "world view broadcast failed for %s: %s", user_id, exc
+            )
+            continue
+        sender = getattr(hub, "send_to_user", None)
+        if callable(sender):
+            await sender(
+                str(user_id),
+                {"type": "world.view.updated", "view": view},
+            )
+
+
+async def _broadcast_world_disabled(request: Request) -> None:
+    hub: Any = request.app.state.hub
+    payload = {
+        "type": "world.view.updated",
+        "view": {"enabled": False},
+    }
+    sockets = getattr(hub, "client_sockets", None)
+    if isinstance(sockets, Mapping) and sockets:
+        sender = getattr(hub, "send_to_user", None)
+        if callable(sender):
+            for user_id in list(sockets.keys()):
+                await sender(str(user_id), payload)
+            return
+    broadcaster = getattr(hub, "broadcast_to_all_users", None)
+    if callable(broadcaster):
+        await broadcaster(payload)
+
+
 @router.get("/api/admin/runtime/config")
 async def admin_get_runtime_config(
+    request: Request,
     _admin: dict[str, Any] = Depends(require_admin),
     bridge: Any = Depends(get_runtime_bridge),
 ) -> dict[str, Any]:
     result = await bridge.get_config()
-    return result if isinstance(result, dict) else {"config": result}
+    config: ServerConfig = request.app.state.config
+    return _with_global_world_enabled(
+        result, bool(config.world_state_enabled)
+    )
 
 
 @router.put("/api/admin/runtime/global")
 async def admin_update_runtime_global(
     payload: UpdateRuntimeGlobalRequest,
+    request: Request,
     _admin: dict[str, Any] = Depends(require_admin),
     bridge: Any = Depends(get_runtime_bridge),
+    db: ChatDatabase = Depends(get_db),
 ) -> dict[str, Any]:
     data = payload.model_dump(by_alias=True, exclude_unset=True)
     timezone = data.get("timezone")
@@ -1351,8 +1426,61 @@ async def admin_update_runtime_global(
             ZoneInfo(str(timezone))
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise validation_error(f"无效的时区：{timezone}") from exc
-    result = await bridge.update_global_config(data)
-    return result if isinstance(result, dict) else {"ok": True, "result": result}
+    world_flag_present = "worldStateEnabled" in data
+    world_enabled: bool | None = None
+    if world_flag_present:
+        raw_flag = data.get("worldStateEnabled")
+        if raw_flag is None:
+            data.pop("worldStateEnabled", None)
+            world_flag_present = False
+        else:
+            world_enabled = bool(raw_flag)
+            data["worldStateEnabled"] = world_enabled
+            config: ServerConfig = request.app.state.config
+            await db.write_transaction(
+                db.set_app_setting,
+                "world_state_enabled",
+                "true" if world_enabled else "false",
+            )
+            config.world_state_enabled = world_enabled
+            if world_enabled:
+                await _broadcast_world_view_to_users(
+                    request, request.app.state.world
+                )
+            else:
+                await _broadcast_world_disabled(request)
+    try:
+        result = await bridge.update_global_config(data)
+    except ApiError as exc:
+        offline_only_world = (
+            world_enabled is not None
+            and set(data.keys()) <= {"worldStateEnabled"}
+            and exc.code == "RUNTIME_OFFLINE"
+        )
+        if offline_only_world:
+            return {
+                "ok": True,
+                "worldStateEnabled": bool(world_enabled),
+                "runtimeSynced": False,
+            }
+        raise
+    response = (
+        dict(result)
+        if isinstance(result, Mapping)
+        else {"ok": True, "result": result}
+    )
+    if world_enabled is not None:
+        response["worldStateEnabled"] = bool(world_enabled)
+        response["runtimeSynced"] = True
+        global_raw = response.get("global")
+        global_section = (
+            dict(global_raw)
+            if isinstance(global_raw, Mapping)
+            else {}
+        )
+        global_section["worldStateEnabled"] = bool(world_enabled)
+        response["global"] = global_section
+    return response
 
 
 @router.put("/api/admin/runtime/bots/{bot_account_id}")

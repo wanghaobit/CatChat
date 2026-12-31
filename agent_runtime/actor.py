@@ -312,6 +312,16 @@ class BotActor:
                 ),
             )
         )
+        self.world_event_extract_enabled = bool(
+            kwargs.get(
+                "world_event_extract_enabled",
+                getattr(
+                    self.runtime_config,
+                    "world_event_extract_enabled",
+                    True,
+                ),
+            )
+        )
         self.triage_llm = kwargs.get("triage_llm") or llm_client
         resolved_web_config = kwargs.get("web_config")
         if resolved_web_config is None and self.runtime_config is not None:
@@ -555,6 +565,37 @@ class BotActor:
     @in_flight_wait_seconds.setter
     def in_flight_wait_seconds(self, value: Any) -> None:
         self.in_flight_wait_sec = max(0.0, float(value))
+
+    def set_world_state_enabled(self, enabled: bool) -> None:
+        self.world_state_enabled = bool(enabled)
+        registry = getattr(self, "tool_registry", None)
+        setter = getattr(registry, "set_enable_world_state", None)
+        if callable(setter):
+            setter(bool(enabled))
+        extractor = getattr(self, "world_fallback_extractor", None)
+        if extractor is not None:
+            try:
+                extractor.enabled = bool(enabled)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+
+    def set_world_fallback_enabled(self, enabled: bool) -> None:
+        self.world_fallback_enabled = bool(enabled)
+        extractor = getattr(self, "world_fallback_extractor", None)
+        if extractor is not None:
+            try:
+                extractor.fallback_enabled = bool(enabled)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+
+    def set_world_event_extract_enabled(self, enabled: bool) -> None:
+        self.world_event_extract_enabled = bool(enabled)
+        extractor = getattr(self, "world_fallback_extractor", None)
+        if extractor is not None:
+            try:
+                extractor.event_extract_enabled = bool(enabled)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
 
     def effective_timezone(self) -> str:
         bot_tz = str(getattr(self.bot_config, "timezone", "") or "").strip()

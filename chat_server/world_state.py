@@ -384,6 +384,8 @@ _PRIVATE_GENERIC_PLACES = frozenset(
         "自己家",
         "住处",
         "自己住处",
+        "宿舍",
+        "自己宿舍",
         "卧室",
         "自己卧室",
         "房间",
@@ -740,6 +742,99 @@ class WorldStateArbitrator:
     ) -> tuple[bool, str]:
         return can_join_scene(actor_key, scene, proposal, now_ms)
 
+    @staticmethod
+    def _validate_place_scope(value: Any, default: str = "local") -> str:
+        scope = str(value or default).strip().lower() or default
+        if scope not in {"local", "area"}:
+            raise validation_error("scope 必须是 local 或 area")
+        return scope
+
+    def _bump_places_version_tx(
+        self,
+        conn: Any,
+        now_ms: int,
+        *,
+        place_id: str | None = None,
+    ) -> int:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            ("world_places_version",),
+        ).fetchone()
+        try:
+            current = max(0, int(row["value"])) if row is not None else 0
+        except (TypeError, ValueError):
+            current = 0
+        version = current + 1
+        conn.execute(
+            "INSERT INTO app_settings(key, value, updated_at) "
+            "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+            "value = excluded.value, updated_at = excluded.updated_at",
+            ("world_places_version", str(version), int(now_ms)),
+        )
+        if place_id:
+            history_row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                ("world_places_version_history",),
+            ).fetchone()
+            history: list[dict[str, Any]] = []
+            if history_row is not None:
+                try:
+                    parsed = json.loads(str(history_row["value"] or "[]"))
+                    if isinstance(parsed, list):
+                        history = [
+                            dict(item)
+                            for item in parsed
+                            if isinstance(item, Mapping)
+                        ]
+                except (TypeError, ValueError):
+                    history = []
+            history.append(
+                {"version": int(version), "placeId": str(place_id)}
+            )
+            history = history[-200:]
+            conn.execute(
+                "INSERT INTO app_settings(key, value, updated_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (
+                    "world_places_version_history",
+                    json.dumps(history, ensure_ascii=False),
+                    int(now_ms),
+                ),
+            )
+        return version
+
+    def _place_aliases_tx(
+        self, conn: Any, place_id: str
+    ) -> list[str]:
+        rows = conn.execute(
+            "SELECT raw_alias FROM world_place_aliases "
+            "WHERE place_id = ? ORDER BY created_at ASC, normalized_alias ASC",
+            (str(place_id),),
+        ).fetchall()
+        aliases: list[str] = []
+        for row in rows:
+            value = str(row["raw_alias"] or "").strip()
+            if value and value not in aliases:
+                aliases.append(value)
+        return aliases
+
+    def _place_public_view_tx(
+        self, conn: Any, place: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        place_id = str(place.get("id") or "")
+        return {
+            "id": place_id,
+            "name": str(
+                place.get("display_name")
+                or place.get("normalized_name")
+                or place_id
+            ),
+            "scope": str(place.get("scope") or "local"),
+            "visibility": str(place.get("visibility") or "open"),
+            "aliases": self._place_aliases_tx(conn, place_id),
+        }
+
     def resolve_or_create_place_tx(
         self,
         conn: Any,
@@ -748,6 +843,7 @@ class WorldStateArbitrator:
         now_ms: int,
         *,
         visibility_hint: str | None = None,
+        scope_hint: str | None = None,
     ) -> dict[str, Any] | None:
         normalized = normalize_location_name(raw_location)
         if not normalized:
@@ -757,6 +853,7 @@ class WorldStateArbitrator:
             hint = str(visibility_hint or "").strip().lower()
             if hint not in {"open", "private"}:
                 raise validation_error("visibility 必须是 open 或 private")
+        scope = self._validate_place_scope(scope_hint)
         owner_key = str(actor_key or "").strip()
         if normalized in _PRIVATE_GENERIC_PLACES:
             place_id = f"private:{owner_key}:{normalized}"
@@ -788,6 +885,11 @@ class WorldStateArbitrator:
                 if not str(existing.get("owner_actor_key") or "").strip():
                     updates.append("owner_actor_key = ?")
                     params.append(owner_actor_key)
+            if scope_hint is not None and str(
+                existing.get("scope") or "local"
+            ) != scope:
+                updates.append("scope = ?")
+                params.append(scope)
             updates.append("updated_at = ?")
             params.append(int(now_ms))
             params.extend(
@@ -805,14 +907,15 @@ class WorldStateArbitrator:
             return dict(refreshed) if refreshed is not None else existing
         conn.execute(
             "INSERT INTO world_places("
-            "id, normalized_name, display_name, visibility, owner_actor_key, "
-            "created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "id, normalized_name, display_name, visibility, scope, "
+            "owner_actor_key, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 place_id,
                 normalized_key,
                 display_name,
                 visibility,
+                scope,
                 owner_actor_key,
                 int(now_ms),
                 int(now_ms),
@@ -823,6 +926,367 @@ class WorldStateArbitrator:
         ).fetchone()
         assert row is not None
         return dict(row)
+
+    def _resolve_write_place_tx(
+        self,
+        conn: Any,
+        actor_key: str,
+        raw_location: Any,
+        now_ms: int,
+        *,
+        place_id: str | None = None,
+        place_scope: str | None = None,
+        visibility_hint: str | None = None,
+    ) -> dict[str, Any] | None:
+        scope = (
+            self._validate_place_scope(place_scope)
+            if place_scope is not None
+            else None
+        )
+        explicit = self._place_row_by_id(conn, place_id) if place_id else None
+        if explicit is not None:
+            updates: list[str] = []
+            params: list[Any] = []
+            if scope is not None and str(
+                explicit.get("scope") or "local"
+            ) != scope:
+                updates.append("scope = ?")
+                params.append(scope)
+            if (
+                visibility_hint == "private"
+                and str(explicit.get("visibility") or "open") != "private"
+            ):
+                updates.append("visibility = 'private'")
+                if not str(explicit.get("owner_actor_key") or "").strip():
+                    updates.append("owner_actor_key = ?")
+                    params.append(str(actor_key or "").strip() or None)
+            if updates:
+                updates.append("updated_at = ?")
+                params.append(int(now_ms))
+                params.append(str(explicit["id"]))
+                conn.execute(
+                    f"UPDATE world_places SET {', '.join(updates)} "
+                    "WHERE id = ?",
+                    tuple(params),
+                )
+                explicit = self._place_row_by_id(
+                    conn, explicit["id"]
+                ) or explicit
+            return explicit
+        return self.resolve_or_create_place_tx(
+            conn,
+            actor_key,
+            raw_location,
+            now_ms,
+            visibility_hint=visibility_hint,
+            scope_hint=scope,
+        )
+
+    def list_open_places(
+        self, now_ms: int | None = None
+    ) -> dict[str, Any]:
+        del now_ms
+        with self.db._db_lock:
+            conn = self.db.conn
+            version = self.db.get_world_places_version()
+            rows = conn.execute(
+                "SELECT * FROM world_places WHERE visibility = 'open' "
+                "ORDER BY updated_at DESC, created_at DESC, rowid DESC"
+            ).fetchall()
+            places = [
+                self._place_public_view_tx(conn, dict(row))
+                for row in rows
+            ]
+        return {"placesVersion": int(version), "places": places}
+
+    def _open_places_since_tx(
+        self, conn: Any, expected_version: int
+    ) -> list[dict[str, Any]]:
+        history_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = ?",
+            ("world_places_version_history",),
+        ).fetchone()
+        place_ids: list[str] = []
+        if history_row is not None:
+            try:
+                parsed = json.loads(str(history_row["value"] or "[]"))
+            except (TypeError, ValueError):
+                parsed = []
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if not isinstance(item, Mapping):
+                        continue
+                    try:
+                        change_version = int(item.get("version") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if change_version <= expected_version:
+                        continue
+                    place_id = str(item.get("placeId") or "").strip()
+                    if place_id and place_id not in place_ids:
+                        place_ids.append(place_id)
+        places: list[dict[str, Any]] = []
+        if place_ids:
+            for place_id in place_ids:
+                row = conn.execute(
+                    "SELECT * FROM world_places WHERE id = ? "
+                    "AND visibility = 'open'",
+                    (place_id,),
+                ).fetchone()
+                if row is not None:
+                    places.append(
+                        self._place_public_view_tx(conn, dict(row))
+                    )
+        else:
+            rows = conn.execute(
+                "SELECT * FROM world_places WHERE visibility = 'open' "
+                "ORDER BY updated_at DESC, created_at DESC, rowid DESC"
+            ).fetchall()
+            places = [
+                self._place_public_view_tx(conn, dict(row))
+                for row in rows
+            ]
+        return places
+
+    def _create_or_reuse_open_place_tx(
+        self,
+        conn: Any,
+        *,
+        actor_key: str,
+        raw_text: str,
+        canonical_text: str,
+        scope: str,
+        visibility: str,
+        now_ms: int,
+    ) -> tuple[dict[str, Any], bool, int]:
+        canonical_norm = normalize_location_name(canonical_text)
+        if not canonical_norm:
+            raise validation_error("地点名称不能为空")
+        owner_key = str(actor_key or "").strip()
+        is_private_name = canonical_norm in _PRIVATE_GENERIC_PLACES
+        if is_private_name or visibility == "private":
+            actual_visibility = "private"
+            if is_private_name:
+                place_id = f"private:{owner_key}:{canonical_norm}"
+                normalized_key = place_id
+            else:
+                place_id = f"place:{canonical_norm}"
+                normalized_key = canonical_norm
+            owner_actor_key = owner_key or None
+        else:
+            actual_visibility = "open"
+            place_id = f"place:{canonical_norm}"
+            normalized_key = canonical_norm
+            owner_actor_key = None
+        existing_row = conn.execute(
+            "SELECT * FROM world_places WHERE normalized_name = ? OR id = ? "
+            "ORDER BY CASE WHEN normalized_name = ? THEN 0 ELSE 1 END LIMIT 1",
+            (normalized_key, place_id, normalized_key),
+        ).fetchone()
+        if existing_row is not None:
+            existing = dict(existing_row)
+            if str(existing.get("visibility") or "open") == "open":
+                conn.execute(
+                    "UPDATE world_places SET updated_at = ? WHERE id = ?",
+                    (int(now_ms), str(existing["id"])),
+                )
+            refreshed = conn.execute(
+                "SELECT * FROM world_places WHERE id = ?",
+                (str(existing["id"]),),
+            ).fetchone()
+            place = dict(refreshed) if refreshed is not None else existing
+            return place, False, self.db.get_world_places_version()
+        display_name = (
+            re.sub(r"\s+", " ", str(canonical_text or "").strip())[:80]
+            or raw_text[:80]
+            or canonical_norm
+        )
+        conn.execute(
+            "INSERT INTO world_places("
+            "id, normalized_name, display_name, visibility, scope, "
+            "owner_actor_key, created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                place_id,
+                normalized_key,
+                display_name,
+                actual_visibility,
+                scope,
+                owner_actor_key,
+                int(now_ms),
+                int(now_ms),
+            ),
+        )
+        version = self._bump_places_version_tx(
+            conn, int(now_ms), place_id=place_id
+        )
+        row = conn.execute(
+            "SELECT * FROM world_places WHERE id = ?", (place_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row), True, version
+
+    def resolve_place(
+        self,
+        *,
+        actor_key: str,
+        raw_location: Any,
+        decision: str,
+        place_id: str | None = None,
+        canonical_name: str | None = None,
+        scope: str = "local",
+        visibility: str = "open",
+        add_alias: bool = True,
+        expected_places_version: int | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        now = self._now(now_ms)
+        raw_text = re.sub(
+            r"\s+", " ", str(raw_location or "").strip()
+        )[:80]
+        if not raw_text:
+            raise validation_error("rawLocation 不能为空")
+        normalized_raw = normalize_location_name(raw_text)
+        if not normalized_raw:
+            raise validation_error("rawLocation 不能为空")
+        decision_value = str(decision or "").strip().lower()
+        if decision_value not in {"reuse", "create"}:
+            raise validation_error("decision 必须是 reuse 或 create")
+        scope_value = self._validate_place_scope(scope)
+        visibility_value = str(visibility or "open").strip().lower()
+        if visibility_value not in {"open", "private"}:
+            raise validation_error("visibility 必须是 open 或 private")
+        expected: int | None = None
+        if expected_places_version is not None:
+            if isinstance(expected_places_version, bool):
+                raise validation_error("expectedPlacesVersion 必须是整数")
+            try:
+                expected = int(expected_places_version)
+            except (TypeError, ValueError) as exc:
+                raise validation_error(
+                    "expectedPlacesVersion 必须是整数"
+                ) from exc
+            if expected < 0:
+                raise validation_error("expectedPlacesVersion 不能为负")
+        with self.db._db_lock, self.db.conn:
+            conn = self.db.conn
+            if decision_value == "create":
+                current_version = self.db.get_world_places_version()
+                if expected is not None and current_version > expected:
+                    raise ApiError(
+                        "PLACES_VERSION_CONFLICT",
+                        "开放地点版本已更新，请复检后重试",
+                        409,
+                        {
+                            "placesVersion": int(current_version),
+                            "newPlaces": self._open_places_since_tx(
+                                conn, expected
+                            ),
+                        },
+                    )
+                canonical = (
+                    re.sub(
+                        r"\s+",
+                        " ",
+                        str(canonical_name or "").strip(),
+                    )[:80]
+                    or raw_text
+                )
+                place, created, version = (
+                    self._create_or_reuse_open_place_tx(
+                        conn,
+                        actor_key=actor_key,
+                        raw_text=raw_text,
+                        canonical_text=canonical,
+                        scope=scope_value,
+                        visibility=visibility_value,
+                        now_ms=now,
+                    )
+                )
+                return {
+                    "ok": True,
+                    "placesVersion": int(version),
+                    "place": self._place_public_view_tx(conn, place),
+                    "reused": not created,
+                    "forcedCreate": False,
+                }
+            # reuse path
+            target_id = str(place_id or "").strip()
+            target = self._place_row_by_id(conn, target_id)
+            if (
+                target is None
+                or str(target.get("visibility") or "open") != "open"
+            ):
+                raise validation_error("placeId 不存在或不是开放地点")
+            raw_numbers = re.findall(r"\d+", raw_text)
+            target_numbers = re.findall(
+                r"\d+",
+                f"{target.get('display_name') or ''} "
+                f"{target.get('normalized_name') or ''}",
+            )
+            if (
+                raw_numbers
+                and target_numbers
+                and set(raw_numbers) != set(target_numbers)
+            ):
+                place, created, version = (
+                    self._create_or_reuse_open_place_tx(
+                        conn,
+                        actor_key=actor_key,
+                        raw_text=raw_text,
+                        canonical_text=raw_text,
+                        scope=scope_value,
+                        visibility=visibility_value,
+                        now_ms=now,
+                    )
+                )
+                return {
+                    "ok": True,
+                    "placesVersion": int(version),
+                    "place": self._place_public_view_tx(conn, place),
+                    "reused": False,
+                    "forcedCreate": True,
+                }
+            version = self.db.get_world_places_version()
+            if add_alias:
+                target_norm = normalize_location_name(
+                    target.get("normalized_name") or ""
+                )
+                display_norm = normalize_location_name(
+                    target.get("display_name") or ""
+                )
+                if (
+                    normalized_raw
+                    and normalized_raw != target_norm
+                    and normalized_raw != display_norm
+                ):
+                    cursor = conn.execute(
+                        "INSERT OR IGNORE INTO world_place_aliases("
+                        "normalized_alias, place_id, raw_alias, created_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            normalized_raw,
+                            target_id,
+                            raw_text,
+                            int(now),
+                        ),
+                    )
+                    if cursor.rowcount and cursor.rowcount > 0:
+                        version = self._bump_places_version_tx(
+                            conn, int(now), place_id=target_id
+                        )
+                conn.execute(
+                    "UPDATE world_places SET updated_at = ? WHERE id = ?",
+                    (int(now), target_id),
+                )
+                target = self._place_row_by_id(conn, target_id) or target
+            return {
+                "ok": True,
+                "placesVersion": int(version),
+                "place": self._place_public_view_tx(conn, target),
+                "reused": True,
+                "forcedCreate": False,
+            }
 
     def _place_row_by_id(
         self, conn: Any, place_id: Any
@@ -933,6 +1397,14 @@ class WorldStateArbitrator:
             if stored_place is not None:
                 return stored_place, proj
             return None, proj
+        stored_place_id = str(row.get("place_id") or "").strip()
+        if (
+            stored_place_id
+            and str(proj.get("confidence") or "").lower() != "routine"
+        ):
+            stored_place = self._place_row_by_id(conn, stored_place_id)
+            if stored_place is not None:
+                return stored_place, proj
         place = self.resolve_or_create_place_tx(
             conn, actor_key, raw_location, now_ms
         )
@@ -1032,6 +1504,13 @@ class WorldStateArbitrator:
         *,
         exclude: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
+        place_row = self._place_row_by_id(conn, place_id)
+        if place_row is None:
+            return []
+        if str(place_row.get("visibility") or "open") != "open":
+            return []
+        if str(place_row.get("scope") or "local") != "local":
+            return []
         rows = conn.execute(
             "SELECT * FROM world_actors ORDER BY updated_at ASC, "
             "actor_type ASC, actor_id ASC"
@@ -1139,6 +1618,8 @@ class WorldStateArbitrator:
         if place is None:
             return [], []
         if str(place.get("visibility") or "open") != "open":
+            return [], []
+        if str(place.get("scope") or "local") != "local":
             return [], []
         if str(row.get("movement_state") or "present").lower() != "present":
             return [], []
@@ -1331,6 +1812,8 @@ class WorldStateArbitrator:
     ) -> dict[str, Any] | None:
         if str(place.get("visibility") or "open") != "open":
             return None
+        if str(place.get("scope") or "local") != "local":
+            return None
         place_id = str(place.get("id") or "")
         if not place_id:
             return None
@@ -1473,10 +1956,12 @@ class WorldStateArbitrator:
         old_open = bool(
             old_place
             and str(old_place.get("visibility") or "open") == "open"
+            and str(old_place.get("scope") or "local") == "local"
         )
         new_open = bool(
             new_place
             and str(new_place.get("visibility") or "open") == "open"
+            and str(new_place.get("scope") or "local") == "local"
         )
         place_changed = (
             str(old_place_id or "") != str(new_place_id or "")
@@ -3079,6 +3564,8 @@ class WorldStateArbitrator:
         actor_id: str,
         *,
         location: str | None = None,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         activity: str | None = None,
         tier: str | None = None,
         ttl_minutes: int | None = None,
@@ -3126,6 +3613,9 @@ class WorldStateArbitrator:
             if raw_visibility not in {"open", "private"}:
                 raise validation_error("visibility 必须是 open 或 private")
             visibility_value = raw_visibility
+        place_scope_value: str | None = None
+        if place_scope is not None:
+            place_scope_value = self._validate_place_scope(place_scope)
         movement_value: str | None = None
         if movement_state is not None:
             raw_movement = str(movement_state).strip().lower()
@@ -3324,11 +3814,13 @@ class WorldStateArbitrator:
                 )
                 actor_key = self._actor_key(actor_type, actor_id)
                 dest_place = (
-                    self.resolve_or_create_place_tx(
+                    self._resolve_write_place_tx(
                         conn,
                         actor_key,
                         dest_value,
                         now,
+                        place_id=place_id,
+                        place_scope=place_scope_value,
                         visibility_hint=visibility_value,
                     )
                     if dest_value
@@ -3561,11 +4053,13 @@ class WorldStateArbitrator:
                         now,
                     )
                     actor_key = self._actor_key(actor_type, actor_id)
-                    arrival_place = self.resolve_or_create_place_tx(
+                    arrival_place = self._resolve_write_place_tx(
                         conn,
                         actor_key,
                         loc_value,
                         now,
+                        place_id=place_id,
+                        place_scope=place_scope_value,
                         visibility_hint=visibility_value,
                     )
                     new_place_id = (
@@ -4301,11 +4795,16 @@ class WorldStateArbitrator:
         scene_place_id: str | None = None
         scene_visibility = "open"
         if mode == "physical":
-            scene_place = self.resolve_or_create_place_tx(
+            scene_place = self._resolve_write_place_tx(
                 conn,
                 proposer_key,
                 proposal.get("location"),
                 now_ms,
+                place_id=(
+                    str(proposal.get("place_id") or "").strip()
+                    or None
+                ),
+                place_scope=proposal.get("place_scope"),
             )
             if scene_place is not None:
                 scene_place_id = str(scene_place["id"])
@@ -4421,6 +4920,8 @@ class WorldStateArbitrator:
         *,
         mode: str = "physical",
         location: str,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         activity: str,
         ttl_minutes: int | None = None,
         join_policy: str = "partial_ok",
@@ -4442,6 +4943,14 @@ class WorldStateArbitrator:
             raise validation_error("conversationId 不能为空")
         loc_value = _clean_field(location, "location", 40)
         act_value = _clean_field(activity, "activity", 40)
+        proposal_place_id = (
+            str(place_id or "").strip() or None
+        )
+        proposal_place_scope = (
+            self._validate_place_scope(place_scope)
+            if place_scope is not None
+            else None
+        )
         caller_id = str(caller_bot_id or "").strip()
         if not caller_id:
             raise validation_error("缺少调用 Bot 身份")
@@ -4599,18 +5108,29 @@ class WorldStateArbitrator:
                     "note": "",
                     "at": now,
                 }
+                merged_place_id = (
+                    candidate.get("place_id") or proposal_place_id
+                )
+                merged_place_scope = (
+                    candidate.get("place_scope") or proposal_place_scope
+                )
                 conn.execute(
                     "UPDATE world_proposals SET targets_json = ?, "
-                    "responses_json = ?, updated_at = ? WHERE id = ?",
+                    "responses_json = ?, place_id = ?, place_scope = ?, "
+                    "updated_at = ? WHERE id = ?",
                     (
                         _json_dump(cand_targets),
                         _json_dump(cand_responses),
+                        merged_place_id,
+                        merged_place_scope,
                         now,
                         candidate["id"],
                     ),
                 )
                 candidate["targets_json"] = _json_dump(cand_targets)
                 candidate["responses_json"] = _json_dump(cand_responses)
+                candidate["place_id"] = merged_place_id
+                candidate["place_scope"] = merged_place_scope
                 candidate["updated_at"] = now
                 self._insert_transition(
                     conn,
@@ -4854,10 +5374,11 @@ class WorldStateArbitrator:
                 "INSERT INTO world_proposals("
                 "id, conversation_id, trigger_message_id, "
                 "proposer_type, proposer_id, mode, target_scene_id, "
-                "location, activity, ttl_minutes, join_policy, status, "
-                "targets_json, responses_json, committed_scene_id, "
-                "created_at, updated_at, expires_at, resolved_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, "
+                "location, place_id, place_scope, activity, ttl_minutes, "
+                "join_policy, status, targets_json, responses_json, "
+                "committed_scene_id, created_at, updated_at, expires_at, "
+                "resolved_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, "
                 "'proposed', ?, ?, NULL, ?, ?, ?, NULL)",
                 (
                     proposal_id,
@@ -4867,6 +5388,8 @@ class WorldStateArbitrator:
                     proposer_id,
                     mode_value,
                     loc_value,
+                    proposal_place_id,
+                    proposal_place_scope,
                     act_value,
                     ttl_value,
                     policy,
@@ -5417,6 +5940,8 @@ class WorldStateArbitrator:
         source_value: str,
         timezone: str | None,
         events: list[dict[str, Any]],
+        place_id: str | None = None,
+        place_scope: str | None = None,
     ) -> dict[str, Any]:
         now_dt = int(now)
         actor_type = "user"
@@ -5428,12 +5953,19 @@ class WorldStateArbitrator:
         new_place_id: str | None = None
         new_movement = "present"
         expires_at = now_dt + ttl_value * 60 * 1000
+        user_place_scope = (
+            self._validate_place_scope(place_scope)
+            if place_scope is not None
+            else None
+        )
         if presence_action == "present":
-            arrival_place = self.resolve_or_create_place_tx(
+            arrival_place = self._resolve_write_place_tx(
                 conn,
                 actor_key,
                 location,
                 now_dt,
+                place_id=place_id,
+                place_scope=user_place_scope,
             )
             new_place_id = (
                 str(arrival_place["id"])
@@ -5529,8 +6061,13 @@ class WorldStateArbitrator:
             )
             dest_text = str(destination or "").strip() or location
             dest_place = (
-                self.resolve_or_create_place_tx(
-                    conn, actor_key, dest_text, now_dt
+                self._resolve_write_place_tx(
+                    conn,
+                    actor_key,
+                    dest_text,
+                    now_dt,
+                    place_id=place_id,
+                    place_scope=user_place_scope,
                 )
                 if dest_text
                 else None
@@ -5767,6 +6304,8 @@ class WorldStateArbitrator:
         timezone: str | None = None,
         presence_action: str = "present",
         destination: str | None = None,
+        place_id: str | None = None,
+        place_scope: str | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         now = self._now(now_ms)
@@ -5919,6 +6458,8 @@ class WorldStateArbitrator:
                 source_value=source_value,
                 timezone=timezone,
                 events=events,
+                place_id=place_id,
+                place_scope=place_scope,
             )
             conn.execute(
                 "UPDATE world_actors SET last_source_message_id = ?, "
@@ -6150,24 +6691,33 @@ class WorldStateArbitrator:
                 }
                 for row in transition_rows
             ]
-            places = [
-                {
-                    "id": str(row["id"]),
-                    "normalizedName": str(row["normalized_name"]),
-                    "displayName": str(row["display_name"]),
-                    "visibility": str(row["visibility"]),
-                    "ownerActorKey": row["owner_actor_key"],
-                    "createdAt": int(row["created_at"]),
-                    "updatedAt": int(row["updated_at"]),
-                }
-                for row in conn.execute(
-                    "SELECT * FROM world_places "
-                    "ORDER BY updated_at DESC, id ASC"
-                ).fetchall()
-            ]
+            places = []
+            for place_row in conn.execute(
+                "SELECT * FROM world_places "
+                "ORDER BY updated_at DESC, id ASC"
+            ).fetchall():
+                place = dict(place_row)
+                places.append(
+                    {
+                        "id": str(place["id"]),
+                        "normalizedName": str(place["normalized_name"]),
+                        "displayName": str(place["display_name"]),
+                        "scope": str(place.get("scope") or "local"),
+                        "aliases": self._place_aliases_tx(
+                            conn, str(place["id"])
+                        ),
+                        "visibility": str(place["visibility"]),
+                        "ownerActorKey": place["owner_actor_key"],
+                        "createdAt": int(place["created_at"]),
+                        "updatedAt": int(place["updated_at"]),
+                    }
+                )
             return {
                 "enabled": True,
                 "nowMs": int(now),
+                "placesVersion": int(
+                    self.db.get_world_places_version()
+                ),
                 "places": places,
                 "scenes": scenes,
                 "actors": actors,

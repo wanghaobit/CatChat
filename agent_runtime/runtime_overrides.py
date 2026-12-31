@@ -117,6 +117,19 @@ def _pick(mapping: Any, *keys: str, default: Any = None) -> Any:
     return default
 
 
+def _coerce_bool_flag(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value or "").strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 def mask_api_key(api_key: str) -> str:
     """Mask an API key for safe API output; never returns the raw key."""
 
@@ -408,6 +421,28 @@ def _canonical_overrides(raw: Any) -> dict[str, Any]:
     normalized_global: dict[str, Any] = {}
     if "timezone" in global_section:
         normalized_global["timezone"] = global_section["timezone"]
+    for canonical, aliases, default in (
+        (
+            "world_state_enabled",
+            ("world_state_enabled", "worldStateEnabled"),
+            False,
+        ),
+        (
+            "world_fallback_enabled",
+            ("world_fallback_enabled", "worldFallbackEnabled"),
+            False,
+        ),
+        (
+            "world_event_extract_enabled",
+            ("world_event_extract_enabled", "worldEventExtractEnabled"),
+            True,
+        ),
+    ):
+        raw_flag = _pick(global_section, *aliases)
+        if raw_flag is not None:
+            normalized_global[canonical] = _coerce_bool_flag(
+                raw_flag, default
+            )
     if isinstance(global_section.get("providers"), Mapping):
         providers: dict[str, Any] = {}
         for name, provider_raw in global_section["providers"].items():
@@ -501,6 +536,32 @@ def _apply_global_section(
                 config.timezone = tz
                 if hasattr(config.defaults, "timezone"):
                     config.defaults.timezone = tz
+    if any(
+        key in global_section
+        for key in (
+            "world_state_enabled",
+            "worldStateEnabled",
+            "world_fallback_enabled",
+            "worldFallbackEnabled",
+            "world_event_extract_enabled",
+            "worldEventExtractEnabled",
+        )
+    ):
+        if "world_state_enabled" in global_section or "worldStateEnabled" in global_section:
+            config.world_state_enabled = _coerce_bool_flag(
+                _pick(global_section, "world_state_enabled", "worldStateEnabled"),
+                False,
+            )
+        if "world_fallback_enabled" in global_section or "worldFallbackEnabled" in global_section:
+            config.world_fallback_enabled = _coerce_bool_flag(
+                _pick(global_section, "world_fallback_enabled", "worldFallbackEnabled"),
+                False,
+            )
+        if "world_event_extract_enabled" in global_section or "worldEventExtractEnabled" in global_section:
+            config.world_event_extract_enabled = _coerce_bool_flag(
+                _pick(global_section, "world_event_extract_enabled", "worldEventExtractEnabled"),
+                True,
+            )
     providers_raw = global_section.get("providers")
     if isinstance(providers_raw, Mapping):
         for name, raw_provider in providers_raw.items():
@@ -711,6 +772,14 @@ def build_public_config_view(
         web_config = WebToolsConfig()
     return {
         "timezone": str(config.timezone or ""),
+        "global": {
+            "timezone": str(config.timezone or ""),
+            "worldStateEnabled": bool(config.world_state_enabled),
+            "worldFallbackEnabled": bool(config.world_fallback_enabled),
+            "worldEventExtractEnabled": bool(
+                getattr(config, "world_event_extract_enabled", True)
+            ),
+        },
         "providers": provider_view,
         "defaultLlm": _masked_llm_view(config.defaults.llm),
         "web": {
@@ -721,6 +790,13 @@ def build_public_config_view(
         },
         "bots": bots_view,
     }
+
+
+def get_runtime_config_snapshot(manager: Any) -> dict[str, Any]:
+    """Return the public config view including authoritative world flags."""
+    config = _manager_config(manager)
+    actors = _manager_actors(manager)
+    return build_public_config_view(config, actors)
 
 
 def _manager_config(manager: Any) -> RuntimeConfig:
@@ -904,6 +980,40 @@ async def _hot_apply_global(manager: Any, config: RuntimeConfig) -> None:
     for actor in list(actors.values()):
         if actor is None:
             continue
+        world_enabled = bool(
+            getattr(config, "world_state_enabled", False)
+        )
+        fallback_enabled = bool(
+            getattr(config, "world_fallback_enabled", False)
+        )
+        event_extract_enabled = bool(
+            getattr(config, "world_event_extract_enabled", True)
+        )
+        try:
+            setter = getattr(actor, "set_world_state_enabled", None)
+            if callable(setter):
+                setter(world_enabled)
+            else:
+                actor.world_state_enabled = world_enabled
+                registry = getattr(actor, "tool_registry", None)
+                registry_setter = getattr(
+                    registry, "set_enable_world_state", None
+                )
+                if callable(registry_setter):
+                    registry_setter(world_enabled)
+        except Exception:  # noqa: BLE001, S110 - optional attribute
+            pass
+        try:
+            actor.world_fallback_enabled = fallback_enabled
+            actor.world_event_extract_enabled = event_extract_enabled
+            extractor = getattr(actor, "world_fallback_extractor", None)
+            if extractor is not None:
+                extractor.enabled = world_enabled
+                extractor.fallback_enabled = fallback_enabled
+                if hasattr(extractor, "event_extract_enabled"):
+                    extractor.event_extract_enabled = event_extract_enabled
+        except Exception:  # noqa: BLE001, S110 - optional attribute
+            pass
         try:
             actor.timezone = config.timezone
         except Exception:  # noqa: BLE001, S110 - optional attribute
@@ -942,6 +1052,20 @@ async def update_global_runtime_config(
         body = dict(body["global"])
     timezone_present = "timezone" in body
     providers_present = "providers" in body
+    world_state_present = any(
+        key in body for key in ("worldStateEnabled", "world_state_enabled")
+    )
+    world_fallback_present = any(
+        key in body
+        for key in ("worldFallbackEnabled", "world_fallback_enabled")
+    )
+    world_event_present = any(
+        key in body
+        for key in (
+            "worldEventExtractEnabled",
+            "world_event_extract_enabled",
+        )
+    )
     default_key = next(
         (
             key
@@ -964,6 +1088,25 @@ async def update_global_runtime_config(
         config.timezone = tz
         if hasattr(config.defaults, "timezone"):
             config.defaults.timezone = tz
+    if world_state_present:
+        config.world_state_enabled = _coerce_bool_flag(
+            _pick(body, "worldStateEnabled", "world_state_enabled"),
+            False,
+        )
+    if world_fallback_present:
+        config.world_fallback_enabled = _coerce_bool_flag(
+            _pick(body, "worldFallbackEnabled", "world_fallback_enabled"),
+            False,
+        )
+    if world_event_present:
+        config.world_event_extract_enabled = _coerce_bool_flag(
+            _pick(
+                body,
+                "worldEventExtractEnabled",
+                "world_event_extract_enabled",
+            ),
+            True,
+        )
     if providers_present:
         raw_providers = body.get("providers")
         if not isinstance(raw_providers, Mapping):
@@ -1033,6 +1176,18 @@ async def update_global_runtime_config(
     global_section = data.setdefault("global", {})
     if timezone_present:
         global_section["timezone"] = config.timezone
+    if world_state_present:
+        global_section["world_state_enabled"] = bool(
+            config.world_state_enabled
+        )
+    if world_fallback_present:
+        global_section["world_fallback_enabled"] = bool(
+            config.world_fallback_enabled
+        )
+    if world_event_present:
+        global_section["world_event_extract_enabled"] = bool(
+            getattr(config, "world_event_extract_enabled", True)
+        )
     if providers_present:
         global_section["providers"] = {
             name: {
@@ -1381,6 +1536,7 @@ async def test_llm_connectivity(
 __all__ = [
     "apply_overrides_to_config",
     "build_public_config_view",
+    "get_runtime_config_snapshot",
     "load_runtime_overrides",
     "mask_api_key",
     "save_runtime_overrides",
