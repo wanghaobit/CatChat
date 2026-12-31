@@ -917,3 +917,179 @@ def test_manual_management_endpoints_and_no_user_or_area_private_chats(
     )
     assert delete_conv.status_code == 400
     assert delete_conv.json()["error"]["code"] == "WORLD_CHAT_MANAGED_BY_ENGINE"
+
+def test_archived_world_chat_blocks_slash_command_and_card_action(
+    env: Any,
+) -> None:
+    client = env.client
+    user = _make_user(client, env.admin_headers, "arch-cmd-user", "王同学")
+    bot = _make_bot(client, env.admin_headers, "arch-cmd-bot", "甲")
+    place_id = _resolve_place(client, bot, "归档操作室")
+    _user_present(client, user, "归档操作室")
+    _bot_present(client, bot, "归档操作室", place_id=place_id)
+    conv_id = str(_world_convs(client, user)[0]["id"])
+
+    card_resp = client.post(
+        f"/internal/conversations/{conv_id}/messages",
+        headers=bot["headers"],
+        json={
+            "type": "card",
+            "card": {
+                "cardType": "poll",
+                "title": "现场投票",
+                "options": [
+                    {"id": "a", "label": "方案A"},
+                    {"id": "b", "label": "方案B"},
+                ],
+            },
+        },
+    )
+    assert card_resp.status_code in {200, 201}, card_resp.text
+    card_message_id = str(card_resp.json()["message"]["id"])
+
+    leave = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "leave"},
+    )
+    assert leave.status_code == 200, leave.text
+    assert _world_convs(client, user) == []
+
+    command_resp = client.post(
+        f"/api/conversations/{conv_id}/command",
+        headers=user["headers"],
+        json={"command": "/help"},
+    )
+    assert command_resp.status_code == 400, command_resp.text
+    assert (
+        command_resp.json()["error"]["code"] == "WORLD_CHAT_ARCHIVED"
+    )
+
+    action_resp = client.post(
+        f"/api/messages/{card_message_id}/card-action",
+        headers=user["headers"],
+        json={"optionId": "a"},
+    )
+    assert action_resp.status_code == 400, action_resp.text
+    assert (
+        action_resp.json()["error"]["code"] == "WORLD_CHAT_ARCHIVED"
+    )
+    # Card action was not applied and archived chat stayed intact.
+    assert client.get(
+        f"/api/conversations/{conv_id}/messages",
+        headers=user["headers"],
+    ).status_code == 200
+    actions = env.app.state.db.get_card_actions(card_message_id)
+    assert actions == []
+
+
+def test_committed_proposal_late_accept_syncs_world_chat_members_and_views(
+    env: Any,
+) -> None:
+    client = env.client
+    user = _make_user(client, env.admin_headers, "late-user", "王同学")
+    proposer = _make_bot(client, env.admin_headers, "late-a", "苏禾")
+    early = _make_bot(client, env.admin_headers, "late-b", "南枝")
+    late = _make_bot(client, env.admin_headers, "late-c", "程飒")
+    place_id = _resolve_place(client, proposer, "迟到实验室")
+    _user_present(client, user, "迟到实验室")
+    _bot_present(client, proposer, "迟到实验室", place_id=place_id)
+    _bot_present(client, early, "迟到实验室", place_id=place_id)
+    _bot_present(client, late, "图书馆", activity="看书")
+
+    group = client.post(
+        "/api/conversations",
+        headers=env.admin_headers,
+        json={
+            "type": "group",
+            "title": "迟到赴约群",
+            "userIds": [user["id"]],
+            "botIds": [proposer["id"], early["id"], late["id"]],
+        },
+    ).json()["conversation"]["id"]
+    proposal = client.post(
+        "/internal/world/proposals",
+        headers=proposer["headers"],
+        json={
+            "conversationId": group,
+            "targets": [
+                {"actorType": "bot", "actorId": early["id"]},
+                {"actorType": "bot", "actorId": late["id"]},
+            ],
+            "mode": "physical",
+            "location": "迟到实验室",
+            "placeId": place_id,
+            "placeScope": "local",
+            "activity": "讨论",
+            "ttlMinutes": 60,
+            "timezone": TZ,
+        },
+    )
+    assert proposal.status_code == 200, proposal.text
+    proposal_id = str(proposal.json()["proposal"]["id"])
+    first_accept = client.post(
+        f"/internal/world/proposals/{proposal_id}/respond",
+        headers=early["headers"],
+        json={"decision": "accept", "arrived": True},
+    )
+    assert first_accept.status_code == 200, first_accept.text
+    assert first_accept.json()["scene"] is not None
+
+    convs = _world_convs(client, user)
+    assert len(convs) == 1
+    conv_id = str(convs[0]["id"])
+    assert early["id"] in {
+        member["profile"]["id"] for member in convs[0]["members"]
+    }
+    assert late["id"] not in {
+        member["profile"]["id"] for member in convs[0]["members"]
+    }
+    env.user_calls.clear()
+
+    late_accept = client.post(
+        f"/internal/world/proposals/{proposal_id}/respond",
+        headers=late["headers"],
+        json={"decision": "accept", "arrived": True},
+    )
+    assert late_accept.status_code == 200, late_accept.text
+    late_body = late_accept.json()
+    assert late_body["scene"] is not None
+    assert any(
+        member["actorId"] == late["id"]
+        for member in late_body["scene"]["members"]
+    )
+
+    convs_after = _world_convs(client, user)
+    assert len(convs_after) == 1
+    assert late["id"] in {
+        member["profile"]["id"] for member in convs_after[0]["members"]
+    }
+    memberships = env.app.state.db.get_world_chat_memberships(
+        conv_id, "bot", late["id"]
+    )
+    assert memberships
+    assert any(row["left_at"] is None for row in memberships)
+
+    user_events = [
+        payload for uid, payload in env.user_calls if uid == user["id"]
+    ]
+    updated_events = [
+        payload
+        for payload in user_events
+        if payload.get("type") == "conversation.updated"
+    ]
+    assert updated_events
+    assert any(
+        late["id"]
+        in {
+            member["profile"]["id"]
+            for member in payload.get("conversation", {}).get(
+                "members", []
+            )
+        }
+        for payload in updated_events
+    )
+    assert any(
+        payload.get("type") == "world.view.updated"
+        for payload in user_events
+    )

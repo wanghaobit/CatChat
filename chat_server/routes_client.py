@@ -987,6 +987,7 @@ async def execute_conversation_command(
     bridge: Any = Depends(get_runtime_bridge),
 ) -> dict[str, Any]:
     conv = _get_conversation_or_404(db, conv_id)
+    _reject_archived_world_chat(conv)
     _require_member(db, conv_id, user["id"])
     command = payload.command.strip()
     if not command or not command.startswith("/"):
@@ -1199,7 +1200,8 @@ async def apply_message_card_action(
     if message is None:
         raise not_found("消息不存在")
     conv_id = str(message["conversation_id"])
-    _get_conversation_or_404(db, conv_id)
+    conv = _get_conversation_or_404(db, conv_id)
+    _reject_archived_world_chat(conv)
     _require_member(db, conv_id, user["id"])
     if message.get("deleted_at") is not None:
         raise validation_error("已撤回的消息无法操作")
@@ -1284,6 +1286,7 @@ async def apply_message_card_action(
 async def delete_message(
     conv_id: str,
     msg_id: str,
+    request: Request,
     user: dict[str, Any] = Depends(get_current_user),
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
@@ -1305,6 +1308,28 @@ async def delete_message(
         raise not_found("消息不存在")
     deleted_at = int(updated["deleted_at"])
     await broadcast_message_deleted(db, hub, conv_id, msg_id, deleted_at)
+    world = getattr(request.app.state, "world", None)
+    if world is not None:
+        try:
+            notify_result = await db.write_transaction(
+                world.notify_world_message_deleted,
+                msg_id,
+            )
+            notify_events = (
+                list(notify_result.get("events") or [])
+                if isinstance(notify_result, Mapping)
+                else []
+            )
+            if notify_events:
+                from .routes_world import (
+                    _dispatch_events as dispatch_world_events,
+                )
+
+                await dispatch_world_events(hub, notify_events)
+        except Exception as exc:  # noqa: BLE001 - best effort refresh
+            logger.debug(
+                "world view refresh after delete failed: %s", exc
+            )
     return {"messageId": msg_id, "deletedAt": deleted_at}
 
 
@@ -1406,9 +1431,11 @@ async def _broadcast_world_view_to_users(
         if isinstance(getattr(hub, "client_sockets", None), Mapping)
         else []
     )
+    from .routes_world import _dispatch_events as dispatch_world_events
+
     for user_id in online_user_ids:
         try:
-            view, _events = await db.write_transaction(
+            view, world_events = await db.write_transaction(
                 world.project_user_view_with_events,
                 str(user_id),
                 None,
@@ -1419,6 +1446,7 @@ async def _broadcast_world_view_to_users(
                 "world view broadcast failed for %s: %s", user_id, exc
             )
             continue
+        await dispatch_world_events(hub, list(world_events or []))
         sender = getattr(hub, "send_to_user", None)
         if callable(sender):
             await sender(

@@ -800,3 +800,95 @@ def test_legacy_world_places_migration_adds_scope_and_alias_tables(
         assert "idx_world_place_aliases_place" in indexes
     finally:
         db.close()
+
+def test_hot_enable_broadcast_dispatches_conversation_and_world_events(
+    v2_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = v2_env
+    client = env.client
+    admin = env.admin_headers
+    user = _make_user(client, admin, "hot-events-user", "热事件用户")
+    bot = _make_bot(client, admin, "hot-events-bot", "热事件Bot")
+    place_resp = client.post(
+        "/internal/world/places/resolve",
+        headers=bot["headers"],
+        json={
+            "rawLocation": "热开启实验室",
+            "decision": "create",
+            "scope": "local",
+            "visibility": "open",
+        },
+    )
+    assert place_resp.status_code == 200, place_resp.text
+    place_id = place_resp.json()["place"]["id"]
+    user_present = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "热开启实验室",
+            "activity": "实验",
+        },
+    )
+    assert user_present.status_code == 200, user_present.text
+    bot_present = client.put(
+        "/internal/world/me",
+        headers=bot["headers"],
+        json={
+            "location": "热开启实验室",
+            "placeId": place_id,
+            "placeScope": "local",
+            "activity": "实验",
+            "tier": "stable",
+            "ttlMinutes": 120,
+            "timezone": TZ,
+        },
+    )
+    assert bot_present.status_code == 200, bot_present.text
+    # Disable first: this archives the initial chat while actors stay present.
+    off = client.put(
+        "/api/admin/runtime/global",
+        headers=admin,
+        json={"worldStateEnabled": False},
+    )
+    assert off.status_code == 200, off.text
+    bot_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _spy_send_bot(bot_id: str, payload: dict[str, Any]) -> None:
+        bot_calls.append((str(bot_id), dict(payload)))
+
+    monkeypatch.setattr(env.app.state.hub, "send_to_bot", _spy_send_bot)
+    # Online bridge path and real user WS: hot enable materializes world chat
+    # and must dispatch conversation.created / conversation.updated events.
+    with client.websocket_connect("/ws/client") as ws:
+        ws.send_json({"type": "auth", "token": user["token"]})
+        assert ws.receive_json()["type"] == "auth.ok"
+        on = client.put(
+            "/api/admin/runtime/global",
+            headers=admin,
+            json={"worldStateEnabled": True},
+        )
+        assert on.status_code == 200, on.text
+        created = _recv_type(ws, "conversation.created")
+        assert created["conversation"]["kind"] == "world"
+        assert created["conversation"]["title"] == "📍 热开启实验室"
+        assert bot["id"] in {
+            member["profile"]["id"]
+            for member in created["conversation"]["members"]
+        }
+        view_event = _recv_type(ws, "world.view.updated")
+        assert view_event["view"]["enabled"] is True
+    bot_conversation_events = [
+        payload
+        for bid, payload in bot_calls
+        if bid == bot["id"]
+        and payload.get("type") in {
+            "conversation.created",
+            "conversation.updated",
+        }
+    ]
+    assert bot_conversation_events
+    assert all(
+        payload["conversation"]["kind"] == "world"
+        for payload in bot_conversation_events
+    )

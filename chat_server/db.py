@@ -2192,6 +2192,12 @@ class ChatDatabase:
                     "DELETE FROM card_actions WHERE message_id = ?",
                     (message_id,),
                 )
+                self.conn.execute(
+                    "UPDATE world_events SET status = 'ended', "
+                    "ended_at = ? WHERE source_message_id = ? "
+                    "AND status = 'active'",
+                    (deleted_at, message_id),
+                )
             return self.get_message(message_id)
 
     # ------------------------------------------------------------------

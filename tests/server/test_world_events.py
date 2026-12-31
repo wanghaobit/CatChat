@@ -654,3 +654,262 @@ def test_stale_after_explicit_end_and_departure_and_notifications(
     assert stale_after_leave.status_code == 200
     assert stale_after_leave.json()["ignored"] is True
     assert stale_after_leave.json()["reason"] == "stale_event_ignored"
+
+def test_lazy_expired_old_event_does_not_stale_new_event(env: Any) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    actor = _make_bot(client, admin, "stale-new-a", "苏禾")
+    target = _make_bot(client, admin, "stale-new-b", "南枝")
+    place_id = _resolve_place(client, actor, "旧事件实验室")
+    _bot_present(client, actor, "旧事件实验室", place_id=place_id)
+    _bot_present(client, target, "旧事件实验室", place_id=place_id)
+
+    t0 = clock["now"]
+    old = _report_event(
+        client,
+        actor,
+        occurredAt=t0,
+        description="很久以前的旧拥抱",
+        targetIds=[f"bot:{target['id']}"],
+        kind="ongoing",
+        durationSeconds=150,
+    ).json()["event"]
+    # Lazily materialize far beyond the old event's natural expiry.
+    clock["now"] = t0 + 600_000
+    _view_bot(client, actor)
+    old_row = env.app.state.db.conn.execute(
+        "SELECT status, ended_at, expires_at FROM world_events WHERE id = ?",
+        (old["id"],),
+    ).fetchone()
+    assert old_row["status"] == "ended"
+    # Natural expiry must record the real expiry timestamp, not lazy now_ms.
+    assert int(old_row["ended_at"]) == int(old_row["expires_at"])
+    assert int(old_row["ended_at"]) == t0 + 150_000
+    assert int(old_row["ended_at"]) != clock["now"]
+
+    # A brand-new event occurred shortly before lazy materialization is legal;
+    # the naturally expired old event must not fence it out.
+    fresh = _report_event(
+        client,
+        actor,
+        occurredAt=clock["now"] - 2_000,
+        description="刚刚发生的全新动作",
+        targetIds=[f"bot:{target['id']}"],
+        kind="ongoing",
+        durationSeconds=150,
+    )
+    assert fresh.status_code == 200, fresh.text
+    fresh_body = fresh.json()
+    assert fresh_body["ok"] is True
+    assert fresh_body["ignored"] is False
+    assert fresh_body.get("reason") != "stale_event_ignored"
+    fresh_event = fresh_body["event"]
+    assert fresh_event["id"].startswith("we_")
+    active_ids = [
+        item["id"] for item in _inspect(client, admin)["worldEvents"]
+    ]
+    assert fresh_event["id"] in active_ids
+    assert old["id"] not in active_ids
+
+    # Explicit early ending still fences out late stale submissions.
+    early = _report_event(
+        client,
+        actor,
+        occurredAt=clock["now"],
+        description="被推开的拥抱",
+        targetIds=[f"bot:{target['id']}"],
+        kind="ongoing",
+        durationSeconds=150,
+    ).json()["event"]
+    clock["now"] += 1_000
+    ended = client.post(
+        f"/internal/world/events/{early['id']}/end",
+        headers=target["headers"],
+    )
+    assert ended.status_code == 200, ended.text
+    late = _report_event(
+        client,
+        actor,
+        occurredAt=clock["now"] - 500,
+        description="迟到的旧动作",
+        targetIds=[f"bot:{target['id']}"],
+        kind="ongoing",
+        durationSeconds=150,
+    )
+    assert late.status_code == 200, late.text
+    assert late.json()["ignored"] is True
+    assert late.json()["reason"] == "stale_event_ignored"
+
+
+def test_virtual_scene_copresent_observer_sees_physical_observable_events(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "virt-user", "王同学")
+    observer = _make_bot(client, admin, "virt-obs", "苏禾")
+    actor = _make_bot(client, admin, "virt-act", "程飒")
+    remote = _make_bot(client, admin, "virt-remote", "南枝")
+    lab_id = _resolve_place(client, observer, "301实验室")
+    remote_home_id = _resolve_place(
+        client, remote, "远方好友家", visibility="private"
+    )
+    _user_present(client, user, "301实验室")
+    _bot_present(client, observer, "301实验室", place_id=lab_id)
+    _bot_present(client, actor, "301实验室", place_id=lab_id)
+    _bot_present(
+        client, remote, "远方好友家",
+        place_id=remote_home_id, place_scope="local",
+    )
+    group_resp = client.post(
+        "/api/conversations",
+        headers=admin,
+        json={
+            "type": "group",
+            "title": "跨地好友群",
+            "userIds": [user["id"]],
+            "botIds": [observer["id"], actor["id"], remote["id"]],
+        },
+    )
+    assert group_resp.status_code == 201, group_resp.text
+    group_id = group_resp.json()["conversation"]["id"]
+    virtual_prop = client.post(
+        "/internal/world/proposals",
+        headers=remote["headers"],
+        json={
+            "conversationId": group_id,
+            "targets": [{"actorType": "bot", "actorId": observer["id"]}],
+            "mode": "virtual",
+            "location": "线上语音房",
+            "activity": "连麦开黑",
+            "ttlMinutes": 60,
+            "timezone": TZ,
+        },
+    )
+    assert virtual_prop.status_code == 200, virtual_prop.text
+    virtual_id = virtual_prop.json()["proposal"]["id"]
+    accepted = client.post(
+        f"/internal/world/proposals/{virtual_id}/respond",
+        headers=observer["headers"],
+        json={"decision": "accept", "arrived": True},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["scene"] is not None
+    observer_before = _view_bot(client, observer)
+    assert observer_before["virtualScene"] is not None
+    assert observer_before["physicalScene"] is None
+    assert observer_before["placeId"] == lab_id
+    assert observer_before["self"]["location"] == "301实验室"
+
+    env.bot_calls.clear()
+    env.user_calls.clear()
+    event = _report_event(
+        client,
+        actor,
+        occurredAt=clock["now"],
+        description="递过来一杯热咖啡",
+        targetIds=[f"bot:{observer['id']}"],
+        kind="ongoing",
+    ).json()["event"]
+
+    # The physically present observer with an active virtual call still sees
+    # the onsite observable event and gets the silent scene update.
+    observer_after = _view_bot(client, observer)
+    assert event["id"] in [
+        item["id"] for item in observer_after["observableEvents"]
+    ]
+    assert any(
+        bot_id == observer["id"]
+        and payload.get("type") == "world.scene.updated"
+        and payload.get("placeId") == lab_id
+        for bot_id, payload in env.bot_calls
+    )
+    # Same-place user symmetrically sees the event.
+    assert event["id"] in [
+        item["id"] for item in _view_user(client, user)["observableEvents"]
+    ]
+    # Pure virtual remote user at a private/non-open place stays blind.
+    remote_view = _view_bot(client, remote)
+    assert remote_view["observableEvents"] == []
+    assert all(
+        bot_id != remote["id"]
+        for bot_id, _payload in env.bot_calls
+    )
+
+
+def test_delete_message_ends_sourced_world_event_and_refreshes_views(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "del-event-user", "王同学")
+    actor = _make_bot(client, admin, "del-event-a", "苏禾")
+    target = _make_bot(client, admin, "del-event-b", "南枝")
+    place_id = _resolve_place(client, actor, "撤回实验室")
+    _user_present(client, user, "撤回实验室")
+    _bot_present(client, actor, "撤回实验室", place_id=place_id)
+    _bot_present(client, target, "撤回实验室", place_id=place_id)
+    group_resp = client.post(
+        "/api/conversations",
+        headers=admin,
+        json={
+            "type": "group",
+            "title": "撤回事件群",
+            "userIds": [user["id"]],
+            "botIds": [actor["id"], target["id"]],
+        },
+    )
+    assert group_resp.status_code == 201, group_resp.text
+    group_id = group_resp.json()["conversation"]["id"]
+    msg_resp = client.post(
+        f"/internal/conversations/{group_id}/messages",
+        headers=actor["headers"],
+        json={"type": "text", "text": "我去抱住她"},
+    )
+    assert msg_resp.status_code in {200, 201}, msg_resp.text
+    message_id = msg_resp.json()["message"]["id"]
+    event = _report_event(
+        client,
+        actor,
+        conversationId=group_id,
+        sourceMessageId=message_id,
+        occurredAt=clock["now"],
+        description="抱住了南枝",
+        targetIds=[f"bot:{target['id']}"],
+        kind="ongoing",
+    ).json()["event"]
+    assert event["id"] in [
+        item["id"] for item in _view_user(client, user)["observableEvents"]
+    ]
+    env.user_calls.clear()
+    deleted = client.delete(
+        f"/api/conversations/{group_id}/messages/{message_id}",
+        headers=admin,
+    )
+    assert deleted.status_code == 200, deleted.text
+    deleted_at = int(deleted.json()["deletedAt"])
+    row = env.app.state.db.conn.execute(
+        "SELECT status, ended_at FROM world_events WHERE id = ?",
+        (event["id"],),
+    ).fetchone()
+    assert row["status"] == "ended"
+    assert int(row["ended_at"]) == deleted_at
+    # User receives a fresh world.view.updated without the retracted action.
+    refreshed = [
+        payload
+        for uid, payload in env.user_calls
+        if uid == user["id"]
+        and payload.get("type") == "world.view.updated"
+    ]
+    assert refreshed
+    assert all(
+        event["id"]
+        not in [item["id"] for item in payload["view"]["observableEvents"]]
+        for payload in refreshed
+    )
+    assert event["id"] not in [
+        item["id"] for item in _view_user(client, user)["observableEvents"]
+    ]
