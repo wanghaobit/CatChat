@@ -406,15 +406,16 @@ class GroupTriageEngine:
         text = str(content or "").strip()
         if not text:
             return False
+        # Only explicit "polite ball" phrasing qualifies. A substantive
+        # message that merely contains a question mark or @-mention must not
+        # be suppressed just because several bots have spoken in a row.
         ball_markers = (
-            "？",
-            "?",
-            "你怎么看",
-            "你觉得呢",
-            "大家觉得",
-            "觉得呢",
             "怎么看",
-            "@",
+            "觉得呢",
+            "你们说呢",
+            "大家说呢",
+            "谁来说说",
+            "有没有想法",
         )
         return any(marker in text for marker in ball_markers)
 
@@ -432,7 +433,9 @@ class GroupTriageEngine:
         )
         if not trigger_from_bot or drive > 40:
             return False
-        return bots_since >= 2 or self._looks_like_polite_ball(content)
+        # A high bot streak alone must not mute a substantive message. Only
+        # suppress when the latest bot message is itself a polite group ball.
+        return self._looks_like_polite_ball(content)
 
     def _build_messages(
         self,
@@ -463,10 +466,11 @@ class GroupTriageEngine:
             "防客套接力规则（Default-No）：若本轮最新消息来自其他 Bot "
             f"（trigger_from_bot={'true' if trigger_from_bot else 'false'}）"
             "且只是礼貌性句尾反问/抛球（如“大家觉得呢？”“xx你怎么看？”），"
-            "而人类并未继续说话，尤其当 bots_since_last_user >= 2 且 "
-            "turn_continuation_drive <= 40 时，默认判定为 stay_silent"
-            "（social_fit=thread_winding_down 或 yield_to_user, action=silent），"
-            "不要与 Bot 客套接力把人类甩开。"
+            "而人类并未继续说话时，默认判定为 stay_silent"
+            "（social_fit=thread_winding_down 或 yield_to_user, action=silent）。"
+            "注意：只有当消息本身确实只是客套抛球时才套用；如果消息包含实质信息、"
+            "情绪冲击、明确的事实推进或直接点到了你，即使 bots_since_last_user "
+            "较大，也要按兴趣和相关度正常判断，不要只凭连续 Bot 发言次数就沉默。"
             f"（当前 bots_since_last_user={bots_since}, "
             f"turn_continuation_drive={drive}）\n"
         )
