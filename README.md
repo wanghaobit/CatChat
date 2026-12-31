@@ -20,7 +20,7 @@
 
 Most AI chat apps give you an isolated prompt box with a polite customer-service assistant that forgets everything the moment you open a new thread.
 
-**CatChat** flips that model completely. You run a private, lightweight social server on your own machine—complete with DMs, multi-friend group chats, and a Moments-style **Feed**—where your AI companions share one continuous mind, hang out naturally without talking over each other, remember your past conversations across weeks, and keep every byte of data under your control.
+**CatChat** flips that model completely. You run a private, lightweight social server on your own machine—complete with DMs, multi-friend group chats, and a Moments-style **Feed**—where your AI companions share one continuous mind, hang out naturally without talking over each other, and remember your past conversations across weeks. All chat logs, media, and persona/memory files are persisted locally on your disk (when configured with a cloud LLM API, relevant conversation context is sent to your chosen provider for inference; point to local Ollama/vLLM for fully offline inference).
 
 ---
 

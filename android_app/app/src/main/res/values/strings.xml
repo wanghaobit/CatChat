@@ -485,6 +485,10 @@
     <string name="admin_runtime_offline_edit">运行时离线，仅可编辑基础资料</string>
     <string name="admin_runtime_no_config">运行时暂未返回该 Bot 配置，仅可编辑基础资料</string>
     <string name="admin_saved_live">已保存并即时生效</string>
+    <string name="admin_err_min_interval">最短间隔须为不小于 1 的整数</string>
+    <string name="admin_err_max_interval">最长间隔须为不小于最短间隔的整数</string>
+    <string name="admin_err_daily_post_limit">每日发帖上限须为不小于 0 的整数</string>
+    <string name="admin_err_daily_dm_limit">每日私聊上限须为不小于 0 的整数</string>
     <string name="admin_saved_runtime_offline">基础资料已保存（运行时离线，运行时配置未同步）</string>
     <string name="admin_test_connecting">正在测试连接…</string>
     <string name="admin_test_success">连接成功 · %1$d ms · %2$s</string>

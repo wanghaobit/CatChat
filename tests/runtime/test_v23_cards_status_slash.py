@@ -1505,7 +1505,8 @@ async def test_heartbeat_drive_slider_thresholds_and_adaptive_prompt(
         )
         high_result = await engine.run_once(now_dt=now_dt)
         assert high_result["action"] == "post_feed"
-        assert high_result["executed"] is True
+        assert high_result["queued"] is True
+        assert high_result["executed"] is False
         assert len(actor.events) == 1
         high_prompt = "\n".join(high_llm.prompts)
         assert "主动发帖驱动力很高" in high_prompt

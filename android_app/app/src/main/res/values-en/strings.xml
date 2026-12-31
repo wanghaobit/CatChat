@@ -485,6 +485,10 @@
     <string name="admin_runtime_offline_edit">Runtime offline; only basic info can be edited</string>
     <string name="admin_runtime_no_config">Runtime did not return Bot config; only basic info can be edited</string>
     <string name="admin_saved_live">Saved and applied</string>
+    <string name="admin_err_min_interval">Min interval must be an integer ≥ 1</string>
+    <string name="admin_err_max_interval">Max interval must be ≥ min interval</string>
+    <string name="admin_err_daily_post_limit">Daily post limit must be an integer ≥ 0</string>
+    <string name="admin_err_daily_dm_limit">Daily DM limit must be an integer ≥ 0</string>
     <string name="admin_saved_runtime_offline">Basic info saved (runtime offline; runtime config not synced)</string>
     <string name="admin_test_connecting">Testing connection…</string>
     <string name="admin_test_success">Connected · %1$d ms · %2$s</string>
