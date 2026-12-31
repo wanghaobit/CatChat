@@ -158,11 +158,10 @@ class MemoryCurator:
             if runtime_config is not None
             else getattr(actor, "runtime_config", None)
         )
-        self.llm_client = (
-            llm_client
-            if llm_client is not None
-            else (llm or getattr(actor, "llm_client", None))
+        explicit_client = (
+            llm_client if llm_client is not None else llm
         )
+        self._explicit_llm_client = explicit_client
         self.now_func = now_func
         self.config = getattr(
             self.bot_config, "memory_curator", None
@@ -185,6 +184,7 @@ class MemoryCurator:
         self._task: asyncio.Task[Any] | None = None
         self._stopping = False
         self._lock = asyncio.Lock()
+        self._active_llm_calls = 0
 
     def _resolve_timezone(self) -> str:
         if self.bot_config is not None:
@@ -225,6 +225,20 @@ class MemoryCurator:
         if self._explicit_timezone is not None:
             return self._explicit_timezone
         return self._resolve_timezone()
+
+    @property
+    def llm_client(self) -> Any:
+        """Return the explicit test client or dynamically follow the actor."""
+
+        if self._explicit_llm_client is not None:
+            return self._explicit_llm_client
+        if self.actor is not None:
+            return getattr(self.actor, "llm_client", None)
+        return None
+
+    @llm_client.setter
+    def llm_client(self, value: Any) -> None:
+        self._explicit_llm_client = value
 
     @property
     def enabled(self) -> bool:
@@ -673,13 +687,20 @@ class MemoryCurator:
         llm_called = 0
         try:
             llm_called = 1
+            llm_client = self.llm_client
+            self._active_llm_calls += 1
             try:
-                response = await self.llm_client.complete(
-                    messages, tools=None, json_mode=True
-                )
-            except TypeError:
-                response = await self.llm_client.complete(
-                    messages, json_mode=True
+                try:
+                    response = await llm_client.complete(
+                        messages, tools=None, json_mode=True
+                    )
+                except TypeError:
+                    response = await llm_client.complete(
+                        messages, json_mode=True
+                    )
+            finally:
+                self._active_llm_calls = max(
+                    0, self._active_llm_calls - 1
                 )
             usage = getattr(response, "usage", None)
             if usage is not None:

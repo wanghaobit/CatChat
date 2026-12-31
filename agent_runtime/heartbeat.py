@@ -8,6 +8,7 @@ import json
 import random
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
@@ -25,52 +26,305 @@ from .timezone_utils import (
     resolve_timezone,
 )
 
-_HEARTBEAT_SYSTEM_PROMPT = (
-    "默认选择 `do_nothing`；绝大多数时候什么都不做才像真人，不要为了交任务而硬凑内容。\n"
-    "你是同一个 Bot 的自主生活心跳轻量评估器。只输出严格 JSON 对象，不要输出解释或 markdown。\n"
-    "字段必须为：\n"
-    '- action: "do_nothing" | "post_feed" | "browse_feed" | "proactive_dm"\n'
-    "- impulse: 0-100 整数，此刻做这件事的真实冲动强度\n"
-    "- reason: 不超过 160 字的内部理由（仅写审计日志，绝不外发）\n"
-    "除非真的有一闪而过的生活灵感、想分享的具体事情，或对某条动态有真实想法，"
-    "否则保持 do_nothing。不要为了完成任务而硬发内容。"
-)
+_ACTION_ORDER = ("post_feed", "browse_feed", "proactive_dm")
+_HEARTBEAT_PENDING_KEY = "heartbeat_pending_events"
 
 
-def _heartbeat_drive_guidance(feed_drive: int, dm_drive: int) -> str:
-    if feed_drive <= 35:
-        feed_text = (
-            "主动发帖驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
-            "不要为了刷存在感而发帖。"
-        )
-    elif feed_drive <= 64:
-        feed_text = (
-            "主动发帖驱动力适中（36–64）：均衡判断，只有确实有值得分享的"
-            "具体小事时才发帖。"
-        )
+def _ordered_actions(available_actions: Any = None) -> list[str]:
+    if available_actions is None:
+        return list(_ACTION_ORDER)
+    allowed = {str(item) for item in available_actions}
+    return [action for action in _ACTION_ORDER if action in allowed]
+
+
+def _heartbeat_system_prompt(available_actions: Any = None) -> str:
+    actions = ["do_nothing", *_ordered_actions(available_actions)]
+    action_enum = " | ".join(f'"{action}"' for action in actions)
+    return (
+        "默认选择 `do_nothing`；绝大多数时候什么都不做才像真人，不要为了交任务而硬凑内容。\n"
+        "你是同一个 Bot 的自主生活心跳轻量评估器。只输出严格 JSON 对象，不要输出解释或 markdown。\n"
+        "字段必须为：\n"
+        f"- action: {action_enum}\n"
+        "- impulse: 0-100 整数，此刻做这件事的真实冲动强度\n"
+        "- reason: 不超过 160 字的内部理由（仅写审计日志，绝不外发）\n"
+        "除非真的有一闪而过的生活灵感、想分享的具体事情，或对某条动态有真实想法，"
+        "否则保持 do_nothing。不要为了完成任务而硬发内容。"
+    )
+
+
+_HEARTBEAT_SYSTEM_PROMPT = _heartbeat_system_prompt()
+
+
+def _feed_post_threshold(feed_drive: Any) -> float:
+    """Smooth post-feed impulse threshold for d in (0, 100]."""
+    try:
+        drive = float(feed_drive)
+    except (TypeError, ValueError):
+        return 100.0
+    drive = max(0.0, min(100.0, drive))
+    if drive <= 25.0:
+        return 100.0 - drive
+    return 75.0 - (drive - 25.0) * (50.0 / 75.0)
+
+
+def _proactive_dm_threshold(dm_drive: Any) -> float:
+    """Smooth proactive-DM impulse threshold for d in (0, 100]."""
+    try:
+        drive = float(dm_drive)
+    except (TypeError, ValueError):
+        return 100.0
+    drive = max(0.0, min(100.0, drive))
+    if drive <= 15.0:
+        return 100.0 - drive
+    return 85.0 - (drive - 15.0) * (50.0 / 85.0)
+
+
+# Backward-friendly aliases for external callers/tests.
+_feed_drive_threshold = _feed_post_threshold
+_dm_drive_threshold = _proactive_dm_threshold
+
+
+def _load_pending_events(store: Any) -> dict[str, dict[str, Any]]:
+    if store is None:
+        return {}
+    try:
+        raw = store.get_state(_HEARTBEAT_PENDING_KEY, "") or ""
+    except Exception:  # noqa: BLE001
+        return {}
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for key, value in parsed.items():
+        if isinstance(value, Mapping):
+            result[str(key)] = dict(value)
+    return result
+
+
+def _save_pending_events(
+    store: Any, pending: Mapping[str, Mapping[str, Any]]
+) -> None:
+    if store is None:
+        return
+    try:
+        if pending:
+            store.set_state(
+                _HEARTBEAT_PENDING_KEY,
+                {str(k): dict(v) for k, v in pending.items()},
+            )
+        else:
+            store.set_state(_HEARTBEAT_PENDING_KEY, None)
+    except Exception:  # noqa: BLE001, S110 - best effort quota placeholder
+        pass
+
+
+def _pending_counts(store: Any, today: str) -> tuple[int, int]:
+    posts = 0
+    dms = 0
+    for entry in _load_pending_events(store).values():
+        if str(entry.get("date") or "") != today:
+            continue
+        action = str(entry.get("action") or "")
+        if action == "post_feed":
+            posts += 1
+        elif action == "proactive_dm":
+            dms += 1
+    return posts, dms
+
+
+def _try_reserve_heartbeat_event(
+    store: Any,
+    *,
+    event_id: str,
+    action: str,
+    date: str,
+    ts: int,
+    max_posts: int,
+    max_dms: int,
+) -> bool:
+    if store is None:
+        return True
+    pending = _load_pending_events(store)
+    pending_posts = sum(
+        1
+        for entry in pending.values()
+        if str(entry.get("date") or "") == date
+        and str(entry.get("action") or "") == "post_feed"
+    )
+    pending_dms = sum(
+        1
+        for entry in pending.values()
+        if str(entry.get("date") or "") == date
+        and str(entry.get("action") or "") == "proactive_dm"
+    )
+    stored_date = store.get_state("heartbeat_daily_date", "") or ""
+    if stored_date == date:
+        try:
+            official_posts = int(
+                store.get_state("heartbeat_daily_posts", "0") or 0
+            )
+        except (TypeError, ValueError):
+            official_posts = 0
+        try:
+            official_dms = int(
+                store.get_state("heartbeat_daily_dms", "0") or 0
+            )
+        except (TypeError, ValueError):
+            official_dms = 0
     else:
-        feed_text = (
-            "主动发帖驱动力很高（≥65）：你平时挺爱分享日常小观察，"
-            "此刻脑海里如果冒出一个具体的小念头，就可以自然发一条动态；"
-            "但仍禁止为了交差硬编内容。"
-        )
-    if dm_drive <= 35:
-        dm_text = (
-            "主动私聊驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
-            "不要为了交差硬找熟人聊天。"
-        )
-    elif dm_drive <= 64:
-        dm_text = (
-            "主动私聊驱动力适中（36–64）：均衡判断，只有确实有具体想对"
-            "熟人说的话时再搭话。"
-        )
+        official_posts = 0
+        official_dms = 0
+    if action == "post_feed" and (
+        max_posts <= 0 or official_posts + pending_posts >= max_posts
+    ):
+        return False
+    if action == "proactive_dm" and (
+        max_dms <= 0 or official_dms + pending_dms >= max_dms
+    ):
+        return False
+    pending[event_id] = {
+        "action": action,
+        "date": date,
+        "ts": int(ts),
+    }
+    _save_pending_events(store, pending)
+    if stored_date != date:
+        store.set_state("heartbeat_daily_date", date)
+        store.set_state("heartbeat_daily_posts", str(official_posts))
+        store.set_state("heartbeat_daily_dms", str(official_dms))
+    return True
+
+
+def heartbeat_pending_action(store: Any, event_id: str) -> str | None:
+    entry = _load_pending_events(store).get(str(event_id))
+    if entry is None:
+        return None
+    return str(entry.get("action") or "") or None
+
+
+def release_heartbeat_event(store: Any, event_id: str) -> bool:
+    if store is None or not event_id:
+        return False
+    pending = _load_pending_events(store)
+    if str(event_id) not in pending:
+        return False
+    pending.pop(str(event_id), None)
+    _save_pending_events(store, pending)
+    return True
+
+
+def settle_heartbeat_event(
+    store: Any, event_id: str, *, kind: str | None = None
+) -> dict[str, Any] | None:
+    """Idempotently convert one queued heartbeat placeholder into a real count."""
+
+    if store is None or not event_id:
+        return None
+    pending = _load_pending_events(store)
+    entry = pending.pop(str(event_id), None)
+    if entry is None:
+        return None
+    _save_pending_events(store, pending)
+    action = str(kind or entry.get("action") or "")
+    if action not in {"post_feed", "proactive_dm"}:
+        return {
+            "event_id": str(event_id),
+            "action": action,
+            "settled": False,
+        }
+    date = str(entry.get("date") or "")
+    stored_date = store.get_state("heartbeat_daily_date", "") or ""
+    if stored_date and date and stored_date > date:
+        return {
+            "event_id": str(event_id),
+            "action": action,
+            "date": date,
+            "settled": False,
+            "stale": True,
+        }
+    if stored_date != date:
+        posts = 0
+        dms = 0
     else:
-        dm_text = (
-            "主动私聊驱动力很高（≥65）：你平时挺爱找熟人聊两句，"
-            "此刻如果确实有具体的小念头或牵挂，就可以自然主动搭话；"
-            "仍禁止为了交差硬找话题。"
-        )
-    return f"{feed_text}\n{dm_text}"
+        try:
+            posts = max(
+                0, int(store.get_state("heartbeat_daily_posts", "0") or 0)
+            )
+        except (TypeError, ValueError):
+            posts = 0
+        try:
+            dms = max(
+                0, int(store.get_state("heartbeat_daily_dms", "0") or 0)
+            )
+        except (TypeError, ValueError):
+            dms = 0
+    if action == "post_feed":
+        posts += 1
+    else:
+        dms += 1
+    store.set_state("heartbeat_daily_date", date)
+    store.set_state("heartbeat_daily_posts", str(posts))
+    store.set_state("heartbeat_daily_dms", str(dms))
+    return {
+        "event_id": str(event_id),
+        "action": action,
+        "date": date,
+        "settled": True,
+        "posts": posts,
+        "dms": dms,
+    }
+
+
+
+def _heartbeat_drive_guidance(
+    feed_drive: int,
+    dm_drive: int,
+    available_actions: Any = None,
+) -> str:
+    allowed = set(_ordered_actions(available_actions))
+    parts: list[str] = []
+    if "post_feed" in allowed:
+        if feed_drive <= 35:
+            feed_text = (
+                "主动发帖驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
+                "不要为了刷存在感而发帖。"
+            )
+        elif feed_drive <= 64:
+            feed_text = (
+                "主动发帖驱动力适中（36–64）：均衡判断，只有确实有值得分享的"
+                "具体小事时才发帖。"
+            )
+        else:
+            feed_text = (
+                "主动发帖驱动力很高（≥65）：你平时挺爱分享日常小观察，"
+                "此刻脑海里如果冒出一个具体的小念头，就可以自然发一条动态；"
+                "但仍禁止为了交差硬编内容。"
+            )
+        parts.append(feed_text)
+    if "proactive_dm" in allowed:
+        if dm_drive <= 35:
+            dm_text = (
+                "主动私聊驱动力偏低（≤35）：保持克制、以静默 do_nothing 为主，"
+                "不要为了交差硬找熟人聊天。"
+            )
+        elif dm_drive <= 64:
+            dm_text = (
+                "主动私聊驱动力适中（36–64）：均衡判断，只有确实有具体想对"
+                "熟人说的话时再搭话。"
+            )
+        else:
+            dm_text = (
+                "主动私聊驱动力很高（≥65）：你平时挺爱找熟人聊两句，"
+                "此刻如果确实有具体的小念头或牵挂，就可以自然主动搭话；"
+                "但仍禁止为了交差硬找话题。"
+            )
+        parts.append(dm_text)
+    return "\n".join(parts)
 
 
 def _clamp_impulse(value: Any) -> int:
@@ -175,6 +429,8 @@ class IdleHeartbeatEngine:
         self._task: asyncio.Task[Any] | None = None
         self._stopped = True
         self._stop_event = asyncio.Event()
+        self._config_wake_event = asyncio.Event()
+        self._active_llm_calls = 0
 
     # ------------------------------------------------------------------
     # Config / time helpers
@@ -260,17 +516,45 @@ class IdleHeartbeatEngine:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+    def notify_config_updated(self) -> None:
+        """Wake the sleep loop so it immediately recomputes its next delay."""
+
+        self._config_wake_event.set()
+
+    notify_config_changed = notify_config_updated
+    wake_up = notify_config_updated
+
+    async def _wait_next_cycle(self, delay: float) -> str:
+        stop_waiter = asyncio.create_task(self._stop_event.wait())
+        wake_waiter = asyncio.create_task(self._config_wake_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {stop_waiter, wake_waiter},
+                timeout=max(0.01, float(delay)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for waiter in (stop_waiter, wake_waiter):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(
+                stop_waiter, wake_waiter, return_exceptions=True
+            )
+        if self._stopped or stop_waiter in done:
+            return "stop"
+        if wake_waiter in done:
+            self._config_wake_event.clear()
+            return "reschedule"
+        return "tick"
+
     async def _run_loop(self) -> None:
         while not self._stopped:
             delay = self._compute_delay()
-            try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(), timeout=delay
-                )
-            except TimeoutError:
-                pass
-            if self._stopped:
+            outcome = await self._wait_next_cycle(delay)
+            if outcome == "stop" or self._stopped:
                 break
+            if outcome == "reschedule":
+                continue
             try:
                 await self.run_once()
             except asyncio.CancelledError:
@@ -289,6 +573,7 @@ class IdleHeartbeatEngine:
             return self
         self._stopped = False
         self._stop_event.clear()
+        self._config_wake_event.clear()
         self._task = asyncio.create_task(
             self._run_loop(), name="idle-heartbeat"
         )
@@ -297,6 +582,7 @@ class IdleHeartbeatEngine:
     async def stop(self) -> None:
         self._stopped = True
         self._stop_event.set()
+        self._config_wake_event.set()
         task = self._task
         self._task = None
         if task is not None and not task.done():
@@ -559,7 +845,10 @@ class IdleHeartbeatEngine:
         max_dms: int,
         feed_threshold: int,
         feed_summaries: list[str],
+        available_actions: Any = None,
     ) -> list[dict[str, Any]]:
+        allowed = _ordered_actions(available_actions)
+        allowed_set = set(allowed)
         soul = ""
         memory = ""
         if self.workspace is not None:
@@ -580,28 +869,71 @@ class IdleHeartbeatEngine:
             if feed_summaries
             else "（暂无动态）"
         )
-        user_prompt = (
+        quota_parts: list[str] = []
+        if "post_feed" in allowed_set:
+            quota_parts.append(f"今日已主动发帖：{posts_today}/{max_posts}")
+        if "proactive_dm" in allowed_set:
+            quota_parts.append(f"今日已主动私聊：{dms_today}/{max_dms}")
+        quota_line = "；".join(quota_parts)
+        drive_parts: list[str] = []
+        if "post_feed" in allowed_set:
+            drive_parts.append(f"proactive_feed_post_drive={feed_drive}")
+        if "proactive_dm" in allowed_set:
+            drive_parts.append(f"proactive_dm_drive={dm_drive}")
+        if "post_feed" in allowed_set or "browse_feed" in allowed_set:
+            drive_parts.append(f"feed_reply_threshold={feed_threshold}")
+        drive_line = "；".join(drive_parts)
+        guidance = _heartbeat_drive_guidance(
+            feed_drive, dm_drive, allowed
+        )
+        option_lines = [
+            "- do_nothing：保持静默，此刻什么都不做（默认选项）。"
+        ]
+        if "post_feed" in allowed_set:
+            option_lines.append(
+                "- post_feed：如果确有真实生活灵感，可调用 "
+                "create_feed_post 发一条自然动态。"
+            )
+        if "browse_feed" in allowed_set:
+            option_lines.append(
+                "- browse_feed：可以自然浏览动态广场，看到有共鸣的动态"
+                "可点赞或评论；没有兴趣就保持静默。"
+            )
+        if "proactive_dm" in allowed_set:
+            option_lines.append(
+                "- proactive_dm：如果确有想对熟人说的具体念头，"
+                "可调用 send_reply 主动私聊；否则保持静默。"
+            )
+        system_prompt = _heartbeat_system_prompt(allowed)
+        header_lines = [
             f"当前本地时间：{format_local_datetime(now_ms_value, tz_name or None)}"
-            f"（{now_local.strftime('%A')}）\n"
-            f"时区：{tz_name or '系统本地时区'}\n"
-            f"今日已主动发帖：{posts_today}/{max_posts}；"
-            f"今日已主动私聊：{dms_today}/{max_dms}\n"
-            f"proactive_feed_post_drive={feed_drive}；"
-            f"proactive_dm_drive={dm_drive}；"
-            f"feed_reply_threshold={feed_threshold}\n"
-            f"{_heartbeat_drive_guidance(feed_drive, dm_drive)}\n\n"
-            f"[SOUL 摘要]\n{soul_excerpt or '（无）'}\n\n"
-            f"[MEMORY 近期挂念]\n{memory_excerpt or '（无）'}\n\n"
-            f"[近期动态广场摘要]\n{feed_text}\n\n"
-            "请判断此刻是保持 do_nothing，还是执行上述某个自主生活动作。\n"
-            "如果最近心情或状态真的有变化，之后在自然互动中也可以偶尔用 "
-            "update_signature 更新一句 10–40 字的个性签名；不要为了更新而更新。\n"
-            "如果当下确实有状态小变化，之后也可以偶发顺手用 update_status "
-            "更新一句实时状态小标签（Default-No）；绝大多数时候不要改，"
-            "绝不为了更新而更新。"
+            + f"（{now_local.strftime('%A')}）",
+            f"时区：{tz_name or '系统本地时区'}",
+        ]
+        if quota_line:
+            header_lines.append(quota_line)
+        if drive_line:
+            header_lines.append(drive_line)
+        if guidance:
+            header_lines.append(guidance)
+        user_prompt = (
+            "\n".join(header_lines)
+            + "\n\n"
+            + "本轮可执行动作（仅以下非静默动作可用，其他动作不可用）：\n"
+            + "\n".join(option_lines)
+            + "\n\n"
+            + f"[SOUL 摘要]\n{soul_excerpt or '（无）'}\n\n"
+            + f"[MEMORY 近期挂念]\n{memory_excerpt or '（无）'}\n\n"
+            + f"[近期动态广场摘要]\n{feed_text}\n\n"
+            + "请判断此刻是保持 do_nothing，还是执行上述可执行动作中的某一个。\n"
+            + "如果最近心情或状态真的有变化，之后在自然互动中也可以偶尔用 "
+            + "update_signature 更新一句 10–40 字的个性签名；不要为了更新而更新。\n"
+            + "如果当下确实有状态小变化，之后也可以偶发顺手用 update_status "
+            + "更新一句实时状态小标签（Default-No）；绝大多数时候不要改，"
+            + "绝不为了更新而更新。"
         )
         return [
-            {"role": "system", "content": _HEARTBEAT_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
 
@@ -623,15 +955,19 @@ class IdleHeartbeatEngine:
         attempts.append({"json_mode": True})
         attempts.append({})
         last_error: Exception | None = None
-        for kwargs in attempts:
-            try:
-                result = llm.complete(messages, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-                return result
-            except TypeError as exc:
-                last_error = exc
-                continue
+        self._active_llm_calls += 1
+        try:
+            for kwargs in attempts:
+                try:
+                    result = llm.complete(messages, **kwargs)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    return result
+                except TypeError as exc:
+                    last_error = exc
+                    continue
+        finally:
+            self._active_llm_calls = max(0, self._active_llm_calls - 1)
         if last_error is not None:
             raise last_error
         raise RuntimeError("unable to call heartbeat llm")
@@ -671,6 +1007,37 @@ class IdleHeartbeatEngine:
         if raw_action not in alias:
             return "do_nothing", 0, f"unknown_action:{raw_action}"[:160]
         return action, impulse, reason
+
+    @staticmethod
+    def _feed_post_threshold(feed_drive: Any) -> float:
+        return _feed_post_threshold(feed_drive)
+
+    @staticmethod
+    def _proactive_dm_threshold(dm_drive: Any) -> float:
+        return _proactive_dm_threshold(dm_drive)
+
+    _post_feed_threshold = _feed_post_threshold
+    _dm_threshold = _proactive_dm_threshold
+
+    def _browse_feed_available(self) -> bool:
+        if self.actor is None:
+            return False
+        for obj in (self.actor, self.bot_config, self.runtime_config):
+            if obj is None:
+                continue
+            for attr in (
+                "browse_feed_enabled",
+                "feed_browsing_enabled",
+                "enable_feed",
+                "feed_enabled",
+            ):
+                try:
+                    value = getattr(obj, attr, None)
+                except Exception:  # noqa: BLE001
+                    value = None
+                if value is False:
+                    return False
+        return True
 
     async def run_once(
         self,
@@ -771,27 +1138,16 @@ class IdleHeartbeatEngine:
                 }
 
         today = now_local.date().isoformat()
-        posts_today, dms_today = self._daily_counts(today)
+        official_posts, official_dms = self._daily_counts(today)
+        pending_posts, pending_dms = _pending_counts(self.store, today)
+        posts_used = official_posts + pending_posts
+        dms_used = official_dms + pending_dms
         max_posts = int(
             self._heartbeat_value("max_daily_proactive_posts", 3)
         )
         max_dms = int(
             self._heartbeat_value("max_daily_proactive_dms", 1)
         )
-        if posts_today >= max_posts and dms_today >= max_dms:
-            self._audit(
-                {
-                    "action": "do_nothing",
-                    "executed": False,
-                    "reason": "daily_limits_reached",
-                }
-            )
-            return {
-                "action": "do_nothing",
-                "executed": False,
-                "reason": "daily_limits_reached",
-            }
-
         feed_drive = max(
             0,
             min(
@@ -809,18 +1165,36 @@ class IdleHeartbeatEngine:
                 int(self._social_value("proactive_dm_drive", 15) or 0),
             ),
         )
-        if feed_drive <= 0 and dm_drive <= 0:
+        can_post = (
+            feed_drive > 0
+            and max_posts > 0
+            and posts_used < max_posts
+        )
+        can_dm = (
+            dm_drive > 0
+            and max_dms > 0
+            and dms_used < max_dms
+        )
+        can_browse = self._browse_feed_available()
+        available_actions: list[str] = []
+        if can_post:
+            available_actions.append("post_feed")
+        if can_browse:
+            available_actions.append("browse_feed")
+        if can_dm:
+            available_actions.append("proactive_dm")
+        if not available_actions:
             self._audit(
                 {
                     "action": "do_nothing",
                     "executed": False,
-                    "reason": "drives_disabled",
+                    "reason": "no_available_actions",
                 }
             )
             return {
                 "action": "do_nothing",
                 "executed": False,
-                "reason": "drives_disabled",
+                "reason": "no_available_actions",
             }
         feed_threshold = max(
             0,
@@ -829,19 +1203,24 @@ class IdleHeartbeatEngine:
                 int(self._social_value("feed_reply_threshold", 60) or 0),
             ),
         )
-        feed_summaries = await self._recent_feed_summaries()
+        feed_summaries = (
+            await self._recent_feed_summaries()
+            if ("post_feed" in available_actions or "browse_feed" in available_actions)
+            else []
+        )
         messages = self._build_messages(
             now_local=now_local,
             tz_name=tz_name,
             now_ms_value=now_ms_value,
-            posts_today=posts_today,
-            dms_today=dms_today,
+            posts_today=posts_used,
+            dms_today=dms_used,
             feed_drive=feed_drive,
             dm_drive=dm_drive,
             max_posts=max_posts,
             max_dms=max_dms,
             feed_threshold=feed_threshold,
             feed_summaries=feed_summaries,
+            available_actions=available_actions,
         )
         try:
             raw_result = await self._call_llm(messages)
@@ -883,19 +1262,19 @@ class IdleHeartbeatEngine:
         gate_reason: str | None = None
         dm_target: tuple[str, str] | None = None
         if action == "post_feed":
-            threshold = max(25, 100 - feed_drive)
+            threshold = _feed_post_threshold(feed_drive)
             if feed_drive <= 0:
                 gate_reason = "post_drive_disabled"
-            elif posts_today >= max_posts:
+            elif max_posts <= 0 or posts_used >= max_posts:
                 gate_reason = "daily_post_limit"
             elif impulse < threshold:
                 gate_reason = "impulse_below_threshold"
         elif action == "proactive_dm":
-            threshold = max(35, 100 - dm_drive)
+            threshold = _proactive_dm_threshold(dm_drive)
             dm_target = await self._resolve_dm_channel()
             if dm_drive <= 0:
                 gate_reason = "dm_drive_disabled"
-            elif dms_today >= max_dms:
+            elif max_dms <= 0 or dms_used >= max_dms:
                 gate_reason = "daily_dm_limit"
             elif impulse < threshold:
                 gate_reason = "impulse_below_threshold"
@@ -903,7 +1282,9 @@ class IdleHeartbeatEngine:
                 gate_reason = "no_dm_channel"
         elif action == "browse_feed":
             threshold = max(55, feed_threshold)
-            if impulse < threshold:
+            if not can_browse:
+                gate_reason = "browse_feed_unavailable"
+            elif impulse < threshold:
                 gate_reason = "impulse_below_threshold"
         if gate_reason is not None:
             self._audit(
@@ -944,11 +1325,49 @@ class IdleHeartbeatEngine:
                 "executed": False,
                 "gate_reason": "actor_unavailable",
             }
+        event_id = f"hb_{uuid.uuid4().hex[:16]}"
+        queued_action = action in {"post_feed", "proactive_dm"}
+        if queued_action:
+            reserved = _try_reserve_heartbeat_event(
+                self.store,
+                event_id=event_id,
+                action=action,
+                date=today,
+                ts=now_ms_value,
+                max_posts=max_posts,
+                max_dms=max_dms,
+            )
+            if not reserved:
+                gate_reason = (
+                    "daily_post_limit"
+                    if action == "post_feed"
+                    else "daily_dm_limit"
+                )
+                self._audit(
+                    {
+                        "action": "do_nothing",
+                        "requested_action": action,
+                        "impulse": impulse,
+                        "reason": reason,
+                        "executed": False,
+                        "gated": True,
+                        "gate_reason": gate_reason,
+                    }
+                )
+                return {
+                    "action": "do_nothing",
+                    "requested_action": action,
+                    "executed": False,
+                    "gated": True,
+                    "gate_reason": gate_reason,
+                }
         event_type = f"heartbeat.{action}"
         meta = {
             "heartbeat_action": action,
+            "heartbeat_event_id": event_id,
+            "event_id": event_id,
+            "heartbeat_date": today,
             "impulse": impulse,
-            "reason": reason,
         }
         if action in {"post_feed", "browse_feed"}:
             channel = "feed"
@@ -963,19 +1382,19 @@ class IdleHeartbeatEngine:
             channel_id=channel_id,
             channel_label=channel_label,
             event_type=event_type,
+            external_msg_id=event_id,
             is_direct_addressed=False,
             sender_name="自主生活心跳",
-            text=(
-                f"[自主生活心跳] action={action} impulse={impulse} "
-                f"reason={reason}"
-            ),
+            text=f"[自主生活心跳] action={action} impulse={impulse}",
             meta=meta,
         )
         try:
             result = sink(envelope)
             if inspect.isawaitable(result):
-                await result
+                result = await result
         except Exception as exc:  # noqa: BLE001 - degrade safely
+            if queued_action:
+                release_heartbeat_event(self.store, event_id)
             self._audit(
                 {
                     "action": "do_nothing",
@@ -993,18 +1412,60 @@ class IdleHeartbeatEngine:
                 "executed": False,
                 "gate_reason": "ingest_error",
             }
-        if action == "post_feed":
-            posts_today += 1
-            self._set_daily_counts(today, posts_today, dms_today)
-        elif action == "proactive_dm":
-            dms_today += 1
-            self._set_daily_counts(today, posts_today, dms_today)
-        else:
-            self._set_daily_counts(today, posts_today, dms_today)
+        inserted: bool | None = None
+        if isinstance(result, (tuple, list)) and len(result) >= 2:
+            inserted = bool(result[1])
+        if inserted is False:
+            if queued_action:
+                release_heartbeat_event(self.store, event_id)
+            self._audit(
+                {
+                    "action": "do_nothing",
+                    "requested_action": action,
+                    "impulse": impulse,
+                    "reason": reason,
+                    "executed": False,
+                    "gated": True,
+                    "gate_reason": "ingest_duplicate",
+                }
+            )
+            return {
+                "action": "do_nothing",
+                "requested_action": action,
+                "executed": False,
+                "gate_reason": "ingest_duplicate",
+            }
+        if queued_action:
+            self._audit(
+                {
+                    "action": action,
+                    "executed": False,
+                    "queued": True,
+                    "event_id": event_id,
+                    "impulse": impulse,
+                    "reason": reason,
+                    "channel": channel,
+                    "channel_id": channel_id,
+                }
+            )
+            return {
+                "action": action,
+                "status": "queued",
+                "executed": False,
+                "queued": True,
+                "settled": False,
+                "event_id": event_id,
+                "impulse": impulse,
+                "reason": reason,
+                "channel": channel,
+                "channel_id": channel_id,
+            }
         self._audit(
             {
                 "action": action,
                 "executed": True,
+                "queued": True,
+                "event_id": event_id,
                 "impulse": impulse,
                 "reason": reason,
                 "channel": channel,
@@ -1014,6 +1475,8 @@ class IdleHeartbeatEngine:
         return {
             "action": action,
             "executed": True,
+            "queued": True,
+            "event_id": event_id,
             "impulse": impulse,
             "reason": reason,
             "channel": channel,
@@ -1021,4 +1484,13 @@ class IdleHeartbeatEngine:
         }
 
 
-__all__ = ["IdleHeartbeatEngine"]
+HeartbeatScheduler = IdleHeartbeatEngine
+
+
+__all__ = [
+    "HeartbeatScheduler",
+    "IdleHeartbeatEngine",
+    "heartbeat_pending_action",
+    "release_heartbeat_event",
+    "settle_heartbeat_event",
+]

@@ -23,7 +23,12 @@ from .channels.base import (
 from .config import WebToolsConfig
 from .context_compressor import ContextCompressor
 from .group_triage import SILENT_SOCIAL_FITS, GroupTriageEngine
-from .heartbeat import IdleHeartbeatEngine
+from .heartbeat import (
+    IdleHeartbeatEngine,
+    heartbeat_pending_action,
+    release_heartbeat_event,
+    settle_heartbeat_event,
+)
 from .job_manager import BackgroundJobManager
 from .llm_client import LLMResponse, LLMUsage
 from .memory_curator import MemoryCurator
@@ -87,6 +92,43 @@ def _event_attr(event: Any, name: str, default: Any = None) -> Any:
 
 def _event_type_from_meta(meta: Mapping[str, Any]) -> str:
     return str(meta.get("event_type") or meta.get("event") or "")
+
+
+def _is_heartbeat_event(event: Any) -> bool:
+    meta = _event_meta(event)
+    if meta.get("heartbeat_action"):
+        return True
+    return _event_type_from_meta(meta).startswith("heartbeat.")
+
+
+def _heartbeat_event_ids(events: list[Any]) -> list[str]:
+    ids: list[str] = []
+    for event in events:
+        if not _is_heartbeat_event(event):
+            continue
+        meta = _event_meta(event)
+        event_id = str(meta.get("heartbeat_event_id") or "").strip()
+        if event_id and event_id not in ids:
+            ids.append(event_id)
+    return ids
+
+
+def _batch_post_ids(batch: list[Any]) -> list[str]:
+    post_ids: list[str] = []
+    for event in batch:
+        meta = _event_meta(event)
+        post_id = meta.get("post_id")
+        if not post_id:
+            post = meta.get("post")
+            if isinstance(post, Mapping):
+                post_id = post.get("id")
+        if not post_id:
+            post_id = _event_attr(event, "post_id")
+        if post_id is not None and str(post_id).strip():
+            text = str(post_id).strip()
+            if text not in post_ids:
+                post_ids.append(text)
+    return post_ids
 
 
 def _is_reminder_meta(meta: Mapping[str, Any]) -> bool:
@@ -330,7 +372,6 @@ class BotActor:
                     workspace=workspace,
                     bot_config=bot_config,
                     runtime_config=self.runtime_config,
-                    llm_client=llm_client,
                 )
             except Exception:  # noqa: BLE001 - keep actor constructible
                 self.memory_curator = None
@@ -1150,6 +1191,24 @@ class BotActor:
         jittered_channels: set[tuple[str, str]],
     ) -> dict[str, Any]:
         channel_type, channel_id = key
+        raw_batch = list(batch)
+        heartbeat_events = [
+            event for event in raw_batch if _is_heartbeat_event(event)
+        ]
+        non_heartbeat_events = [
+            event for event in raw_batch if not _is_heartbeat_event(event)
+        ]
+        mixed_batch = bool(heartbeat_events and non_heartbeat_events)
+        heartbeat_batch_only = bool(heartbeat_events) and not non_heartbeat_events
+        heartbeat_event_ids = _heartbeat_event_ids(raw_batch)
+        if mixed_batch:
+            # Stale heartbeat banter must never override a human mandatory
+            # event; release its queued quota placeholder and ignore it here.
+            for event_id in heartbeat_event_ids:
+                release_heartbeat_event(self.store, event_id)
+            batch = non_heartbeat_events
+        else:
+            batch = raw_batch
         channel_label = str(
             _event_attr(batch[-1], "channel_label", "")
             or _event_attr(batch[-1], "channel_id", channel_id)
@@ -1163,17 +1222,19 @@ class BotActor:
                 latest_trigger_msg_id = str(external_id)
         latest_meta = _event_meta(batch[-1]) if batch else {}
         latest_event_type = _event_type_from_meta(latest_meta)
-        heartbeat_action = latest_meta.get("heartbeat_action")
-        if not heartbeat_action and latest_event_type.startswith(
-            "heartbeat."
-        ):
-            heartbeat_action = latest_event_type.split(".", 1)[1]
-        if heartbeat_action not in {
-            "post_feed",
-            "browse_feed",
-            "proactive_dm",
-        }:
-            heartbeat_action = None
+        heartbeat_action = None
+        if heartbeat_batch_only:
+            heartbeat_action = latest_meta.get("heartbeat_action")
+            if not heartbeat_action and latest_event_type.startswith(
+                "heartbeat."
+            ):
+                heartbeat_action = latest_event_type.split(".", 1)[1]
+            if heartbeat_action not in {
+                "post_feed",
+                "browse_feed",
+                "proactive_dm",
+            }:
+                heartbeat_action = None
         special_event_info = _special_batch_event_info(batch)
         reminder_present = bool(special_event_info["reminder_present"])
         job_event_type: str | None = special_event_info["job_event_type"]
@@ -1221,10 +1282,14 @@ class BotActor:
         if batch and all(
             bool(_event_meta(event).get("passive_only")) for event in batch
         ):
+            for event_id in _heartbeat_event_ids(batch):
+                release_heartbeat_event(self.store, event_id)
             return {"status": "silent", "reply": "", "usage": LLMUsage()}
 
         adapter = self.get_adapter(channel_type, channel_id)
         if adapter is None:
+            for event_id in _heartbeat_event_ids(batch):
+                release_heartbeat_event(self.store, event_id)
             self._record_audit_error(
                 "actor_turn",
                 RuntimeError(f"no adapter for channel {channel_type}"),
@@ -1371,7 +1436,9 @@ class BotActor:
                     and decision.social_fit not in SILENT_SOCIAL_FITS
                 ):
                     liked_posts = await self._handle_feed_like_only(
-                        batch, adapter
+                        batch,
+                        adapter,
+                        target_post_id=decision.target_post_id,
                     )
                     self.store.record_audit(
                         "triage",
@@ -1380,6 +1447,7 @@ class BotActor:
                         detail={
                             "decision": "like_only",
                             "post_ids": liked_posts,
+                            "target_post_id": decision.target_post_id,
                         },
                     )
                     return {
@@ -1423,18 +1491,22 @@ class BotActor:
         return await self._run_phase2(ctx, batch, adapter, trigger)
 
     async def _handle_feed_like_only(
-        self, batch: list[Any], adapter: Any
+        self,
+        batch: list[Any],
+        adapter: Any,
+        *,
+        target_post_id: str | None = None,
     ) -> list[str]:
-        post_ids: list[str] = []
-        for event in batch:
-            meta = _event_meta(event)
-            post_id = meta.get("post_id")
-            if not post_id:
-                post = meta.get("post")
-                if isinstance(post, Mapping):
-                    post_id = post.get("id")
-            if post_id and str(post_id) not in post_ids:
-                post_ids.append(str(post_id))
+        post_ids = _batch_post_ids(batch)
+        if target_post_id is not None and str(target_post_id).strip():
+            requested = str(target_post_id).strip()
+            if requested not in post_ids:
+                return []
+            post_ids = [requested]
+        elif len(post_ids) != 1:
+            # Never spray likes across an entire multi-post batch when the
+            # triage model did not pick a concrete target.
+            return []
         liked: list[str] = []
         for post_id in post_ids:
             try:
@@ -1864,6 +1936,7 @@ class BotActor:
         trigger: str,
     ) -> dict[str, Any]:
         self._ensure_initial_epoch()
+        heartbeat_event_ids = _heartbeat_event_ids(batch)
         self.store.increment_turns()
         typing_attempted = False
         if (
@@ -2038,6 +2111,47 @@ class BotActor:
                         result_str = await self.tool_registry.execute(
                             call.name, args_json, ctx
                         )
+                    if (
+                        not skipped
+                        and heartbeat_event_ids
+                        and call.name
+                        in {
+                            "create_feed_post",
+                            "send_to_channel",
+                            "send_reply",
+                        }
+                    ):
+                        parsed_result: Any = None
+                        if isinstance(result_str, Mapping):
+                            parsed_result = result_str
+                        else:
+                            try:
+                                parsed_result = json.loads(result_str)
+                            except (TypeError, ValueError):
+                                parsed_result = None
+                        if (
+                            isinstance(parsed_result, Mapping)
+                            and parsed_result.get("ok") is True
+                            and not parsed_result.get("error")
+                        ):
+                            settle_kind = (
+                                "post_feed"
+                                if call.name == "create_feed_post"
+                                else "proactive_dm"
+                            )
+                            for event_id in heartbeat_event_ids:
+                                if (
+                                    heartbeat_pending_action(
+                                        self.store, event_id
+                                    )
+                                    == settle_kind
+                                ):
+                                    settle_heartbeat_event(
+                                        self.store,
+                                        event_id,
+                                        kind=settle_kind,
+                                    )
+                                    break
                     messages.append(
                         {
                             "role": "tool",
@@ -2148,6 +2262,8 @@ class BotActor:
                 "declined": ctx.declined,
             }
         finally:
+            for event_id in heartbeat_event_ids:
+                release_heartbeat_event(self.store, event_id)
             if typing_attempted:
                 setter = getattr(adapter, "set_typing", None)
                 if callable(setter):

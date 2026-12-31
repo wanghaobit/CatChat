@@ -68,6 +68,13 @@ TRIAGE_JSON_SCHEMA: dict[str, Any] = {
             "enum": ["speak", "like_only", "silent"],
         },
         "reason": {"type": "string", "maxLength": 160},
+        "target_post_id": {
+            "type": "string",
+            "description": (
+                "可选：动态广场 action=like_only 时，从本批可见帖子 ID 中"
+                "明确选出要轻点赞的那一条帖子 ID"
+            ),
+        },
     },
 }
 
@@ -82,6 +89,15 @@ class TriageDecision(BaseModel):
     social_fit: SocialFit
     action: TriageAction
     reason: str = Field(max_length=160)
+    target_post_id: str | None = None
+
+    @field_validator("target_post_id", mode="before")
+    @classmethod
+    def _clean_target_post_id(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
 
     @field_validator("interest_score", "relevance_score", mode="before")
     @classmethod
@@ -172,6 +188,36 @@ def _format_events(
                 line = str(event)
         lines.append(line)
     return "\n".join(lines)
+
+
+def _batch_post_ids(batch_events: Any) -> list[str]:
+    post_ids: list[str] = []
+    try:
+        events = list(batch_events or [])
+    except TypeError:
+        events = []
+    for event in events:
+        meta = _event_field(event, "meta", {})
+        if not isinstance(meta, Mapping):
+            raw_meta = _event_field(event, "meta_json", None)
+            if isinstance(raw_meta, str):
+                try:
+                    parsed_meta = json.loads(raw_meta)
+                except (TypeError, ValueError):
+                    parsed_meta = {}
+                meta = parsed_meta if isinstance(parsed_meta, Mapping) else {}
+            else:
+                meta = {}
+        post_id = meta.get("post_id") or _event_field(event, "post_id")
+        if not post_id:
+            post = meta.get("post")
+            if isinstance(post, Mapping):
+                post_id = post.get("id")
+        if post_id is not None and str(post_id).strip():
+            text = str(post_id).strip()
+            if text not in post_ids:
+                post_ids.append(text)
+    return post_ids
 
 
 def _format_social_context(social_context: Any) -> str:
@@ -449,6 +495,9 @@ class GroupTriageEngine:
             "  * yield_to_user: 几个 Bot 聊了好几轮，该留空间给主人插话\n"
             "  * irrelevant: 话题与我无关或我不感兴趣\n"
             "- action: speak|like_only|silent；like_only 仅适用于动态广场的轻点赞\n"
+            "- target_post_id: 可选；当 action=like_only 且是动态广场时，必须从本批可见帖子 ID 中"
+            "明确选出要赞的那一条帖子 ID（例如 post-123）；本批有多条不同帖子时不得省略，"
+            "未指定目标的 like_only 不会点赞\n"
             "- reason: 不超过 160 字的内部判断理由（只写审计日志，绝不会外发）\n"
             f"放行门槛说明：当前发言门槛为 {threshold_display} 分（good_addition 按 0.45*interest + 0.55*relevance 计算；"
             "essential 只要 relevance 达标即可发言）。当你判断确实该自然开口（action='speak'）时，"
@@ -461,11 +510,18 @@ class GroupTriageEngine:
             f"Schema: {json.dumps(TRIAGE_JSON_SCHEMA, ensure_ascii=False)}\n\n"
             f"[SOUL]\n{soul_excerpt or '（无人格设定，按自然好友直觉判断）'}"
         )
+        candidate_post_ids = _batch_post_ids(batch_events)
+        post_hint = (
+            f"[本批可见帖子ID] {', '.join(candidate_post_ids)}\n"
+            if candidate_post_ids
+            else ""
+        )
         user_prompt = (
             f"channel_type={channel_type}\n"
             f"trigger_from_bot={'true' if trigger_from_bot else 'false'} | "
             f"bots_since_last_user={bots_since} | "
             f"turn_continuation_drive={drive}\n"
+            f"{post_hint}"
             f"[近期上下文]\n{_format_events(recent_events, timezone=resolved_timezone)}\n\n"
             f"[本轮累计新消息]\n{_format_events(batch_events, numbered=True, timezone=resolved_timezone)}\n\n"
             f"[社交态势]\n{_format_social_context(social_context)}\n\n"

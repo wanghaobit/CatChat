@@ -417,6 +417,28 @@ fun AdminBotConfigScreen(
             saveError = context.getString(R.string.drawer_nickname_empty)
             return
         }
+        val parsedMinInterval = minInterval.trim().toIntOrNull()
+        val parsedMaxInterval = maxInterval.trim().toIntOrNull()
+        val parsedMaxPosts = maxDailyPosts.trim().toIntOrNull()
+        val parsedMaxDms = maxDailyDms.trim().toIntOrNull()
+        if (currentMatch.runtimeBot != null) {
+            if (parsedMinInterval == null || parsedMinInterval < 1) {
+                saveError = context.getString(R.string.admin_err_min_interval)
+                return
+            }
+            if (parsedMaxInterval == null || parsedMaxInterval < parsedMinInterval) {
+                saveError = context.getString(R.string.admin_err_max_interval)
+                return
+            }
+            if (parsedMaxPosts == null || parsedMaxPosts < 0) {
+                saveError = context.getString(R.string.admin_err_daily_post_limit)
+                return
+            }
+            if (parsedMaxDms == null || parsedMaxDms < 0) {
+                saveError = context.getString(R.string.admin_err_daily_dm_limit)
+                return
+            }
+        }
         saving = true
         saveError = null
         scope.launch {
@@ -462,14 +484,12 @@ fun AdminBotConfigScreen(
                                 ),
                                 heartbeat = HeartbeatConfigView(
                                     enabled = heartbeatEnabled,
-                                    minIntervalMinutes = minInterval.toIntOrNull() ?: 60,
-                                    maxIntervalMinutes = maxInterval.toIntOrNull() ?: 240,
+                                    minIntervalMinutes = parsedMinInterval!!,
+                                    maxIntervalMinutes = parsedMaxInterval!!,
                                     quietHoursStart = quietStart.trim(),
                                     quietHoursEnd = quietEnd.trim(),
-                                    maxDailyProactivePosts =
-                                        maxDailyPosts.toIntOrNull() ?: 3,
-                                    maxDailyProactiveDms =
-                                        maxDailyDms.toIntOrNull() ?: 1
+                                    maxDailyProactivePosts = parsedMaxPosts!!,
+                                    maxDailyProactiveDms = parsedMaxDms!!
                                 ),
                                 enableShell = enableShell,
                                 enableWeb = enableWeb
@@ -770,11 +790,24 @@ fun AdminBotConfigScreen(
                                 onCheckedChange = { heartbeatEnabled = it }
                             )
                         }
+                        val minVal = minInterval.trim().toIntOrNull()
+                        val maxVal = maxInterval.trim().toIntOrNull()
+                        val minInvalid = minVal == null || minVal < 1
+                        val maxInvalid = maxVal == null || (minVal != null && maxVal < minVal)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = minInterval,
-                                onValueChange = { minInterval = it },
+                                onValueChange = {
+                                    minInterval = it
+                                    saveError = null
+                                },
                                 label = { Text(context.getString(R.string.admin_min_interval)) },
+                                isError = minInvalid,
+                                supportingText = if (minInvalid) {
+                                    { Text(context.getString(R.string.admin_err_min_interval)) }
+                                } else {
+                                    null
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -783,8 +816,17 @@ fun AdminBotConfigScreen(
                             )
                             OutlinedTextField(
                                 value = maxInterval,
-                                onValueChange = { maxInterval = it },
+                                onValueChange = {
+                                    maxInterval = it
+                                    saveError = null
+                                },
                                 label = { Text(context.getString(R.string.admin_max_interval)) },
+                                isError = maxInvalid,
+                                supportingText = if (maxInvalid) {
+                                    { Text(context.getString(R.string.admin_err_max_interval)) }
+                                } else {
+                                    null
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -808,11 +850,24 @@ fun AdminBotConfigScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        val postsVal = maxDailyPosts.trim().toIntOrNull()
+                        val dmsVal = maxDailyDms.trim().toIntOrNull()
+                        val postsInvalid = postsVal == null || postsVal < 0
+                        val dmsInvalid = dmsVal == null || dmsVal < 0
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = maxDailyPosts,
-                                onValueChange = { maxDailyPosts = it },
+                                onValueChange = {
+                                    maxDailyPosts = it
+                                    saveError = null
+                                },
                                 label = { Text(context.getString(R.string.admin_daily_post_limit)) },
+                                isError = postsInvalid,
+                                supportingText = if (postsInvalid) {
+                                    { Text(context.getString(R.string.admin_err_daily_post_limit)) }
+                                } else {
+                                    null
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -821,8 +876,17 @@ fun AdminBotConfigScreen(
                             )
                             OutlinedTextField(
                                 value = maxDailyDms,
-                                onValueChange = { maxDailyDms = it },
+                                onValueChange = {
+                                    maxDailyDms = it
+                                    saveError = null
+                                },
                                 label = { Text(context.getString(R.string.admin_daily_dm_limit)) },
+                                isError = dmsInvalid,
+                                supportingText = if (dmsInvalid) {
+                                    { Text(context.getString(R.string.admin_err_daily_dm_limit)) }
+                                } else {
+                                    null
+                                },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number

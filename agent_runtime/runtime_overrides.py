@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import dataclasses
 import inspect
 import json
@@ -316,6 +318,22 @@ def _normalize_social_raw(raw: Any) -> dict[str, Any]:
     return normalized
 
 
+def _validate_social_number(field: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{field} must be an integer between 0 and 100")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field} must be an integer between 0 and 100"
+        ) from exc
+    if isinstance(value, float) and not float(value).is_integer():
+        raise ValueError(f"{field} must be an integer between 0 and 100")
+    if number < 0 or number > 100:
+        raise ValueError(f"{field} must be between 0 and 100")
+    return number
+
+
 def _merge_social(
     existing: SocialDriveConfig, raw: Any
 ) -> SocialDriveConfig:
@@ -324,7 +342,7 @@ def _merge_social(
     }
     for key, value in _normalize_social_raw(raw).items():
         if value is not None:
-            values[key] = value
+            values[key] = _validate_social_number(key, value)
     return SocialDriveConfig(**values)
 
 
@@ -766,6 +784,59 @@ async def _make_llm_client(
     return client
 
 
+_RETIRED_LLM_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _actor_has_active_turn(actor: Any) -> bool:
+    if bool(getattr(actor, "_phase2_active", False)):
+        return True
+    if bool(getattr(actor, "_turn_active", False)):
+        return True
+    curator = getattr(actor, "memory_curator", None)
+    if int(getattr(curator, "_active_llm_calls", 0) or 0) > 0:
+        return True
+    heartbeat = getattr(actor, "heartbeat_engine", None)
+    if int(getattr(heartbeat, "_active_llm_calls", 0) or 0) > 0:
+        return True
+    lock = getattr(actor, "_turn_lock", None)
+    locked = getattr(lock, "locked", None)
+    if callable(locked):
+        try:
+            if locked():
+                return True
+        except Exception:  # noqa: BLE001, S110
+            pass
+    return False
+
+
+def _schedule_deferred_llm_close(actor: Any, old_client: Any) -> None:
+    async def _closer() -> None:
+        try:
+            deadline = time.monotonic() + 30.0
+            while (
+                _actor_has_active_turn(actor)
+                and not getattr(actor, "_stopping", False)
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.01)
+            await _close_llm_client(old_client)
+        except asyncio.CancelledError:
+            await _close_llm_client(old_client)
+            raise
+
+    try:
+        task = asyncio.create_task(
+            _closer(), name="retired-llm-client-close"
+        )
+    except RuntimeError:
+        # No running loop: avoid blocking config update, close on next loop
+        # iteration if possible; otherwise let GC/resource cleanup handle it.
+        logger.debug("no running loop to defer LLM client close")
+        return
+    _RETIRED_LLM_CLOSE_TASKS.add(task)
+    task.add_done_callback(_RETIRED_LLM_CLOSE_TASKS.discard)
+
+
 async def _replace_actor_llm(
     manager: Any,
     actor: Any,
@@ -804,7 +875,12 @@ async def _replace_actor_llm(
     if isinstance(clients, dict) and bot_id:
         clients[bot_id] = new_client
     if old_client is not None and old_client is not new_client:
-        await _close_llm_client(old_client)
+        if _actor_has_active_turn(actor):
+            # Do not interrupt an in-flight model call that still holds the
+            # old instance; close it once the active turn releases it.
+            _schedule_deferred_llm_close(actor, old_client)
+        else:
+            await _close_llm_client(old_client)
 
 
 def _canonical_file_data(bots_dir: str | Path) -> dict[str, Any]:
@@ -846,6 +922,11 @@ async def _hot_apply_global(manager: Any, config: RuntimeConfig) -> None:
         try:
             resolved = bot.resolved_llm(config)
         except Exception:  # noqa: BLE001, S112 - keep actor alive on bad config
+            continue
+        if (
+            getattr(actor, "llm_client", None) is not None
+            and getattr(actor, "llm_config", None) == resolved
+        ):
             continue
         await _replace_actor_llm(manager, actor, bot, resolved)
 
@@ -980,7 +1061,11 @@ async def update_bot_runtime_config(
     if bot is None:
         raise ValueError(f"bot not found: {bot_id}")
     body = dict(payload)
+
+    # 1) Validate and mutate only a detached candidate copy first.
     previous_llm_config = bot.resolved_llm(config)
+    previous_heartbeat = copy.deepcopy(bot.heartbeat)
+    candidate = copy.deepcopy(bot)
     use_custom_present = any(
         key in body for key in ("useCustomLlm", "use_custom_llm")
     )
@@ -990,58 +1075,86 @@ async def update_bot_runtime_config(
         else None
     )
     llm_raw = _pick(body, "llmOverride", "llm_override", "llm")
-    if isinstance(llm_raw, Mapping):
+    if llm_raw is not None:
+        if not isinstance(llm_raw, Mapping):
+            raise TypeError("llmOverride must be an object")
         _validate_context_window_tokens(llm_raw)
     if use_custom is not None:
-        bot.use_custom_llm = bool(use_custom)
-        if not bot.use_custom_llm:
-            bot.llm = {}
+        candidate.use_custom_llm = bool(use_custom)
+        if not candidate.use_custom_llm:
+            candidate.llm = {}
     if isinstance(llm_raw, Mapping) and (
         use_custom is None or use_custom
     ):
-        merged = _merge_bot_llm_override(bot.llm, llm_raw)
-        bot.llm = merged
+        merged = _merge_bot_llm_override(candidate.llm, llm_raw)
+        candidate.llm = merged
         if merged:
-            bot.use_custom_llm = True
+            candidate.use_custom_llm = True
     social_raw = body.get("social")
     if isinstance(social_raw, Mapping):
-        bot.social = _merge_social(bot.social, social_raw)
-        bot.group_interest_threshold = bot.social.group_reply_threshold
-        bot.feed_interest_threshold = bot.social.feed_reply_threshold
+        candidate.social = _merge_social(candidate.social, social_raw)
+        candidate.group_interest_threshold = (
+            candidate.social.group_reply_threshold
+        )
+        candidate.feed_interest_threshold = (
+            candidate.social.feed_reply_threshold
+        )
     heartbeat_raw = body.get("heartbeat")
-    if isinstance(heartbeat_raw, Mapping):
-        bot.heartbeat = _merge_heartbeat(bot.heartbeat, heartbeat_raw)
+    if heartbeat_raw is not None:
+        if not isinstance(heartbeat_raw, Mapping):
+            raise ValueError("heartbeat must be an object")
+        candidate.heartbeat = _merge_heartbeat(
+            candidate.heartbeat, heartbeat_raw
+        )
     if any(key in body for key in ("enableShell", "enable_shell")):
-        bot.enable_shell = bool(
+        candidate.enable_shell = bool(
             _pick(body, "enableShell", "enable_shell")
         )
     if any(key in body for key in ("enableWeb", "enable_web")):
-        bot.enable_web = bool(
+        candidate.enable_web = bool(
             _pick(body, "enableWeb", "enable_web")
         )
     if "timezone" in body:
         raw_tz = body.get("timezone")
-        bot.timezone = validate_timezone(
+        candidate.timezone = validate_timezone(
             None if raw_tz is None else str(raw_tz)
         )
-    config.refresh_links()
+    # Resolve the final effective LLM config on the candidate; this validates
+    # all merged LLM fields (provider/baseUrl/model/keys/watermarks/etc.).
+    resolved_candidate = candidate.resolved_llm(config)
 
+    # 2) Atomically persist overrides; failure leaves live config untouched.
     data = _canonical_file_data(config.bots_dir)
     bots_section = data.setdefault("bots", {})
-    bots_section[bot.id] = {
-        "use_custom_llm": bool(bot.use_custom_llm),
-        "llm_override": dict(bot.llm),
-        "social": dataclasses.asdict(bot.social),
-        "heartbeat": dataclasses.asdict(bot.heartbeat),
-        "enable_shell": bool(bot.enable_shell),
-        "enable_web": bool(getattr(bot, "enable_web", True)),
+    bots_section[candidate.id] = {
+        "use_custom_llm": bool(candidate.use_custom_llm),
+        "llm_override": dict(candidate.llm),
+        "social": dataclasses.asdict(candidate.social),
+        "heartbeat": dataclasses.asdict(candidate.heartbeat),
+        "enable_shell": bool(candidate.enable_shell),
+        "enable_web": bool(getattr(candidate, "enable_web", True)),
     }
-    if bot.timezone:
-        bots_section[bot.id]["timezone"] = bot.timezone
+    if candidate.timezone:
+        bots_section[candidate.id]["timezone"] = candidate.timezone
     _persist_overrides(manager, config, data)
+
+    # 3) Publish all fields in one shot after disk persistence succeeded.
+    if hasattr(bot.__class__, "model_fields"):
+        for field_name in bot.__class__.model_fields:
+            if hasattr(candidate, field_name):
+                setattr(
+                    bot,
+                    field_name,
+                    copy.deepcopy(getattr(candidate, field_name)),
+                )
+    else:
+        for key, value in vars(candidate).items():
+            setattr(bot, key, copy.deepcopy(value))
+    config.refresh_links()
 
     actors = _manager_actors(manager)
     actor = actors.get(bot.id) or actors.get(bot.account_id)
+    heartbeat_changed = candidate.heartbeat != previous_heartbeat
     if actor is not None:
         try:
             actor.bot_config = bot
@@ -1051,20 +1164,16 @@ async def update_bot_runtime_config(
             actor.display_name = bot.display_name
         except Exception:  # noqa: BLE001, S110 - optional attribute
             pass
-        resolved = bot.resolved_llm(config)
-        if (
-            resolved != previous_llm_config
-            or getattr(actor, "llm_config", None) != resolved
-            or getattr(actor, "llm_client", None) is None
-            or use_custom_present
-            or llm_raw is not None
-        ):
+        resolved = resolved_candidate
+        llm_changed = resolved != previous_llm_config
+        if llm_changed or getattr(actor, "llm_client", None) is None:
             await _replace_actor_llm(manager, actor, bot, resolved)
         else:
             actor.llm_config = resolved
         triage = getattr(actor, "triage_engine", None)
         if triage is not None:
             for attr_name, attr_value in (
+                ("model_override", resolved.triage_model),
                 ("social_config", getattr(bot, "social", None)),
                 ("bot_config", bot),
             ):
@@ -1097,6 +1206,38 @@ async def update_bot_runtime_config(
                     )
             except Exception:  # noqa: BLE001, S110 - optional attribute
                 pass
+    if heartbeat_changed:
+        engines: list[Any] = []
+        actor_engine = (
+            getattr(actor, "heartbeat_engine", None)
+            if actor is not None
+            else None
+        )
+        if actor_engine is not None:
+            engines.append(actor_engine)
+        manager_engines = getattr(manager, "heartbeat_engines", None)
+        if isinstance(manager_engines, Mapping):
+            managed = manager_engines.get(bot.id)
+            if managed is not None:
+                engines.append(managed)
+        seen_engines: set[int] = set()
+        for engine in engines:
+            if engine is None or isinstance(engine, bool):
+                continue
+            if id(engine) in seen_engines:
+                continue
+            seen_engines.add(id(engine))
+            try:
+                if getattr(engine, "bot_config", None) is not None:
+                    engine.bot_config = bot
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+            notifier = getattr(engine, "notify_config_updated", None)
+            if callable(notifier):
+                try:
+                    notifier()
+                except Exception:  # noqa: BLE001, S110
+                    pass
     return build_public_config_view(
         config, getattr(manager, "actors", None)
     )

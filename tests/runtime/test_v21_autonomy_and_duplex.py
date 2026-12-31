@@ -1315,7 +1315,8 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
         )
         first = await engine.run_once(now_dt=now_dt)
         assert first["action"] == "post_feed"
-        assert first["executed"] is True
+        assert first["queued"] is True
+        assert first["executed"] is False
         assert len(fake_actor.events) == 1
         envelope = fake_actor.events[0]
         assert envelope.channel == "feed"
@@ -1324,7 +1325,7 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
         assert envelope.is_direct_addressed is False
         assert envelope.meta["heartbeat_action"] == "post_feed"
         assert envelope.meta["impulse"] == 95
-        assert store.get_state("heartbeat_daily_posts") == "1"
+        assert store.get_state("heartbeat_daily_posts") in (None, "0")
         second = await engine.run_once(now_dt=now_dt)
         assert second["action"] == "do_nothing"
         assert second["executed"] is False
@@ -1340,9 +1341,10 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
             now_dt=now_dt + timedelta(days=1)
         )
         assert next_day["action"] == "post_feed"
-        assert next_day["executed"] is True
+        assert next_day["queued"] is True
+        assert next_day["executed"] is False
         assert len(fake_actor.events) == 2
-        assert store.get_state("heartbeat_daily_posts") == "1"
+        assert store.get_state("heartbeat_daily_posts") in (None, "0")
 
         # proactive_dm with no private conversation degrades safely.
         fake_actor.events.clear()
@@ -1368,14 +1370,15 @@ async def test_heartbeat_post_feed_daily_cap_and_proactive_dm_fallback(
         )
         dm_ok = await engine.run_once(now_dt=now_dt)
         assert dm_ok["action"] == "proactive_dm"
-        assert dm_ok["executed"] is True
+        assert dm_ok["queued"] is True
+        assert dm_ok["executed"] is False
         assert len(fake_actor.events) == 1
         dm_envelope = fake_actor.events[0]
         assert dm_envelope.channel == "catchat_direct"
         assert dm_envelope.channel_id == "dm-owner"
         assert dm_envelope.event_type == "heartbeat.proactive_dm"
         assert dm_envelope.meta["heartbeat_action"] == "proactive_dm"
-        assert store.get_state("heartbeat_daily_dms") == "1"
+        assert store.get_state("heartbeat_daily_dms") in (None, "0")
         dm_cap = await engine.run_once(now_dt=now_dt)
         assert dm_cap["action"] == "do_nothing"
         assert dm_cap["executed"] is False
@@ -1482,9 +1485,13 @@ async def test_heartbeat_post_feed_real_actor_posts_and_respects_cap(
         now_dt = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
         result = await engine.run_once(now_dt=now_dt)
         assert result["action"] == "post_feed"
-        assert result["executed"] is True
+        assert result["queued"] is True
         await _wait_until(
             lambda: bool(adapter.created_posts), timeout=6.0
+        )
+        await _wait_until(
+            lambda: store.get_state("heartbeat_daily_posts") == "1",
+            timeout=3.0,
         )
         assert adapter.created_posts[-1]["content"] == "今天的咖啡真不错"
         assert not adapter.sent
