@@ -828,7 +828,7 @@ class RuntimeConfig(BaseModel):
     bots_dir: Path = Field(default_factory=lambda: Path("./bots"))
     timezone: str = ""
     world_state_enabled: bool = False
-    world_fallback_enabled: bool = True
+    world_fallback_enabled: bool = False
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
@@ -842,8 +842,7 @@ class RuntimeConfig(BaseModel):
     def _coerce_world_bool(
         cls, value: Any, info: ValidationInfo
     ) -> bool:
-        default = info.field_name == "world_fallback_enabled"
-        return _parse_bool(value, default)
+        return _parse_bool(value, False)
 
     @field_validator("bots_dir", mode="before")
     @classmethod
@@ -898,7 +897,7 @@ class RuntimeConfig(BaseModel):
             )
             if raw_fallback != "":
                 self.world_fallback_enabled = _parse_bool(
-                    raw_fallback, True
+                    raw_fallback, False
                 )
         return self
 
@@ -996,13 +995,13 @@ class RuntimeConfig(BaseModel):
                 "",
             )
             merged["world_fallback_enabled"] = (
-                _parse_bool(raw_fallback, True)
+                _parse_bool(raw_fallback, False)
                 if raw_fallback != ""
-                else True
+                else False
             )
         else:
             merged["world_fallback_enabled"] = _parse_bool(
-                raw_fallback_yaml, True
+                raw_fallback_yaml, False
             )
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section

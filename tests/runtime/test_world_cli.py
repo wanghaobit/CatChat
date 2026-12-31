@@ -358,7 +358,7 @@ def test_world_state_example_configs_include_switches() -> None:
     env_example = (root / ".env.example").read_text(encoding="utf-8")
     for token in (
         "CATCHAT_WORLD_STATE_ENABLED=false",
-        "CATCHAT_WORLD_FALLBACK_ENABLED=true",
+        "CATCHAT_WORLD_FALLBACK_ENABLED=false",
         "CATCHAT_WORLD_PROPOSAL_TTL_MINUTES=20",
         "CATCHAT_WORLD_USER_NOTE_COOLDOWN_SECONDS=180",
     ):
@@ -367,4 +367,4 @@ def test_world_state_example_configs_include_switches() -> None:
         encoding="utf-8"
     )
     assert "world_state_enabled: false" in yaml_example
-    assert "world_fallback_enabled: true" in yaml_example
+    assert "world_fallback_enabled: false" in yaml_example

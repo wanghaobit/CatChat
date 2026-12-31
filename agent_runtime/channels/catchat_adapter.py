@@ -8,10 +8,11 @@ import hashlib
 import inspect
 import json
 import mimetypes
+import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,6 +42,7 @@ _UNSET = object()
 _WORLD_FIELD_ALIASES: dict[str, str] = {
     "ttl_minutes": "ttlMinutes",
     "leave_scene": "leaveScene",
+    "leave_mode": "leaveMode",
     "home_location": "homeLocation",
     "home_activity": "homeActivity",
     "routine_slots": "routineSlots",
@@ -52,6 +54,7 @@ _WORLD_FIELD_ALIASES: dict[str, str] = {
     "on_behalf_of_user": "onBehalfOfUser",
     "user_id": "userId",
     "source_message_id": "sourceMessageId",
+    "source_message_ts": "sourceMessageTs",
     "proposal_id": "proposalId",
     "actor_type": "actorType",
     "actor_id": "actorId",
@@ -77,6 +80,110 @@ def _camelize_world_fields(
             continue
         result[mapped] = value
     return result
+
+
+_NOTICE_MISSING = object()
+
+
+class WorldNotice(str):
+    """String-compatible in-memory world notice with lightweight metadata."""
+
+    text: str
+    ts: int
+    expires_at: int
+    event: str
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        ts: int = 0,
+        expires_at: int = 0,
+        event: str = "",
+    ) -> Self:
+        obj = super().__new__(cls, str(text))
+        obj.text = str(text)
+        obj.ts = int(ts)
+        obj.expires_at = int(expires_at)
+        obj.event = str(event)
+        return obj
+
+    def get(self, key: str, default: Any = None) -> Any:
+        mapping = {
+            "text": self.text,
+            "message": self.text,
+            "content": self.text,
+            "summary": self.text,
+            "notice": self.text,
+            "event": self.event,
+            "event_type": self.event,
+            "world_event": self.event,
+            "ts": self.ts,
+            "created_at": self.ts,
+            "createdAt": self.ts,
+            "expires_at": self.expires_at,
+            "expiresAt": self.expires_at,
+        }
+        return mapping.get(str(key), default)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            value = self.get(key, _NOTICE_MISSING)
+            if value is not _NOTICE_MISSING:
+                return value
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+
+def _strip_notice_prefix(text: str) -> str:
+    value = str(text or "").strip()
+    if value.startswith("[") and "]" in value:
+        head, _, tail = value.partition("]")
+        if len(head) <= 20 and tail.strip():
+            return tail.strip()
+    return value
+
+
+def _world_event_notice(
+    event_type: str, frame: Mapping[str, Any]
+) -> str:
+    if event_type == "world.scene.updated":
+        proposal = frame.get("proposal")
+        proposal_data = proposal if isinstance(proposal, Mapping) else {}
+        reason = str(frame.get("reason") or "").strip()
+        actor_name = str(
+            frame.get("actorName") or frame.get("actor_name") or ""
+        ).strip()
+        location = str(frame.get("location") or "").strip()
+        activity = str(frame.get("activity") or "").strip()
+        status = str(frame.get("status") or "active").strip()
+        if (
+            reason in {"scene_leave", "presence_update"}
+            or "离开" in reason
+        ) and actor_name and location:
+            return f"{actor_name}先离开了{location}"
+        if reason == "coalesced_join" and actor_name and location:
+            return f"{actor_name}也来到了{location}"
+        if reason == "scene_expired" or status == "ended":
+            if location and activity:
+                return f"{location}的{activity}已结束"
+            if location:
+                return f"{location}的同处活动已结束"
+        raw_message = str(frame.get("message") or "").strip()
+        if raw_message:
+            return _strip_notice_prefix(raw_message)
+        summary = _strip_notice_prefix(
+            _world_event_summary(event_type, frame)
+        )
+        if summary:
+            return summary
+        _ = proposal_data
+    summary = _strip_notice_prefix(
+        _world_event_summary(event_type, frame)
+    )
+    if summary:
+        return summary
+    return "世界状态有更新"
 
 
 def _world_event_summary(
@@ -342,6 +449,9 @@ class CatChatAdapter(ChannelAdapter):
         self._world_view_cache: dict[str, Any] | None = None
         self._world_view_cache_timezone: str | None = None
         self.world_view: dict[str, Any] | None = None
+        self._recent_world_notices: list[Any] = []
+        self._world_notice_ttl_ms = 10 * 60 * 1000
+        self.world_clock: Any | None = None
         self.status_emoji = str(
             getattr(bot_config, "status_emoji", "") or ""
         )
@@ -874,6 +984,93 @@ class CatChatAdapter(ChannelAdapter):
 
     invalidate_world_view = invalidate_world_view_cache
 
+    @property
+    def recent_world_notices(self) -> list[Any]:
+        self._prune_world_notices()
+        return self._recent_world_notices
+
+    @recent_world_notices.setter
+    def recent_world_notices(self, value: Any) -> None:
+        self._recent_world_notices = list(value or [])
+
+    def _world_notice_now_ms(self) -> int:
+        clock = self.world_clock
+        if clock is None:
+            clock = getattr(self, "clock", None)
+        if callable(clock):
+            try:
+                return int(clock())
+            except Exception:  # noqa: BLE001, S110
+                pass
+        elif isinstance(clock, (int, float)):
+            return int(clock)
+        return int(time.time() * 1000)
+
+    @staticmethod
+    def _notice_expiry_ms(notice: Any) -> int | None:
+        raw: Any = None
+        if isinstance(notice, Mapping):
+            raw = notice.get("expires_at", notice.get("expiresAt"))
+            if raw is None and notice.get("ts") is not None:
+                try:
+                    return int(notice["ts"]) + 10 * 60 * 1000
+                except (TypeError, ValueError):
+                    return None
+        elif hasattr(notice, "expires_at"):
+            raw = getattr(notice, "expires_at", None)
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _prune_world_notices(self, now_ms: int | None = None) -> None:
+        now = self._world_notice_now_ms() if now_ms is None else int(now_ms)
+        kept = [
+            notice
+            for notice in self._recent_world_notices
+            if (
+                self._notice_expiry_ms(notice) is None
+                or int(self._notice_expiry_ms(notice) or 0) > now
+            )
+        ]
+        self._recent_world_notices[:] = kept
+
+    def _append_world_notice(
+        self,
+        text: str,
+        *,
+        event_type: str,
+        now_ms: int | None = None,
+    ) -> WorldNotice:
+        now = self._world_notice_now_ms() if now_ms is None else int(now_ms)
+        self._prune_world_notices(now)
+        notice = WorldNotice(
+            text,
+            ts=now,
+            expires_at=now + int(self._world_notice_ttl_ms),
+            event=event_type,
+        )
+        self._recent_world_notices.append(notice)
+        if len(self._recent_world_notices) > 2:
+            del self._recent_world_notices[:-2]
+        return notice
+
+    def consume_recent_world_notices(
+        self, now_ms: int | None = None
+    ) -> list[WorldNotice]:
+        """Return unexpired notices once, then clear the in-memory queue."""
+
+        now = self._world_notice_now_ms() if now_ms is None else int(now_ms)
+        self._prune_world_notices(now)
+        notices = list(self._recent_world_notices)
+        self._recent_world_notices.clear()
+        return notices
+
+    consume_world_notices = consume_recent_world_notices
+    drain_recent_world_notices = consume_recent_world_notices
+
     async def _handle_world_event(self, frame: Mapping[str, Any]) -> None:
         event_type = str(frame.get("type") or "").strip()
         if event_type not in {
@@ -903,10 +1100,7 @@ class CatChatAdapter(ChannelAdapter):
             channel_type = (
                 CHANNEL_DIRECT if raw_type in {"direct", "dm"} else CHANNEL_GROUP
             )
-        channel_label = self._conversation_labels.get(
-            conv_id, "群聊" if channel_type == CHANNEL_GROUP else "私聊"
-        )
-        summary = _world_event_summary(event_type, frame)
+        notice_text = _world_event_notice(event_type, frame)
         proposal_id = str(
             frame.get("proposalId")
             or frame.get("proposal_id")
@@ -920,43 +1114,26 @@ class CatChatAdapter(ChannelAdapter):
             or ""
         )
         status = str(frame.get("status") or proposal_data.get("status") or "")
-        digest = hashlib.sha1(
-            json.dumps(dict(frame), ensure_ascii=False, sort_keys=True, default=str).encode(
-                "utf-8"
-            )
-        ).hexdigest()[:12]
-        external_id = (
-            f"world:{event_type}:{proposal_id or scene_id or ''}:{digest}"
+        notice = self._append_world_notice(
+            notice_text, event_type=event_type
         )
-        meta: dict[str, Any] = {
-            "event": event_type,
-            "event_type": event_type,
-            "world_event": event_type,
-            "passive_only": True,
-            "was_mentioned": False,
-            "is_mandatory_reply": False,
-            "conversation_id": conv_id,
-            "proposal_id": proposal_id or None,
-            "scene_id": scene_id or None,
-            "status": status or None,
-            "reason": frame.get("reason"),
-            "notes": frame.get("notes"),
-            "world": dict(frame),
-        }
-        envelope = InboundEnvelope(
-            channel_type=channel_type,  # type: ignore[arg-type]
+        self._audit(
+            "world_ws_event",
+            {
+                "event": event_type,
+                "world_event": event_type,
+                "notice": notice_text,
+                "conversation_id": conv_id,
+                "proposal_id": proposal_id or None,
+                "scene_id": scene_id or None,
+                "status": status or None,
+                "reason": frame.get("reason"),
+                "notice_ts": notice.ts,
+                "notice_expires_at": notice.expires_at,
+            },
+            channel_type=channel_type,
             channel_id=conv_id,
-            channel_label=channel_label,
-            external_msg_id=external_id,
-            sender_type="system",
-            sender_id="world",
-            sender_name="世界状态",
-            text=summary,
-            was_mentioned=False,
-            is_mandatory_reply=False,
-            meta=meta,
         )
-        await self._emit(envelope)
 
     async def _handle_world_proposal_received(
         self, frame: Mapping[str, Any]
@@ -1957,9 +2134,15 @@ class CatChatAdapter(ChannelAdapter):
         return result
 
     async def update_my_presence(
-        self, payload: Any = None, **kwargs: Any
+        self,
+        payload: Any = None,
+        *,
+        leave_mode: str | None = None,
+        **kwargs: Any,
     ) -> Any:
         fields = _camelize_world_fields(payload, kwargs)
+        if leave_mode is not None:
+            fields["leaveMode"] = str(leave_mode)
         if isinstance(payload, str) and "location" not in fields:
             fields["location"] = payload
         elif isinstance(payload, Mapping) and "location" in payload:

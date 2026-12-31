@@ -177,11 +177,11 @@ class WorldFallbackExtractor:
                 self.runtime_config, "world_fallback_enabled"
             ):
                 fallback_enabled = bool(
-                    getattr(self.runtime_config, "world_fallback_enabled", True)
+                    getattr(self.runtime_config, "world_fallback_enabled", False)
                 )
             else:
                 fallback_enabled = bool(
-                    getattr(actor, "world_fallback_enabled", True)
+                    getattr(actor, "world_fallback_enabled", False)
                 )
         self.enabled = bool(enabled)
         self.fallback_enabled = bool(fallback_enabled)

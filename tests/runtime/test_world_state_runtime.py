@@ -307,7 +307,19 @@ def test_runtime_world_config_yaml_priority_and_env_fallback(
     assert cfg_env.world_fallback_enabled is False
     default_cfg = RuntimeConfig.from_yaml(yaml_path, env={})
     assert default_cfg.world_state_enabled is False
-    assert default_cfg.world_fallback_enabled is True
+    assert default_cfg.world_fallback_enabled is False
+    explicit_env = RuntimeConfig.from_yaml(
+        yaml_path,
+        env={"CATCHAT_WORLD_FALLBACK_ENABLED": "true"},
+    )
+    assert explicit_env.world_fallback_enabled is True
+    yaml_path.write_text(
+        "runtime:\n  world_fallback_enabled: true\nbots: []\n",
+        encoding="utf-8",
+    )
+    explicit_yaml = RuntimeConfig.from_yaml(yaml_path, env={})
+    assert explicit_yaml.world_fallback_enabled is True
+    assert RuntimeConfig().world_fallback_enabled is False
     monkeypatch.setenv("CATCHAT_WORLD_STATE_ENABLED", "yes")
     assert RuntimeConfig().world_state_enabled is True
 
@@ -418,7 +430,7 @@ def test_world_disabled_tools_and_prompt_are_byte_identical(
         store.close()
 
 
-def test_zone_a_and_zone_b_byte_identical_while_zone_c_renders_anchor(
+def test_zone_a_and_zone_b_byte_identical_and_world_block_rendering(
     tmp_path: Path,
 ) -> None:
     workspace, store, _bot_config = _workspace_store(tmp_path)
@@ -452,12 +464,83 @@ def test_zone_a_and_zone_b_byte_identical_while_zone_c_renders_anchor(
                 "attachments_json": "[]",
             }
         ]
-        view = _world_view()
+        now = 1_800_000_000_000
+        dual_view = {
+            "enabled": True,
+            "nowMs": now,
+            "self": {
+                "actorType": "bot",
+                "actorId": "b-1",
+                "displayName": "苏禾",
+                "location": "城西咖啡馆",
+                "activity": "喝咖啡",
+                "personalLocation": "城西咖啡馆",
+                "personalActivity": "喝咖啡",
+                "tier": "activity",
+                "confidence": "authoritative",
+                "homeLocation": "城南老小区单间",
+                "homeActivity": "宅家",
+                "routineSlots": [],
+                "needsHomeSetup": False,
+                "lastTransitionNote": "15分钟前从家里出发",
+                "updatedAt": now,
+                "expiresAt": now + 3_600_000,
+            },
+            "physicalScene": {
+                "id": "ws-phys",
+                "mode": "physical",
+                "location": "城西咖啡馆",
+                "activity": "喝咖啡",
+                "tier": "activity",
+                "version": 2,
+                "createdAt": now,
+                "expiresAt": now + 3_600_000,
+                "companions": [
+                    {
+                        "actorType": "bot",
+                        "actorId": "b-2",
+                        "displayName": "南枝",
+                    }
+                ],
+            },
+            "virtualScene": {
+                "id": "ws-virt",
+                "mode": "virtual",
+                "location": "线上语音房",
+                "activity": "连麦",
+                "tier": "activity",
+                "version": 2,
+                "createdAt": now,
+                "expiresAt": now + 3_600_000,
+                "companions": [
+                    {
+                        "actorType": "bot",
+                        "actorId": "b-2",
+                        "displayName": "南枝",
+                    },
+                    {
+                        "actorType": "bot",
+                        "actorId": "b-3",
+                        "displayName": "程飒",
+                    },
+                ],
+            },
+            "pendingProposals": [
+                {
+                    "id": "wp_virtual",
+                    "proposerName": "程飒",
+                    "mode": "virtual",
+                    "location": "线上语音房",
+                    "activity": "连麦打游戏",
+                }
+            ],
+        }
+        dual_view["scene"] = dual_view["physicalScene"]
         base = PromptBuilder.build_messages(
             store,
             batch,
             turn_directive="channel=群聊 | trigger=mandatory",
-            now_ms=1_800_000_000_000,
+            now_ms=now,
             timezone="Asia/Shanghai",
             world_state_enabled=False,
         )
@@ -465,40 +548,97 @@ def test_zone_a_and_zone_b_byte_identical_while_zone_c_renders_anchor(
             store,
             batch,
             turn_directive="channel=群聊 | trigger=mandatory",
-            now_ms=1_800_000_000_000,
+            now_ms=now,
             timezone="Asia/Shanghai",
-            world_view=view,
+            world_view=dual_view,
+            recent_notices=["南枝先离开了城西火锅店"],
             world_state_enabled=True,
         )
+        # Zone A and Zone B (all messages except last Zone C) byte-identical.
         assert base[:-1] == enabled[:-1]
         assert base[0] == enabled[0]
         assert enabled[0]["content"] == zone_a
         base_text = str(base[-1]["content"])
         enabled_text = str(enabled[-1]["content"])
+        assert "<world>" not in base_text
         assert "此刻个人状态" not in base_text
+        assert "<world>" in enabled_text
+        assert "</world>" in enabled_text
+        assert (
+            "你在城西咖啡馆和南枝喝咖啡；同时正和南枝、程飒线上连麦。"
+            in enabled_text
+        )
+        assert "最近变化：15分钟前从家里出发。" in enabled_text
+        assert "最近的变化：南枝先离开了城西火锅店。" in enabled_text
+        assert "[待回应邀请] 程飒邀你（线上）" in enabled_text
+        assert "proposal_id=wp_virtual" in enabled_text
+        assert "respond_proposal" in enabled_text
+        anti = (
+            "以上是你的当前生活背景，仅在话题相关时自然使用，"
+            "平时无需复述，也不要据此编造未发生过的经历。"
+        )
+        assert anti in enabled_text
+        # Turn directive still present in Zone C alongside the world block.
         assert "<turn_directive>" in enabled_text
-        assert "位置：城西拉面店" in enabled_text
-        assert "动作：吃拉面" in enabled_text
-        assert "同处：南枝" in enabled_text
-        assert "近期过渡：15分钟前从家里出发" in enabled_text
-        assert "仅作你的客观事实背景" in enabled_text
-        assert "日常聊天不要刻意播报位置或动作" in enabled_text
-        assert "日常聊天勿刻意播报" in enabled_text
 
+        # Independent transient action sentence with return context.
+        transient_view = {
+            "nowMs": now,
+            "self": {
+                "location": "接电话",
+                "activity": "接电话",
+                "personalLocation": "自己家",
+                "personalActivity": "休息",
+                "tier": "transient",
+                "needsHomeSetup": False,
+                "updatedAt": now,
+                "lastTransitionNote": "",
+            },
+            "physicalScene": {
+                "id": "ws-hotpot",
+                "mode": "physical",
+                "location": "城西火锅店",
+                "activity": "吃火锅",
+                "companions": [
+                    {"actorType": "bot", "actorId": "b-2", "displayName": "南枝"}
+                ],
+            },
+            "virtualScene": None,
+            "pendingProposals": [],
+        }
+        transient_text = render_world_anchor(
+            transient_view, None, now
+        )
+        assert (
+            "你正在接电话（暂离，稍后回到城西火锅店和南枝吃火锅）。"
+            in transient_text
+        )
+        assert transient_text.startswith("<world>")
+        assert transient_text.endswith("</world>")
+        assert anti in transient_text
+
+        # Virtual-only view preserves personal physical location, companion /
+        # pending proposal rendering and home setup hint.
+        virtual_scene = {
+            "id": "ws-virt-only",
+            "mode": "virtual",
+            "location": "线上语音房",
+            "activity": "连麦打游戏",
+            "companions": [
+                {
+                    "actorType": "bot",
+                    "actorId": "b-3",
+                    "displayName": "程飒",
+                }
+            ],
+        }
         virtual_view = _world_view(
             self={
                 "location": "自己住处",
                 "personalLocation": "自己住处",
                 "activity": "连麦打游戏",
                 "needsHomeSetup": True,
-            },
-            scene={
-                "mode": "virtual",
-                "location": "线上语音房",
-                "activity": "连麦打游戏",
-                "companions": [
-                    {"actorType": "bot", "actorId": "b-2", "displayName": "程飒"}
-                ],
+                "updatedAt": now,
             },
             pendingProposals=[
                 {
@@ -510,40 +650,110 @@ def test_zone_a_and_zone_b_byte_identical_while_zone_c_renders_anchor(
                 }
             ],
         )
-        virtual_enabled = PromptBuilder.build_messages(
-            store,
-            batch,
-            turn_directive="channel=私聊 | trigger=mandatory",
-            now_ms=1_800_000_000_000,
-            timezone="Asia/Shanghai",
-            world_view=virtual_view,
-            world_state_enabled=True,
-        )
-        virtual_text = str(virtual_enabled[-1]["content"])
-        assert "位置：自己住处" in virtual_text
-        assert "（线上同玩）" in virtual_text
-        assert "同处：程飒" in virtual_text
+        virtual_view["physicalScene"] = None
+        virtual_view["virtualScene"] = virtual_scene
+        virtual_view["scene"] = virtual_scene
+        virtual_text = render_world_anchor(virtual_view, None, now)
+        assert "你在自己住处，正和程飒线上连麦打游戏。" in virtual_text
         assert "位置：线上语音房" not in virtual_text
         assert "你尚未设定日常常驻点与作息" in virtual_text
         assert "[待回应邀请] 程飒邀你（线上）" in virtual_text
         assert "proposal_id=wp_virtual" in virtual_text
         assert "respond_proposal" in virtual_text
-        assert virtual_enabled[0] == base[0]
-        assert virtual_enabled[1:-1] == base[1:-1]
 
-        # Offline solo rendering includes the home setup hint only when needed.
-        setup_text = render_world_anchor(
-            _world_view(
-                self={"needsHomeSetup": True},
-                pendingProposals=[],
+        # Empty/unknown view omits the entire world block.
+        empty_view = {
+            "enabled": True,
+            "nowMs": now,
+            "self": {
+                "location": "unknown",
+                "activity": "unknown",
+                "personalLocation": "unknown",
+                "personalActivity": "unknown",
+                "tier": "unknown",
+                "needsHomeSetup": False,
+                "updatedAt": now,
+                "lastTransitionNote": "",
+            },
+            "physicalScene": None,
+            "virtualScene": None,
+            "scene": None,
+            "pendingProposals": [],
+        }
+        assert render_world_anchor(empty_view, None, now) == ""
+        empty_messages = PromptBuilder.build_messages(
+            store,
+            batch,
+            turn_directive="channel=群聊 | trigger=mandatory",
+            now_ms=now,
+            timezone="Asia/Shanghai",
+            world_view=empty_view,
+            world_state_enabled=True,
+        )
+        assert "<world>" not in str(empty_messages[-1]["content"])
+        assert empty_messages[:-1] == base[:-1]
+
+        # needsHomeSetup alone is meaningful (light hint block).
+        hint_only = {
+            **empty_view,
+            "self": {**empty_view["self"], "needsHomeSetup": True},
+        }
+        hint_text = render_world_anchor(hint_only, None, now)
+        assert "<world>" in hint_text
+        assert "你尚未设定日常常驻点与作息" in hint_text
+        assert anti in hint_text
+
+        # lastTransitionNote fades out after 20 minutes.
+        fresh_note_view = {
+            **empty_view,
+            "self": {
+                **empty_view["self"],
+                "location": "家",
+                "activity": "休息",
+                "updatedAt": now - 19 * 60 * 1000,
+                "lastTransitionNote": "刚才去了城西拉面店，现已回来",
+            },
+        }
+        fresh_note_text = render_world_anchor(fresh_note_view, None, now)
+        assert "刚才去了城西拉面店，现已回来" in fresh_note_text
+        stale_note_view = {
+            **fresh_note_view,
+            "self": {
+                **fresh_note_view["self"],
+                "updatedAt": now - 21 * 60 * 1000,
+            },
+        }
+        stale_note_text = render_world_anchor(stale_note_view, None, now)
+        assert "刚才去了城西拉面店，现已回来" not in stale_note_text
+        assert "你在家休息。" in stale_note_text
+
+        # Notices support TTL filtering and can be the sole meaningful content.
+        assert (
+            render_world_anchor(
+                empty_view,
+                [
+                    {
+                        "text": "旧提示",
+                        "expiresAt": now - 1,
+                    }
+                ],
+                now,
             )
+            == ""
         )
-        assert "尚未设定日常常驻点" in setup_text
-        no_setup = render_world_anchor(
-            _world_view(self={"needsHomeSetup": False}, pendingProposals=[])
+        notice_only = render_world_anchor(
+            empty_view,
+            [
+                {
+                    "text": "南枝先离开了城西火锅店",
+                    "expiresAt": now + 60_000,
+                }
+            ],
+            now,
         )
-        assert "尚未设定日常常驻点" not in no_setup
-        assert "同处：南枝" in no_setup
+        assert notice_only.startswith("<world>")
+        assert "南枝先离开了城西火锅店" in notice_only
+        assert anti in notice_only
     finally:
         store.close()
 
@@ -571,6 +781,9 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
         assert "create_reminder" in TOOL_SCHEMAS["propose_activity"][0]
         assert "明天" in TOOL_SCHEMAS["propose_activity"][0]
         assert "Default-No" in TOOL_SCHEMAS["update_my_presence"][0]
+        assert TOOL_SCHEMAS["update_my_presence"][1]["properties"][
+            "leave_mode"
+        ]["enum"] == ["physical", "virtual", "all"]
         ctx = TurnContext(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
@@ -586,6 +799,7 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
                     "sender_type": "user",
                     "sender_id": "u-1",
                     "external_msg_id": "msg-100",
+                    "ts": 1_700_000_000_123,
                     "content": "我去洗个澡",
                 },
             ],
@@ -653,11 +867,10 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
         assert adapter.status_calls == []
         assert any(
             item["detail"].get("operation") == "update_my_presence"
-            and item["detail"].get("statusSynced") is False
             for item in store.list_audit_logs(event_type="world_op")
         )
 
-        # significant activity syncs public status label once (cooldown applies).
+        # Significant activity also never auto-syncs the public status label.
         ctx.world_tool_called = False
         await registry.execute(
             "update_my_presence",
@@ -672,8 +885,6 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
             ),
             ctx,
         )
-        assert len(adapter.status_calls) == 1
-        assert "吃火锅" in adapter.status_calls[0][1]
         await registry.execute(
             "update_my_presence",
             json.dumps(
@@ -686,7 +897,22 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
             ),
             ctx,
         )
-        assert len(adapter.status_calls) == 1
+        assert adapter.status_calls == []
+        assert store.list_audit_logs(event_type="status_op") == []
+        # leave_mode is forwarded to the adapter/wire payload.
+        ctx.world_tool_called = False
+        await registry.execute(
+            "update_my_presence",
+            json.dumps(
+                {
+                    "leaveScene": True,
+                    "leaveMode": "virtual",
+                },
+                ensure_ascii=False,
+            ),
+            ctx,
+        )
+        assert adapter.update_calls[-1]["leaveMode"] == "virtual"
 
         # respond_proposal supports onBehalfOfUser.
         ctx.world_tool_called = False
@@ -733,13 +959,14 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
         note_call = adapter.note_calls[-1]
         assert note_call["conversationId"] == "conv-1"
         assert note_call["sourceMessageId"] == "msg-100"
+        assert note_call["sourceMessageTs"] == 1_700_000_000_123
         assert note_call["userId"] == "u-1"
         assert note_call["ttlMinutes"] == 60
     finally:
         store.close()
 
 
-async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
+async def test_catchat_adapter_world_rest_disabled_and_ws_notices(
     tmp_path: Path,
 ) -> None:
     bot = _bot()
@@ -766,6 +993,16 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
             body = json.loads(request.content.decode("utf-8"))
             assert request.headers["X-Bot-Account"] == "xiaohe"
             assert request.headers["Authorization"] == "Bearer secret-token"
+            if body.get("leaveMode") == "virtual":
+                return httpx.Response(
+                    200,
+                    json={
+                        "ok": True,
+                        "ignored": False,
+                        "leftVirtualSceneId": "ws-virt",
+                        "view": _world_view(),
+                    },
+                )
             assert body["location"] == "家"
             assert body["ttlMinutes"] == 15
             return httpx.Response(
@@ -789,6 +1026,8 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
                 json={"ok": True, "proposal": {"id": "wp-1", "status": "committed"}},
             )
         if request.url.path == "/internal/world/user-note":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["sourceMessageTs"] == 1_700_000_000_456
             return httpx.Response(200, json={"ok": True, "deduplicated": True})
         return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
 
@@ -813,6 +1052,8 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
         )
         assert updated["ok"] is True
         assert adapter._world_view_cache is None
+        left = await adapter.update_my_presence(leave_mode="virtual")
+        assert left["leftVirtualSceneId"] == "ws-virt"
         proposed = await adapter.propose_activity(
             targets=[{"actorType": "bot", "actorId": "bot-2"}],
             mode="physical",
@@ -826,12 +1067,18 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
         )
         assert responded["ok"] is True
         noted = await adapter.note_user_presence(
-            location="公司", activity="加班"
+            location="公司",
+            activity="加班",
+            userId="u-1",
+            conversationId="conv-1",
+            sourceMessageId="msg-456",
+            sourceMessageTs=1_700_000_000_456,
         )
         assert noted["deduplicated"] is True
         adapter.invalidate_world_view_cache()
 
-        # WS events -> readable passive_only summaries and cache invalidation.
+        # WS events only invalidate cache + append in-memory notices/audit.
+        adapter.world_clock = lambda: 1_800_000_000_000
         await adapter.get_world_view("Asia/Shanghai")
         assert view_calls == 2
         await adapter._handle_raw(
@@ -854,12 +1101,17 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
         )
         assert adapter._world_view_cache is None
         assert adapter.world_view is None
-        env1 = actor.events[-1]
-        assert env1.meta["passive_only"] is True
-        assert env1.meta["world_event"] == "world.proposal.received"
-        assert env1.was_mentioned is False
-        assert env1.is_mandatory_reply is False
-        assert "阿周" in env1.text and "吃火锅" in env1.text
+        assert actor.events == []
+        assert store.count_events() == 0
+        assert len(adapter.recent_world_notices) == 1
+        notice1 = adapter.recent_world_notices[0]
+        assert "阿周" in notice1 and "吃火锅" in notice1
+        assert "阿周" in notice1["text"]
+        assert notice1["event"] == "world.proposal.received"
+        audits = store.list_audit_logs(event_type="world_ws_event")
+        assert len(audits) == 1
+        assert audits[0]["detail"]["event"] == "world.proposal.received"
+
         await adapter._handle_raw(
             json.dumps(
                 {
@@ -874,10 +1126,10 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
                 ensure_ascii=False,
             )
         )
-        env2 = actor.events[-1]
-        assert env2.meta["passive_only"] is True
-        assert env2.meta["world_event"] == "world.scene.updated"
-        assert "小禾先离开城西拉面店" in env2.text
+        assert actor.events == []
+        assert len(adapter.recent_world_notices) == 2
+        assert "小禾先离开了城西拉面店" in adapter.recent_world_notices[-1]
+
         await adapter._handle_raw(
             json.dumps(
                 {
@@ -891,17 +1143,28 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
                             "note": "今天有点累",
                         }
                     ],
+                    "secret": "秘密",
                 },
                 ensure_ascii=False,
             )
         )
-        env3 = actor.events[-1]
-        assert env3.meta["passive_only"] is True
-        env3_text = json.dumps(env3.text, ensure_ascii=False)
-        assert env3.meta["world_event"] == "world.proposal.resolved"
-        assert "被婉拒" in env3.text
-        assert "今天有点累" in env3.text
-        assert "秘密" not in env3_text
+        # Max 2 notices retained; oldest event dropped.
+        assert len(adapter.recent_world_notices) == 2
+        resolved_notice = adapter.recent_world_notices[-1]
+        resolved_text = str(resolved_notice)
+        assert "被婉拒" in resolved_text
+        assert "今天有点累" in resolved_text
+        assert "秘密" not in resolved_text
+        assert all("阿周邀你" not in str(item) for item in adapter.recent_world_notices)
+        assert actor.events == []
+        assert store.count_events() == 0
+
+        consumed = adapter.consume_recent_world_notices()
+        assert len(consumed) == 2
+        assert adapter.recent_world_notices == []
+        assert adapter.consume_recent_world_notices() == []
+
+        # Notices expire after 10 minutes without touching session history.
         await adapter._handle_raw(
             json.dumps(
                 {
@@ -915,7 +1178,12 @@ async def test_catchat_adapter_world_rest_disabled_and_ws_passive_events(
                 ensure_ascii=False,
             )
         )
-        assert "已结束" in actor.events[-1].text
+        assert "已结束" in str(adapter.recent_world_notices[-1])
+        adapter.world_clock = lambda: 1_800_000_000_000 + 10 * 60 * 1000 + 1
+        assert adapter.recent_world_notices == []
+        assert adapter.consume_recent_world_notices() == []
+        assert actor.events == []
+        assert store.count_events() == 0
 
     # 404 WORLD_STATE_DISABLED degrades to None without raising.
     def disabled_handler(request: httpx.Request) -> httpx.Response:
@@ -983,11 +1251,12 @@ class _MainLLM:
         return LLMResponse(content=self.content, usage=LLMUsage())
 
 
-async def test_ws_world_events_are_passive_and_never_trigger_llm(
+async def test_ws_world_events_refresh_notices_without_history_or_llm(
     tmp_path: Path,
 ) -> None:
     bot = _bot()
     workspace, store, _bot_config = _workspace_store(tmp_path, bot)
+    adapter: CatChatAdapter | None = None
     try:
         llm = _MainLLM("不该被调用")
         adapter = CatChatAdapter(
@@ -1008,31 +1277,145 @@ async def test_ws_world_events_are_passive_and_never_trigger_llm(
             runtime_config=SimpleNamespace(
                 timezone="Asia/Shanghai",
                 world_state_enabled=True,
-                world_fallback_enabled=True,
             ),
             world_state_enabled=True,
         )
+        assert actor.world_fallback_enabled is False
         adapter.bind_actor(actor)
+        adapter.world_clock = lambda: 1_800_000_000_000
+        adapter._world_view_cache = {"stale": True}
+        adapter.world_view = {"stale": True}
+        before_events = store.count_events()
         await adapter._handle_raw(
             json.dumps(
                 {
                     "type": "world.scene.updated",
                     "conversationId": "conv-1",
                     "sceneId": "ws-1",
-                    "message": "[场景变化] 小禾先离开城西拉面店了",
+                    "reason": "scene_leave",
+                    "actorName": "南枝",
+                    "location": "城西火锅店",
+                    "message": "[场景变化] 南枝先离开城西火锅店了",
                 },
                 ensure_ascii=False,
             )
         )
+        assert adapter._world_view_cache is None
+        assert adapter.world_view is None
+        assert store.count_events() == before_events
         await actor._process_pending_batches()
         assert llm.calls == []
-        rows = store.fetch_unprocessed(0)
+        assert store.count_events() == before_events
+        assert len(adapter.recent_world_notices) == 1
+        notice = adapter.recent_world_notices[0]
+        assert "南枝" in str(notice)
+        assert "离开" in str(notice)
+        assert "城西火锅店" in str(notice)
+        audits = store.list_audit_logs(event_type="world_ws_event")
         assert any(
-            json.loads(row["meta_json"]).get("passive_only") is True
-            for row in rows
+            item["detail"].get("event") == "world.scene.updated"
+            for item in audits
         )
+        first_consume = await actor._consume_world_notices(adapter)
+        assert len(first_consume) == 1
+        assert "南枝" in str(first_consume[0])
+        assert await actor._consume_world_notices(adapter) == []
+        assert adapter.recent_world_notices == []
+        assert store.count_events() == before_events
     finally:
-        await adapter.stop()
+        if adapter is not None:
+            await adapter.stop()
+        store.close()
+
+
+async def test_fallback_default_off_and_explicit_true_still_works(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, _bot_config = _workspace_store(tmp_path)
+    try:
+        payload = {
+            "has_real_state_change": True,
+            "subject": "self",
+            "location": "家里浴室",
+            "activity": "洗澡",
+            "tier": "transient",
+            "ttl_minutes": 15,
+            "reason": "明确说去洗澡",
+        }
+        default_llm = _FakeTriageLLM(payload)
+        default_tools = _FakeWorldTools()
+        default_actor = SimpleNamespace(
+            store=store,
+            triage_llm=default_llm,
+            world_tools=default_tools,
+            runtime_config=SimpleNamespace(world_state_enabled=True),
+            llm_config=SimpleNamespace(triage_model="triage-model"),
+            effective_timezone=lambda: "Asia/Shanghai",
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "msg-88",
+                    "content": "我去洗个澡啦，等会聊",
+                }
+            ],
+        )
+        default_extractor = WorldFallbackExtractor(
+            default_actor, store=store
+        )
+        assert default_extractor.fallback_enabled is False
+        assert (
+            default_extractor.maybe_schedule(
+                ctx=ctx,
+                bot_text="我去洗个澡啦，等会聊",
+                turn_start_ms=12345,
+                user_id="u-1",
+                source_message_id="msg-88",
+                conversation_id="conv-1",
+                channel_type=CHANNEL_GROUP,
+            )
+            is None
+        )
+        assert default_llm.calls == []
+        assert default_tools.update_calls == []
+
+        explicit_llm = _FakeTriageLLM(payload)
+        explicit_tools = _FakeWorldTools()
+        explicit_actor = SimpleNamespace(
+            store=store,
+            triage_llm=explicit_llm,
+            world_tools=explicit_tools,
+            runtime_config=SimpleNamespace(
+                world_state_enabled=True,
+                world_fallback_enabled=True,
+            ),
+            llm_config=SimpleNamespace(triage_model="triage-model"),
+            effective_timezone=lambda: "Asia/Shanghai",
+        )
+        explicit_extractor = WorldFallbackExtractor(
+            explicit_actor, store=store
+        )
+        assert explicit_extractor.fallback_enabled is True
+        task = explicit_extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="我去洗个澡啦，等会聊",
+            turn_start_ms=12345,
+            user_id="u-1",
+            source_message_id="msg-88",
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert task is not None
+        await explicit_extractor.wait_for_pending()
+        assert len(explicit_llm.calls) == 1
+        assert len(explicit_tools.update_calls) == 1
+        assert explicit_tools.update_calls[0]["source"] == "fallback"
+    finally:
         store.close()
 
 
@@ -1249,6 +1632,9 @@ async def test_actor_injects_zone_c_anchor_and_schedules_fallback(
         )
         fake_tools = _FakeWorldTools()
         actor.world_tools = fake_tools
+        adapter.recent_world_notices = [
+            {"text": "南枝先离开了城西火锅店"}
+        ]
         triage_llm = _FakeTriageLLM(
             {
                 "has_real_state_change": True,
@@ -1281,9 +1667,14 @@ async def test_actor_injects_zone_c_anchor_and_schedules_fallback(
         prompt_text = json.dumps(
             main_llm.calls[0]["messages"], ensure_ascii=False
         )
-        assert "位置：城西拉面店" in prompt_text
-        assert "同处：南枝" in prompt_text
-        assert "仅作你的客观事实背景" in prompt_text
+        assert "<world>" in prompt_text
+        assert "你在城西拉面店和南枝吃拉面。" in prompt_text
+        assert "南枝先离开了城西火锅店" in prompt_text
+        assert (
+            "以上是你的当前生活背景，仅在话题相关时自然使用"
+            in prompt_text
+        )
+        assert adapter.recent_world_notices == []
         tools = main_llm.calls[0]["tools"] or []
         tool_names = [
             item["function"]["name"]

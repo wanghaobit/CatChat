@@ -8,12 +8,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..channels.base import is_chat_channel
-from .chat_tools import ChatTools
 
 _TIER_DEFAULT_TTL = {"transient": 15, "activity": 90, "stable": 240}
-_PRIVACY_PATTERN = re.compile(
-    r"(上厕所|厕所|洗手间|卫生间|浴室|洗澡|冲澡|淋浴|如厕|补妆|换衣服|沐浴)"
-)
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -428,51 +424,6 @@ class WorldTools:
     # ------------------------------------------------------------------
     # Status label best-effort integration
     # ------------------------------------------------------------------
-    async def _sync_status_label(
-        self,
-        ctx: Any,
-        *,
-        location: str | None,
-        activity: str | None,
-        tier: str | None,
-    ) -> bool:
-        tier_value = str(tier or "activity").strip().lower()
-        if tier_value != "activity":
-            return False
-        joined = f"{location or ''} {activity or ''}"
-        if _PRIVACY_PATTERN.search(joined):
-            return False
-        status_text = _clean_text(activity or location)
-        if not status_text:
-            return False
-        status_text = status_text[:16]
-        emoji = "📍"
-        helper = self.chat_tools
-        if helper is None and self.actor is not None:
-            helper = getattr(self.actor, "chat_tools", None)
-        if helper is None:
-            helper = ChatTools(
-                self.actor,
-                workspace=self.workspace,
-                store=self.store,
-                bot_config=self.bot_config,
-                adapters=self._adapters_override,
-                get_adapter=self._get_adapter_cb or self._adapter_for,
-            )
-        updater = getattr(helper, "update_status", None)
-        if not callable(updater):
-            return False
-        try:
-            result = updater(emoji, status_text, ctx)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception:  # noqa: BLE001 - status label is best effort
-            return False
-        return not (
-            isinstance(result, Mapping)
-            and result.get("ok") is False
-        )
-
     # ------------------------------------------------------------------
     # Target alias resolution
     # ------------------------------------------------------------------
@@ -751,6 +702,7 @@ class WorldTools:
         tier: str | None = None,
         ttl_minutes: int | None = None,
         leave_scene: bool | None = None,
+        leave_mode: str | None = None,
         home_location: str | None = None,
         home_activity: str | None = None,
         routine_slots: list[dict[str, Any]] | None = None,
@@ -772,6 +724,9 @@ class WorldTools:
             leave_scene = payload.get(
                 "leaveScene", payload.get("leave_scene", leave_scene)
             )
+            leave_mode = payload.get(
+                "leaveMode", payload.get("leave_mode", leave_mode)
+            )
             home_location = payload.get(
                 "homeLocation", payload.get("home_location", home_location)
             )
@@ -792,6 +747,10 @@ class WorldTools:
             ttl_minutes = kwargs.get("ttlMinutes")
         if leave_scene is None:
             leave_scene = kwargs.get("leaveScene")
+        if leave_mode is None:
+            leave_mode = kwargs.get("leaveMode")
+            if leave_mode is None:
+                leave_mode = kwargs.get("leave_mode")
         if home_location is None:
             home_location = kwargs.get("homeLocation")
         if home_activity is None:
@@ -808,6 +767,7 @@ class WorldTools:
             ("tier", tier),
             ("ttlMinutes", ttl_minutes),
             ("leaveScene", leave_scene),
+            ("leaveMode", leave_mode),
             ("homeLocation", home_location),
             ("homeActivity", home_activity),
             ("routineSlots", routine_slots),
@@ -820,11 +780,6 @@ class WorldTools:
         result = await self._invoke_adapter(
             ctx, "update_my_presence", _with_snake_aliases(fields)
         )
-        status_synced = False
-        if self._is_success(result):
-            status_synced = await self._sync_status_label(
-                ctx, location=location, activity=activity, tier=tier
-            )
         result = self._record_success(
             ctx,
             "update_my_presence",
@@ -835,12 +790,22 @@ class WorldTools:
                 "tier": tier,
                 "ttlMinutes": ttl_minutes,
                 "leaveScene": leave_scene,
+                "leaveMode": leave_mode,
                 "homeLocation": home_location,
                 "homeActivity": home_activity,
                 "source": source,
-                "statusSynced": status_synced,
                 "leftSceneId": (
                     result.get("leftSceneId")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+                "leftPhysicalSceneId": (
+                    result.get("leftPhysicalSceneId")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+                "leftVirtualSceneId": (
+                    result.get("leftVirtualSceneId")
                     if isinstance(result, Mapping)
                     else None
                 ),
@@ -1021,6 +986,20 @@ class WorldTools:
             ).strip().lower()
             if sender_type != "user":
                 continue
+            raw_ts = (
+                _field(event, "source_message_ts")
+                or _field(event, "sourceMessageTs")
+                or _field(event, "ts")
+                or _field(event, "timestamp")
+                or _field(event, "created_at")
+                or _field(event, "createdAt")
+            )
+            source_ts: int | None = None
+            if raw_ts is not None and not isinstance(raw_ts, bool):
+                try:
+                    source_ts = int(raw_ts)
+                except (TypeError, ValueError):
+                    source_ts = None
             return {
                 "content": str(
                     _field(event, "content")
@@ -1030,6 +1009,7 @@ class WorldTools:
                 "source_message_id": _field(event, "external_msg_id")
                 or _field(event, "externalMsgId")
                 or _field(event, "id"),
+                "source_message_ts": source_ts,
                 "sender_id": _field(event, "sender_id")
                 or _field(event, "senderId")
                 or "",
@@ -1046,6 +1026,7 @@ class WorldTools:
         user_id: str | None = None,
         conversation_id: str | None = None,
         source_message_id: str | None = None,
+        source_message_ts: int | None = None,
         if_not_updated_since: int | None = None,
         source: str = "tool",
         timezone: str | None = None,
@@ -1067,6 +1048,10 @@ class WorldTools:
             conversation_id = kwargs.get("conversationId")
         if source_message_id is None:
             source_message_id = kwargs.get("sourceMessageId")
+        if source_message_ts is None:
+            source_message_ts = kwargs.get("sourceMessageTs")
+            if source_message_ts is None:
+                source_message_ts = kwargs.get("source_message_ts")
         if if_not_updated_since is None:
             if_not_updated_since = kwargs.get("ifNotUpdatedSince")
         source = str(kwargs.get("source", source) or "tool")
@@ -1087,6 +1072,15 @@ class WorldTools:
             if source_message_id is not None
             else last_user.get("source_message_id")
         )
+        source_ts = source_message_ts
+        if source_ts is None:
+            source_ts = last_user.get("source_message_ts")
+        source_ts_value: int | None = None
+        if source_ts is not None and not isinstance(source_ts, bool):
+            try:
+                source_ts_value = int(source_ts)
+            except (TypeError, ValueError):
+                source_ts_value = None
         tz_value = timezone if timezone is not None else self._timezone(ctx)
         fields: dict[str, Any] = {
             "userId": sender_id,
@@ -1098,6 +1092,8 @@ class WorldTools:
             fields["ttlMinutes"] = int(ttl_minutes)
         if source_msg:
             fields["sourceMessageId"] = str(source_msg)
+        if source_ts_value is not None:
+            fields["sourceMessageTs"] = source_ts_value
         if if_not_updated_since is not None:
             fields["ifNotUpdatedSince"] = int(if_not_updated_since)
         if tz_value:
@@ -1114,6 +1110,7 @@ class WorldTools:
                 "userId": sender_id,
                 "conversationId": conv_id,
                 "sourceMessageId": str(source_msg or ""),
+                "sourceMessageTs": source_ts_value,
                 "location": fields["location"],
                 "activity": fields["activity"],
                 "ttlMinutes": ttl_minutes,

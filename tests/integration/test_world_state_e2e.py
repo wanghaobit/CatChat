@@ -195,6 +195,17 @@ def _session_events(store: Any) -> list[dict[str, Any]]:
     return [dict(event) for event in store.list_epoch_events(epoch_id, None)]
 
 
+def _session_event_meta(event: dict[str, Any]) -> dict[str, Any]:
+    meta = event.get("meta")
+    if isinstance(meta, dict):
+        return meta
+    try:
+        parsed = json.loads(event.get("meta_json") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def _has_passive_scene_event(
     store: Any, actor_name: str, needle: str
 ) -> bool:
@@ -671,17 +682,24 @@ async def test_world_state_stage3_full_e2e(
                 "content", ""
             )
         )
-        assert "位置：家里书桌" in c_zone_prompt
+        assert "<world>" in c_zone_prompt
+        assert "你在家里书桌看书。" in c_zone_prompt
+        assert (
+            "以上是你的当前生活背景，仅在话题相关时自然使用"
+            in c_zone_prompt
+        )
         assert "城西火锅店" not in c_zone_prompt
         assert "苏禾" not in c_zone_prompt
         assert "南枝" not in c_zone_prompt
-        assert "同处：无" in c_zone_prompt
 
         # ------------------------------------------------------------------
         # 3) A leaves early -> B gets passive WS scene update, no chatter.
         # ------------------------------------------------------------------
         b_llm_calls_before_leave = len(llms["nanzhi"].calls)
         b_events_before_leave = _session_events(actors["nanzhi"].store)
+        b_adapter = manager.adapters["nanzhi"]
+        await b_adapter.get_world_view("Asia/Shanghai")
+        assert b_adapter._world_view_cache is not None
         ctx_a_leave = _ctx(
             channel_type=CHANNEL_GROUP,
             channel_id=group_id,
@@ -702,23 +720,33 @@ async def test_world_state_stage3_full_e2e(
         assert leave_result.get("ok") is True
         assert leave_result.get("leftSceneId")
         await _wait_until(
-            lambda: _has_passive_scene_event(
-                actors["nanzhi"].store, "苏禾", "离开"
+            lambda: any(
+                "苏禾" in str(notice)
+                and "离开" in str(notice)
+                and "城西火锅店" in str(notice)
+                for notice in b_adapter.recent_world_notices
             ),
             timeout=8.0,
-            label="B passive leave event",
+            label="B in-memory world notice",
         )
         await asyncio.sleep(0.25)
+        assert b_adapter._world_view_cache is None
+        assert b_adapter.world_view is None
         assert len(llms["nanzhi"].calls) == b_llm_calls_before_leave
+        audits_b = actors["nanzhi"].store.list_audit_logs(
+            event_type="world_ws_event"
+        )
+        assert any(
+            item["detail"].get("event") == "world.scene.updated"
+            and "离开" in str(item["detail"].get("notice") or "")
+            for item in audits_b
+        )
         b_events_after_leave = _session_events(
             actors["nanzhi"].store
         )
+        assert b_events_after_leave == b_events_before_leave
         assert not any(
-            event.get("visibility") == "self_sent"
-            and event.get("seq")
-            not in {
-                item.get("seq") for item in b_events_before_leave
-            }
+            _session_event_meta(event).get("world_event")
             for event in b_events_after_leave
         )
         view_b_after_leave = (

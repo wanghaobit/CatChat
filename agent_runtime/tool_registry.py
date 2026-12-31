@@ -542,8 +542,8 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         (
             "更新你自己的当前位置/动作，或设定自己的常驻点与分时段作息。"
             "Default-No：只有你真实发生位置/动作变化或需要维护常驻点时调用，"
-            "日常闲聊不要调用；transient（上厕所、洗澡等隐私瞬时动作）"
-            "绝不会被同步到公开状态小标签。"
+            "日常闲聊不要调用；本工具不会自动修改公开状态小标签，"
+            "如需更新状态标签请自行按需调用 update_status。"
         ),
         _schema_object(
             {
@@ -558,6 +558,13 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                 "leave_scene": _bool_prop(
                     "可选：是否离开当前共享场景", True
                 ),
+                "leave_mode": {
+                    "type": "string",
+                    "enum": ["physical", "virtual", "all"],
+                    "description": (
+                        "可选：离场范围 physical（线下）/ virtual（线上）/ all"
+                    ),
+                },
                 "home_location": _str_prop("可选：常驻位置"),
                 "home_activity": _str_prop("可选：常驻默认动作"),
                 "routine_slots": {
@@ -1303,7 +1310,8 @@ class ToolRegistry:
             activity=args.get("activity"),
             tier=args.get("tier"),
             ttl_minutes=args.get("ttl_minutes"),
-            leave_scene=args.get("leave_scene"),
+            leave_scene=args.get("leave_scene", args.get("leaveScene")),
+            leave_mode=args.get("leave_mode", args.get("leaveMode")),
             home_location=args.get("home_location"),
             home_activity=args.get("home_activity"),
             routine_slots=args.get("routine_slots"),

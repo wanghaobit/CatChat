@@ -525,61 +525,42 @@ def _mapping_get(value: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
-def render_world_anchor(
-    world_view: Any,
-    *,
-    world_state_enabled: bool = True,
-) -> str:
-    """Render the minimal Zone C subjective world-state anchor."""
+def _meaningful_text(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"unknown", "none", "null", "n/a"}:
+        return ""
+    return text
 
-    if not world_state_enabled or not isinstance(world_view, Mapping):
-        return ""
-    self_view = _mapping_get(world_view, "self")
-    if not isinstance(self_view, Mapping):
-        return ""
-    scene = _mapping_get(world_view, "scene")
-    scene_map = scene if isinstance(scene, Mapping) else {}
-    mode = str(
-        _mapping_get(scene_map, "mode") or "physical"
-    ).strip().lower()
-    personal_location = str(
-        _mapping_get(
-            self_view, "personalLocation", "personal_location"
-        )
-        or _mapping_get(self_view, "location")
-        or "unknown"
-    ).strip()
-    location = str(
-        _mapping_get(self_view, "location")
-        or personal_location
-        or "unknown"
-    ).strip()
-    activity = str(
-        _mapping_get(self_view, "activity") or "unknown"
-    ).strip()
-    companions_raw = _mapping_get(scene_map, "companions")
-    companion_names: list[str] = []
-    if isinstance(companions_raw, list):
-        for item in companions_raw:
+
+def _scene_companion_names(
+    scene: Mapping[str, Any], self_view: Mapping[str, Any] | None = None
+) -> list[str]:
+    names: list[str] = []
+    raw = _mapping_get(scene, "companions")
+    if isinstance(raw, list):
+        for item in raw:
             if isinstance(item, Mapping):
                 name = str(
                     _mapping_get(
-                        item, "displayName", "display_name", "actorId", "actor_id"
+                        item,
+                        "displayName",
+                        "display_name",
+                        "actorId",
+                        "actor_id",
                     )
                     or ""
                 ).strip()
             else:
                 name = str(item or "").strip()
-            if name and name not in companion_names:
-                companion_names.append(name)
-    if not companion_names:
-        # Fall back to scene members if a caller passed an unfiltered view.
-        members_raw = _mapping_get(scene_map, "members")
-        if isinstance(members_raw, list):
+            if name and name not in names:
+                names.append(name)
+    if not names:
+        members = _mapping_get(scene, "members")
+        if isinstance(members, list) and isinstance(self_view, Mapping):
             self_id = str(
                 _mapping_get(self_view, "actorId", "actor_id") or ""
             )
-            for item in members_raw:
+            for item in members:
                 if not isinstance(item, Mapping):
                     continue
                 member_id = str(
@@ -589,83 +570,390 @@ def render_world_anchor(
                     continue
                 name = str(
                     _mapping_get(
-                        item, "displayName", "display_name", "actorId", "actor_id"
+                        item,
+                        "displayName",
+                        "display_name",
+                        "actorId",
+                        "actor_id",
                     )
                     or ""
                 ).strip()
-                if name and name not in companion_names:
-                    companion_names.append(name)
-    companions_text = "、".join(companion_names) if companion_names else "无"
-    note = str(
+                if name and name not in names:
+                    names.append(name)
+    return names
+
+
+def _physical_scene_phrase(
+    scene: Mapping[str, Any], self_view: Mapping[str, Any]
+) -> str:
+    location = _meaningful_text(
+        _mapping_get(scene, "location")
+    )
+    activity = _meaningful_text(
+        _mapping_get(scene, "activity")
+    )
+    names = _scene_companion_names(scene, self_view)
+    text = "你"
+    if location:
+        text += f"在{location}"
+    if names:
+        text += f"和{'、'.join(names)}"
+    if activity:
+        text += activity
+    if text == "你":
+        return ""
+    return text
+
+
+def _virtual_scene_phrase(
+    scene: Mapping[str, Any],
+    self_view: Mapping[str, Any],
+    *,
+    conjunction: bool,
+) -> str:
+    activity = _meaningful_text(
+        _mapping_get(scene, "activity")
+    ) or _meaningful_text(_mapping_get(scene, "location"))
+    if not activity:
+        activity = "一起玩"
+    virtual_activity = (
+        activity if "线上" in activity else f"线上{activity}"
+    )
+    names = _scene_companion_names(scene, self_view)
+    if names:
+        head = "同时正和" if conjunction else "正和"
+        return f"{head}{'、'.join(names)}{virtual_activity}"
+    head = "同时正在" if conjunction else "正在"
+    return f"{head}{virtual_activity}"
+
+
+def _scene_return_description(
+    scene: Mapping[str, Any], self_view: Mapping[str, Any]
+) -> str:
+    location = _meaningful_text(_mapping_get(scene, "location"))
+    activity = _meaningful_text(_mapping_get(scene, "activity"))
+    names = _scene_companion_names(scene, self_view)
+    text = location
+    if names:
+        text += ("和" if text else "") + "、".join(names)
+    if activity:
+        text += activity
+    return text
+
+
+def _notice_text(value: Any) -> str:
+    if isinstance(value, Mapping):
+        return str(
+            _mapping_get(
+                value,
+                "text",
+                "message",
+                "content",
+                "summary",
+                "notice",
+            )
+            or ""
+        ).strip()
+    return str(value or "").strip()
+
+
+def _notice_expiry(value: Any) -> int | None:
+    raw = None
+    if isinstance(value, Mapping):
+        raw = _mapping_get(
+            value, "expires_at", "expiresAt"
+        )
+        if raw is None:
+            ts = _mapping_get(value, "ts")
+            if ts is not None:
+                try:
+                    return int(ts) + 10 * 60 * 1000
+                except (TypeError, ValueError):
+                    return None
+    elif hasattr(value, "expires_at"):
+        raw = getattr(value, "expires_at", None)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def render_world_anchor(
+    world_view: Any,
+    recent_notices: Any = None,
+    now_ms: int | None = None,
+    *,
+    world_state_enabled: bool = True,
+) -> str:
+    """Render the minimal Zone C ``<world>`` background block."""
+
+    if not world_state_enabled or not isinstance(world_view, Mapping):
+        if not world_state_enabled:
+            return ""
+        world_view = {}
+    self_view_raw = _mapping_get(world_view, "self")
+    self_view = self_view_raw if isinstance(self_view_raw, Mapping) else {}
+    physical_scene = _mapping_get(world_view, "physicalScene", "physical_scene")
+    if not isinstance(physical_scene, Mapping):
+        physical_scene = None
+    virtual_scene = _mapping_get(world_view, "virtualScene", "virtual_scene")
+    if not isinstance(virtual_scene, Mapping):
+        virtual_scene = None
+    # Backwards-compatible single-scene views may only carry ``scene``.
+    if physical_scene is None and virtual_scene is None:
+        compat_scene = _mapping_get(world_view, "scene")
+        if isinstance(compat_scene, Mapping):
+            mode = str(
+                _mapping_get(compat_scene, "mode") or "physical"
+            ).lower()
+            if mode == "virtual":
+                virtual_scene = compat_scene
+            else:
+                physical_scene = compat_scene
+    if physical_scene is None or not _meaningful_text(
+        _mapping_get(physical_scene, "location")
+    ) and not _meaningful_text(
+        _mapping_get(physical_scene, "activity")
+    ):
+        physical_scene = None
+    if virtual_scene is None or not _meaningful_text(
+        _mapping_get(virtual_scene, "activity")
+    ) and not _meaningful_text(
+        _mapping_get(virtual_scene, "location")
+    ):
+        virtual_scene = None
+
+    current_ms: int | None = None
+    if now_ms is not None:
+        try:
+            current_ms = int(now_ms)
+        except (TypeError, ValueError):
+            current_ms = None
+    if current_ms is None:
+        raw_now = _mapping_get(world_view, "nowMs", "now_ms")
+        if raw_now is not None:
+            try:
+                current_ms = int(raw_now)
+            except (TypeError, ValueError):
+                current_ms = None
+
+    location = _meaningful_text(
+        _mapping_get(self_view, "location")
+    )
+    activity = _meaningful_text(
+        _mapping_get(self_view, "activity")
+    )
+    personal_location = _meaningful_text(
+        _mapping_get(self_view, "personalLocation", "personal_location")
+    )
+    personal_activity = _meaningful_text(
+        _mapping_get(self_view, "personalActivity", "personal_activity")
+    )
+    tier = str(_mapping_get(self_view, "tier") or "").strip().lower()
+    transient_active = tier == "transient" or bool(
+        _mapping_get(self_view, "transientActive", "transient_active")
+    )
+    needs_home = bool(
+        _mapping_get(self_view, "needsHomeSetup", "needs_home_setup")
+    )
+    pending_raw = _mapping_get(
+        world_view, "pendingProposals", "pending_proposals"
+    )
+    pending_proposals = (
+        [item for item in pending_raw if isinstance(item, Mapping)]
+        if isinstance(pending_raw, list)
+        else []
+    )
+    normalized_notices: list[str] = []
+    if isinstance(recent_notices, str):
+        recent_notices = [recent_notices]
+    if isinstance(recent_notices, (list, tuple)):
+        for value in recent_notices:
+            text = _notice_text(value)
+            if not text:
+                continue
+            expiry = _notice_expiry(value)
+            if (
+                expiry is not None
+                and current_ms is not None
+                and expiry <= current_ms
+            ):
+                continue
+            if text not in normalized_notices:
+                normalized_notices.append(text)
+
+    scene_sentences: list[str] = []
+    scene_has_lower = physical_scene is not None or virtual_scene is not None
+    if transient_active:
+        temp_activity = activity or location or "临时有事"
+        return_desc = ""
+        if physical_scene is not None:
+            return_desc = _scene_return_description(
+                physical_scene, self_view
+            )
+        elif virtual_scene is not None:
+            return_desc = _scene_return_description(
+                virtual_scene, self_view
+            )
+        elif personal_location or personal_activity:
+            return_desc = f"{personal_location}{personal_activity}".strip()
+        if return_desc:
+            scene_sentences.append(
+                f"你正在{temp_activity}（暂离，稍后回到{return_desc}）。"
+            )
+        else:
+            scene_sentences.append(f"你正在{temp_activity}。")
+        if physical_scene is not None and virtual_scene is not None:
+            virtual_text = _virtual_scene_phrase(
+                virtual_scene, self_view, conjunction=True
+            )
+            if virtual_text:
+                scene_sentences.append(f"{virtual_text}。")
+    else:
+        physical_text = (
+            _physical_scene_phrase(physical_scene, self_view)
+            if physical_scene is not None
+            else ""
+        )
+        virtual_text = (
+            _virtual_scene_phrase(
+                virtual_scene,
+                self_view,
+                conjunction=bool(physical_text),
+            )
+            if virtual_scene is not None
+            else ""
+        )
+        if physical_text and virtual_text:
+            scene_sentences.append(
+                f"{physical_text}；{virtual_text}。"
+            )
+        elif physical_text:
+            scene_sentences.append(f"{physical_text}。")
+        elif virtual_text:
+            solo = virtual_text.removeprefix("同时")
+            if personal_location:
+                scene_sentences.append(
+                    f"你在{personal_location}，{solo}。"
+                )
+            else:
+                scene_sentences.append(f"你{solo}。")
+        elif location or activity:
+            if location and activity:
+                scene_sentences.append(f"你在{location}{activity}。")
+            elif location:
+                scene_sentences.append(f"你在{location}。")
+            else:
+                scene_sentences.append(f"你正在{activity}。")
+        elif personal_location or personal_activity:
+            if personal_location and personal_activity:
+                scene_sentences.append(
+                    f"你在{personal_location}{personal_activity}。"
+                )
+            elif personal_location:
+                scene_sentences.append(f"你在{personal_location}。")
+            else:
+                scene_sentences.append(
+                    f"你正在{personal_activity}。"
+                )
+
+    note = _meaningful_text(
         _mapping_get(
             self_view, "lastTransitionNote", "last_transition_note"
         )
-        or ""
-    ).strip()
-    if mode == "virtual":
-        display_location = personal_location or location
-        activity_text = (
-            activity
-            if "线上同玩" in activity
-            else f"{activity}（线上同玩）"
-        )
-    else:
-        display_location = location
-        activity_text = activity
-    main_line = (
-        "[此刻个人状态（仅你本人视野，未知他人勿臆测，日常聊天勿刻意播报）] "
-        f"位置：{display_location}｜动作：{activity_text}｜"
-        f"同处：{companions_text}｜近期过渡：{note or '无'}"
-        "（仅作你的客观事实背景，日常聊天不要刻意播报位置或动作）"
     )
-    lines = [main_line]
-    if bool(
-        _mapping_get(self_view, "needsHomeSetup", "needs_home_setup")
+    if note:
+        raw_updated = _mapping_get(
+            self_view,
+            "lastTransitionAt",
+            "last_transition_at",
+            "transitionAt",
+            "transition_at",
+            "updatedAt",
+            "updated_at",
+        )
+        if raw_updated is not None and current_ms is not None:
+            try:
+                age_ms = current_ms - int(raw_updated)
+                if age_ms > 20 * 60 * 1000:
+                    note = ""
+            except (TypeError, ValueError):
+                pass
+        else:
+            # Fall back to any timestamp embedded in the view; if no clocks
+            # are supplied, keep the note for backward compatibility.
+            fallback_now = _mapping_get(world_view, "nowMs", "now_ms")
+            if raw_updated is not None and fallback_now is not None:
+                try:
+                    if int(fallback_now) - int(raw_updated) > 20 * 60 * 1000:
+                        note = ""
+                except (TypeError, ValueError):
+                    pass
+
+    has_meaningful_scene = bool(scene_sentences) or scene_has_lower
+    has_meaningful_self = bool(location or activity)
+    has_pending = bool(pending_proposals)
+    has_notices = bool(normalized_notices)
+    if not (
+        has_meaningful_scene
+        or has_meaningful_self
+        or has_pending
+        or has_notices
+        or needs_home
     ):
+        return ""
+
+    lines: list[str] = []
+    lines.extend(scene_sentences)
+    if note:
+        note_text = note.rstrip("。.!！")
+        lines.append(f"最近变化：{note_text}。")
+    for notice_text in normalized_notices:
+        clean_notice = notice_text.rstrip("。.!！")
+        lines.append(f"最近的变化：{clean_notice}。")
+    for proposal in pending_proposals:
+        proposer = str(
+            _mapping_get(
+                proposal,
+                "proposerName",
+                "proposer_name",
+                "proposerId",
+                "proposer_id",
+            )
+            or "伙伴"
+        ).strip()
+        proposal_mode = str(
+            _mapping_get(proposal, "mode") or "physical"
+        ).strip().lower()
+        mode_label = "线上" if proposal_mode == "virtual" else "线下"
+        proposal_location = str(
+            _mapping_get(proposal, "location") or "某处"
+        ).strip()
+        proposal_activity = str(
+            _mapping_get(proposal, "activity") or "一起活动"
+        ).strip()
+        proposal_id = str(
+            _mapping_get(proposal, "id", "proposalId", "proposal_id")
+            or ""
+        ).strip()
+        lines.append(
+            f"[待回应邀请] {proposer}邀你（{mode_label}）去"
+            f"「{proposal_location}」{proposal_activity}"
+            f"（proposal_id={proposal_id}），"
+            "聊天回应时顺手用 respond_proposal 确认即可。"
+        )
+    if needs_home:
         lines.append(
             "[提示] 你尚未设定日常常驻点与作息，可按自己人设用 "
             "update_my_presence 设一次（非必须，顺手即可）。"
         )
-    pending_raw = _mapping_get(
-        world_view, "pendingProposals", "pending_proposals"
+    lines.append(
+        "以上是你的当前生活背景，仅在话题相关时自然使用，"
+        "平时无需复述，也不要据此编造未发生过的经历。"
     )
-    if isinstance(pending_raw, list):
-        for proposal in pending_raw:
-            if not isinstance(proposal, Mapping):
-                continue
-            proposer = str(
-                _mapping_get(
-                    proposal,
-                    "proposerName",
-                    "proposer_name",
-                    "proposerId",
-                    "proposer_id",
-                )
-                or "伙伴"
-            ).strip()
-            proposal_mode = str(
-                _mapping_get(proposal, "mode") or "physical"
-            ).strip().lower()
-            mode_label = "线上" if proposal_mode == "virtual" else "线下"
-            proposal_location = str(
-                _mapping_get(proposal, "location") or "某处"
-            ).strip()
-            proposal_activity = str(
-                _mapping_get(proposal, "activity") or "一起活动"
-            ).strip()
-            proposal_id = str(
-                _mapping_get(
-                    proposal, "id", "proposalId", "proposal_id"
-                )
-                or ""
-            ).strip()
-            lines.append(
-                f"[待回应邀请] {proposer}邀你（{mode_label}）去"
-                f"「{proposal_location}」{proposal_activity}"
-                f"（proposal_id={proposal_id}），"
-                "聊天回应时顺手用 respond_proposal 确认即可。"
-            )
-    return "\n".join(lines)
+    return "<world>\n" + "\n".join(lines) + "\n</world>"
 
 
 format_world_anchor = render_world_anchor
@@ -796,6 +1084,8 @@ class PromptBuilder:
         world_view: Any = None,
         world_state_enabled: bool = True,
         world_anchor: str | None = None,
+        recent_notices: Any = None,
+        recent_world_notices: Any = None,
     ) -> list[dict[str, Any]]:
         batch_events = list(current_batch_events or [])
         timestamp = _now_ms() if now_ms is None else int(now_ms)
@@ -902,16 +1192,27 @@ class PromptBuilder:
         anchor = ""
         if world_anchor is not None:
             anchor = str(world_anchor or "").strip()
-        elif world_view is not None and world_state_enabled:
-            anchor = render_world_anchor(world_view, world_state_enabled=True)
-        rendered_turn_directive = (
-            _inject_world_anchor(turn_directive, anchor)
-            if anchor
-            else turn_directive
-        )
+        elif world_state_enabled and (
+            world_view is not None
+            or recent_notices is not None
+            or recent_world_notices is not None
+        ):
+            notice_source = (
+                recent_notices
+                if recent_notices is not None
+                else recent_world_notices
+            )
+            anchor = render_world_anchor(
+                world_view,
+                notice_source,
+                timestamp,
+                world_state_enabled=True,
+            )
+        if anchor:
+            zone_c_sections.append(anchor)
         zone_c_sections.append(
             _render_turn_directive(
-                rendered_turn_directive,
+                turn_directive,
                 turn_continuation_drive=turn_continuation_drive,
                 group_chat=group_turn,
             )

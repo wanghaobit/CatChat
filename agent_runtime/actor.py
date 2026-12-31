@@ -249,7 +249,7 @@ class BotActor:
             kwargs.get(
                 "world_fallback_enabled",
                 getattr(
-                    self.runtime_config, "world_fallback_enabled", True
+                    self.runtime_config, "world_fallback_enabled", False
                 ),
             )
         )
@@ -1065,6 +1065,42 @@ class BotActor:
         except Exception as exc:  # noqa: BLE001 - anchor is best effort
             self._record_audit_error("world_view", exc)
             return None
+
+    async def _consume_world_notices(
+        self, adapter: Any, now_ms: int | None = None
+    ) -> list[Any]:
+        if not self.world_state_enabled or adapter is None:
+            return []
+        for method_name in (
+            "consume_recent_world_notices",
+            "consume_world_notices",
+            "drain_recent_world_notices",
+        ):
+            consumer = getattr(adapter, method_name, None)
+            if callable(consumer):
+                try:
+                    result = consumer()
+                except TypeError:
+                    if now_ms is None:
+                        return []
+                    try:
+                        result = consumer(now_ms)
+                    except Exception:  # noqa: BLE001
+                        return []
+                except Exception:  # noqa: BLE001
+                    return []
+                try:
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception:  # noqa: BLE001
+                    return []
+                return list(result) if isinstance(result, list) else []
+        notices = getattr(adapter, "recent_world_notices", None)
+        if isinstance(notices, list):
+            items = list(notices)
+            notices.clear()
+            return items
+        return []
 
     @staticmethod
     def _last_user_turn_info(batch: list[Any]) -> dict[str, Any]:
@@ -2020,17 +2056,22 @@ class BotActor:
                 )
             except (TypeError, ValueError):
                 turn_drive = 25
+            world_now_ms = _now_ms()
             world_view = await self._safe_get_world_view(adapter)
+            recent_world_notices = await self._consume_world_notices(
+                adapter, world_now_ms
+            )
             messages = PromptBuilder.build_messages(
                 self.store,
                 batch,
                 turn_directive=directive,
-                now_ms=_now_ms(),
+                now_ms=world_now_ms,
                 timezone=self.effective_timezone(),
                 running_jobs=running_jobs,
                 turn_continuation_drive=turn_drive,
                 world_view=world_view,
                 world_state_enabled=self.world_state_enabled,
+                recent_notices=recent_world_notices,
             )
             tools = self.tool_registry.export_tools()
             usage = LLMUsage()

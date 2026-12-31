@@ -185,7 +185,11 @@ class ChannelAdapter(ABC):
         raise NotImplementedError
 
     async def update_my_presence(
-        self, payload: Mapping[str, Any] | None = None, **kwargs: Any
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        leave_mode: str | None = None,
+        **kwargs: Any,
     ) -> Any:
         raise NotImplementedError
 
