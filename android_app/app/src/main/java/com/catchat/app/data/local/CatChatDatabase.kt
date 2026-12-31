@@ -26,6 +26,20 @@ val MIGRATION_1_2: Migration = object : Migration(1, 2) {
     }
 }
 
+val MIGRATION_2_3_SQL: List<String> = listOf(
+    "ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'normal'",
+    "ALTER TABLE conversations ADD COLUMN worldPlaceId TEXT",
+    "ALTER TABLE conversations ADD COLUMN archivedAt INTEGER"
+)
+
+val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (statement in MIGRATION_2_3_SQL) {
+            db.execSQL(statement)
+        }
+    }
+}
+
 @Database(
     entities = [
         ConversationEntity::class,
@@ -35,7 +49,7 @@ val MIGRATION_1_2: Migration = object : Migration(1, 2) {
         FeedPostEntity::class,
         FeedReplyEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class CatChatDatabase : RoomDatabase() {
@@ -45,10 +59,14 @@ abstract class CatChatDatabase : RoomDatabase() {
     companion object {
         const val DB_NAME = "catchat.db"
         const val LEGACY_DB_NAME = "clawchat_v2.db"
+        const val DATABASE_VERSION = 3
 
         val MIGRATION_1_2: Migration = com.catchat.app.data.local.MIGRATION_1_2
         val MIGRATION_1_2_SQL: List<String> =
             com.catchat.app.data.local.MIGRATION_1_2_SQL
+        val MIGRATION_2_3: Migration = com.catchat.app.data.local.MIGRATION_2_3
+        val MIGRATION_2_3_SQL: List<String> =
+            com.catchat.app.data.local.MIGRATION_2_3_SQL
 
         @Volatile
         private var INSTANCE: CatChatDatabase? = null
@@ -61,7 +79,10 @@ abstract class CatChatDatabase : RoomDatabase() {
             CatChatDatabase::class.java,
             name
         )
-            .addMigrations(com.catchat.app.data.local.MIGRATION_1_2)
+            .addMigrations(
+                com.catchat.app.data.local.MIGRATION_1_2,
+                com.catchat.app.data.local.MIGRATION_2_3
+            )
             .build()
 
         fun getInstance(context: Context): CatChatDatabase {

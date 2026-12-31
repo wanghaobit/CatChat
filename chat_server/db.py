@@ -50,13 +50,23 @@ CREATE TABLE IF NOT EXISTS bots (
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY,
     type TEXT NOT NULL CHECK(type IN ('direct', 'group')),
+    kind TEXT NOT NULL DEFAULT 'normal' CHECK(kind IN ('normal', 'world')),
     title TEXT,
     direct_key TEXT UNIQUE,
     avatar_upload_id TEXT,
+    world_place_id TEXT,
+    archived_at INTEGER,
+    archive_reason TEXT CHECK(
+        archive_reason IS NULL OR archive_reason IN (
+            'user_left', 'empty', 'ended', 'disabled'
+        )
+    ),
     created_by TEXT NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_conversations_kind_place
+    ON conversations(kind, world_place_id, archived_at);
 
 CREATE TABLE IF NOT EXISTS conversation_members (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -68,6 +78,19 @@ CREATE TABLE IF NOT EXISTS conversation_members (
 );
 CREATE INDEX IF NOT EXISTS idx_conv_members_lookup
     ON conversation_members(member_type, member_id);
+
+CREATE TABLE IF NOT EXISTS world_chat_memberships (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL CHECK(actor_type IN ('user', 'bot')),
+    actor_id TEXT NOT NULL,
+    joined_at INTEGER NOT NULL,
+    left_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_world_chat_memberships_conv_actor
+    ON world_chat_memberships(
+        conversation_id, actor_type, actor_id, joined_at
+    );
 
 CREATE TABLE IF NOT EXISTS group_settings (
     conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
@@ -433,6 +456,7 @@ class ChatDatabase:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA busy_timeout = 5000")
             self._migrate_messages_table_for_card_support()
+            self._migrate_conversation_world_columns_before_schema()
             self._migrate_world_place_columns_before_schema()
             self._migrate_world_actor_columns_before_schema()
             self.conn.executescript(SCHEMA_SQL)
@@ -443,6 +467,52 @@ class ChatDatabase:
     def _table_columns(self, table: str) -> set[str]:
         rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {str(row["name"]) for row in rows}
+
+    def _migrate_conversation_world_columns_before_schema(self) -> None:
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'conversations'"
+        ).fetchone()
+        if exists is None:
+            return
+        columns = self._table_columns("conversations")
+        definitions = (
+            ("kind", "TEXT NOT NULL DEFAULT 'normal'"),
+            ("world_place_id", "TEXT"),
+            ("archived_at", "INTEGER"),
+            ("archive_reason", "TEXT"),
+        )
+        for column, definition in definitions:
+            if column not in columns:
+                self.conn.execute(
+                    f"ALTER TABLE conversations ADD COLUMN "
+                    f"{column} {definition}"
+                )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_kind_place "
+            "ON conversations(kind, world_place_id, archived_at)"
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS world_chat_memberships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id)
+                    ON DELETE CASCADE,
+                actor_type TEXT NOT NULL CHECK(
+                    actor_type IN ('user', 'bot')
+                ),
+                actor_id TEXT NOT NULL,
+                joined_at INTEGER NOT NULL,
+                left_at INTEGER
+            )
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS "
+            "idx_world_chat_memberships_conv_actor "
+            "ON world_chat_memberships("
+            "conversation_id, actor_type, actor_id, joined_at)"
+        )
 
     def _migrate_world_place_columns_before_schema(self) -> None:
         """Create/migrate place columns before SCHEMA_SQL builds indexes."""
@@ -715,6 +785,7 @@ class ChatDatabase:
         """Additive, backwards-compatible column migrations for old databases."""
 
         self._migrate_card_actions_table_for_shared_support()
+        self._migrate_conversation_world_columns_before_schema()
         self._migrate_world_place_columns_before_schema()
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS app_settings ("
@@ -1305,6 +1376,82 @@ class ChatDatabase:
             (conversation_id, member_type, member_id, role, joined_at),
         )
 
+    def get_world_chat_memberships(
+        self,
+        conv_id: str,
+        actor_type: str | None = None,
+        actor_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["conversation_id = ?"]
+        params: list[Any] = [conv_id]
+        if actor_type is not None:
+            clauses.append("actor_type = ?")
+            params.append(str(actor_type))
+        if actor_id is not None:
+            clauses.append("actor_id = ?")
+            params.append(str(actor_id))
+        with self._db_lock:
+            rows = self.conn.execute(
+                "SELECT * FROM world_chat_memberships WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY joined_at ASC, id ASC",
+                tuple(params),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_world_membership_intervals(
+        self,
+        conv_id: str,
+        actor_type: str,
+        actor_id: str,
+    ) -> list[tuple[int, int | None]]:
+        rows = self.get_world_chat_memberships(
+            conv_id, actor_type, actor_id
+        )
+        intervals: list[tuple[int, int | None]] = []
+        for row in rows:
+            try:
+                joined = int(row.get("joined_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            left_raw = row.get("left_at")
+            if left_raw is None:
+                intervals.append((joined, None))
+            else:
+                try:
+                    intervals.append((joined, int(left_raw)))
+                except (TypeError, ValueError):
+                    intervals.append((joined, None))
+        return intervals
+
+    @staticmethod
+    def _world_message_interval_sql(
+        *, viewer_type: str, viewer_id: str
+    ) -> tuple[str, list[Any]]:
+        sql = (
+            "EXISTS (SELECT 1 FROM world_chat_memberships wcm "
+            "WHERE wcm.conversation_id = messages.conversation_id "
+            "AND wcm.actor_type = ? AND wcm.actor_id = ? "
+            "AND wcm.joined_at <= messages.created_at "
+            "AND (wcm.left_at IS NULL OR "
+            "messages.created_at <= wcm.left_at))"
+        )
+        return sql, [str(viewer_type), str(viewer_id)]
+
+    def _world_visibility_clause(
+        self,
+        conv: dict[str, Any] | None,
+        viewer_type: str | None,
+        viewer_id: str | None,
+    ) -> tuple[str | None, list[Any]]:
+        if not conv or str(conv.get("kind") or "normal") != "world":
+            return None, []
+        if not viewer_type or not viewer_id:
+            return "1 = 0", []
+        return self._world_message_interval_sql(
+            viewer_type=viewer_type, viewer_id=viewer_id
+        )
+
     def get_direct_conversation(
         self, creator_id: str, target_type: str, target_id: str
     ) -> dict[str, Any] | None:
@@ -1421,6 +1568,7 @@ class ChatDatabase:
                 SELECT c.* FROM conversations c
                 JOIN conversation_members m ON m.conversation_id = c.id
                 WHERE m.member_type = 'user' AND m.member_id = ?
+                  AND c.archived_at IS NULL
                 ORDER BY c.updated_at DESC, c.id DESC
                 """,
                 (user_id,),
@@ -1436,11 +1584,19 @@ class ChatDatabase:
                 SELECT c.* FROM conversations c
                 JOIN conversation_members m ON m.conversation_id = c.id
                 WHERE m.member_type = 'bot' AND m.member_id = ?
+                  AND c.archived_at IS NULL
                 ORDER BY c.updated_at DESC, c.id DESC
                 """,
                 (bot_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def delete_conversation(self, conv_id: str) -> bool:
+        with self._db_lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM conversations WHERE id = ?", (conv_id,)
+            )
+        return bool(cur.rowcount)
 
     def get_bot_member_ids_ordered(self, conv_id: str) -> list[str]:
         with self._db_lock:
@@ -1804,10 +1960,19 @@ class ChatDatabase:
         limit: int = 50,
         q: str | None = None,
         message_type: str | None = None,
+        viewer_type: str | None = None,
+        viewer_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         limit = max(1, min(int(limit), 200))
+        conv = self.get_conversation(conv_id)
+        visibility_sql, visibility_params = self._world_visibility_clause(
+            conv, viewer_type, viewer_id
+        )
         where = ["conversation_id = ?"]
         params: list[Any] = [conv_id]
+        if visibility_sql is not None:
+            where.append(visibility_sql)
+            params.extend(visibility_params)
         search = q.strip() if q else ""
         if search:
             where.append("text LIKE ? ESCAPE '\\'")
@@ -1882,29 +2047,92 @@ class ChatDatabase:
             rows = rows[:limit]
             return [dict(r) for r in reversed(rows)], has_more
 
-    def get_latest_message(self, conv_id: str) -> dict[str, Any] | None:
+    def get_latest_message(
+        self,
+        conv_id: str,
+        viewer_type: str | None = None,
+        viewer_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        conv = self.get_conversation(conv_id)
+        visibility_sql, visibility_params = self._world_visibility_clause(
+            conv, viewer_type, viewer_id
+        )
+        where = "conversation_id = ?"
+        params: list[Any] = [conv_id]
+        if visibility_sql is not None:
+            where += f" AND {visibility_sql}"
+            params.extend(visibility_params)
         with self._db_lock:
             return self._row(
                 self.conn.execute(
-                    """
-                    SELECT * FROM messages WHERE conversation_id = ?
+                    f"""
+                    SELECT * FROM messages WHERE {where}
                     ORDER BY created_at DESC, id DESC LIMIT 1
                     """,
-                    (conv_id,),
+                    tuple(params),
                 ).fetchone()
             )
 
+    def is_message_visible_to_viewer(
+        self,
+        conv_id: str,
+        message_id: str,
+        viewer_type: str | None,
+        viewer_id: str | None,
+    ) -> bool:
+        conv = self.get_conversation(conv_id)
+        if not conv:
+            return False
+        if str(conv.get("kind") or "normal") != "world":
+            return True
+        if not viewer_type or not viewer_id:
+            return False
+        with self._db_lock:
+            row = self.conn.execute(
+                "SELECT created_at FROM messages "
+                "WHERE id = ? AND conversation_id = ?",
+                (message_id, conv_id),
+            ).fetchone()
+        if row is None:
+            return False
+        try:
+            created_at = int(row["created_at"])
+        except (TypeError, ValueError):
+            return False
+        for joined, left in self.get_world_membership_intervals(
+            conv_id, viewer_type, viewer_id
+        ):
+            if joined <= created_at and (
+                left is None or created_at <= left
+            ):
+                return True
+        return False
+
     def get_recent_bot_messages(
-        self, conv_id: str, limit: int = 4
+        self,
+        conv_id: str,
+        limit: int = 4,
+        viewer_type: str | None = None,
+        viewer_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        conv = self.get_conversation(conv_id)
+        visibility_sql, visibility_params = self._world_visibility_clause(
+            conv, viewer_type, viewer_id
+        )
+        where = "conversation_id = ? AND sender_type = 'bot'"
+        params: list[Any] = [conv_id]
+        if visibility_sql is not None:
+            where += f" AND {visibility_sql}"
+            params.extend(visibility_params)
+        params.append(max(1, int(limit)))
         with self._db_lock:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT * FROM messages
-                WHERE conversation_id = ? AND sender_type = 'bot'
+                WHERE {where}
                 ORDER BY created_at DESC, id DESC LIMIT ?
                 """,
-                (conv_id, max(1, int(limit))),
+                tuple(params),
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 

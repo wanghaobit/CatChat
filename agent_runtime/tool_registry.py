@@ -666,6 +666,12 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                 "on_behalf_of_user": _bool_prop(
                     "可选：是否替用户确认", False
                 ),
+                "arrived": _bool_prop(
+                    "可选：答应后马上出发但人还没到现场时填 arrived=false"
+                    "（先记在路上，不提前加入场景/建群）；已在现场或即刻"
+                    "成行才填 arrived=true（默认）",
+                    True,
+                ),
             },
             ["proposal_id", "decision"],
         ),
@@ -1391,6 +1397,7 @@ class ToolRegistry:
             decision=args.get("decision", ""),
             note=args.get("note", ""),
             on_behalf_of_user=bool(args.get("on_behalf_of_user", False)),
+            arrived=bool(args.get("arrived", True)),
             ctx=ctx,
         )
 

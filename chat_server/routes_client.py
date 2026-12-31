@@ -262,6 +262,27 @@ def _require_member(
     return membership
 
 
+def _reject_archived_world_chat(conv: Mapping[str, Any]) -> None:
+    if (
+        str(conv.get("kind") or "normal") == "world"
+        and conv.get("archived_at") is not None
+    ):
+        raise ApiError(
+            "WORLD_CHAT_ARCHIVED",
+            "现场临时群已归档，无法继续发送消息",
+            400,
+        )
+
+
+def _reject_world_chat_managed(conv: Mapping[str, Any]) -> None:
+    if str(conv.get("kind") or "normal") == "world":
+        raise ApiError(
+            "WORLD_CHAT_MANAGED_BY_ENGINE",
+            "现场临时群由世界状态引擎自动管理",
+            400,
+        )
+
+
 def _require_manager(
     db: ChatDatabase, conv_id: str, user: dict[str, Any]
 ) -> dict[str, Any]:
@@ -677,7 +698,10 @@ async def list_conversations(
     convs = db.list_conversations_for_user(user["id"])
     return {
         "conversations": [
-            conversation_view(db, hub, conv) for conv in convs
+            conversation_view(
+                db, hub, conv, viewer_type="user", viewer_id=user["id"]
+            )
+            for conv in convs
         ]
     }
 
@@ -747,6 +771,8 @@ async def update_conversation(
     db: ChatDatabase = Depends(get_db),
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
+    existing_conv = _get_conversation_or_404(db, conv_id)
+    _reject_world_chat_managed(existing_conv)
     _require_manager(db, conv_id, user)
     fields = payload.model_dump(exclude_unset=True)
     updates: dict[str, Any] = {}
@@ -795,6 +821,7 @@ async def add_conversation_members(
     hub: WebSocketHub = Depends(get_hub),
 ) -> dict[str, Any]:
     conv = _get_conversation_or_404(db, conv_id)
+    _reject_world_chat_managed(conv)
     _require_manager(db, conv_id, user)
     if conv["type"] != "group":
         raise validation_error("私聊不支持添加成员")
@@ -827,6 +854,7 @@ async def remove_conversation_member(
     if member_type not in {"user", "bot"}:
         raise validation_error("memberType 必须为 user 或 bot")
     conv_row = _get_conversation_or_404(db, conv_id)
+    _reject_world_chat_managed(conv_row)
     if conv_row["type"] != "group":
         raise validation_error("私聊不支持移除或退出成员")
     is_admin = user.get("role") == "admin"
@@ -842,6 +870,22 @@ async def remove_conversation_member(
     await broadcast_conversation_updated(db, hub, conv_id)
     conv = _get_conversation_or_404(db, conv_id)
     return {"conversation": conversation_view(db, hub, conv)}
+
+
+@router.delete("/api/conversations/{conv_id}")
+async def delete_conversation(
+    conv_id: str,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    conv = _get_conversation_or_404(db, conv_id)
+    _reject_world_chat_managed(conv)
+    _require_manager(db, conv_id, user)
+    deleted = await db.write_transaction(db.delete_conversation, conv_id)
+    if not deleted:
+        raise not_found("会话不存在")
+    return {"ok": True, "conversationId": conv_id}
 
 
 @router.get("/api/conversations/{conv_id}/settings")
@@ -916,6 +960,8 @@ async def list_messages(
         limit=limit,
         q=q,
         message_type=message_type,
+        viewer_type="user",
+        viewer_id=user["id"],
     )
     return {
         "messages": [
@@ -1062,6 +1108,7 @@ async def post_message(
     coord: Any = Depends(get_coord),
 ) -> dict[str, Any]:
     conv = _get_conversation_or_404(db, conv_id)
+    _reject_archived_world_chat(conv)
     _require_member(db, conv_id, user["id"])
     if payload.client_nonce:
         existing = db.get_message_by_nonce(
@@ -1448,6 +1495,24 @@ async def admin_update_runtime_global(
                     request, request.app.state.world
                 )
             else:
+                archived_chats = await db.write_transaction(
+                    request.app.state.world.world_chats.archive_all_world_chats,
+                    "disabled",
+                    now_ms=request.app.state.world._now(),
+                )
+                hub = request.app.state.hub
+                for archived in archived_chats:
+                    payload = {
+                        "type": "conversation.archived",
+                        "conversationId": archived["conversationId"],
+                        "reason": archived["reason"],
+                        "archivedAt": archived["archivedAt"],
+                    }
+                    users = archived.get("userIds") or []
+                    if users:
+                        await hub.broadcast_to_users(users, payload)
+                    for bot_id in archived.get("botIds") or []:
+                        await hub.send_to_bot(str(bot_id), payload)
                 await _broadcast_world_disabled(request)
     try:
         result = await bridge.update_global_config(data)

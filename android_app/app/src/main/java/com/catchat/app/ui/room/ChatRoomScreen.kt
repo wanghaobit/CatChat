@@ -41,8 +41,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -115,6 +117,8 @@ import com.catchat.app.ui.common.filterSlashCommands
 import com.catchat.app.ui.common.formatBotStatusLabel
 import com.catchat.app.ui.common.formatChatTime
 import com.catchat.app.ui.common.isOwnMessage
+import com.catchat.app.ui.common.isReadOnlyWorldMembersMode
+import com.catchat.app.ui.common.isWorldConversationKind
 import com.catchat.app.ui.common.languageTagFor
 import com.catchat.app.ui.common.localizePreviewToken
 import com.catchat.app.ui.common.localizeSlashCommands
@@ -126,13 +130,17 @@ import com.catchat.app.ui.common.parseMembers
 import com.catchat.app.ui.common.parseSingleAttachment
 import com.catchat.app.ui.common.resolveMentionedBotIds
 import com.catchat.app.ui.common.shouldOpenMentionPicker
+import com.catchat.app.ui.common.shouldExitArchivedWorldConversation
+import com.catchat.app.ui.common.shouldShowGroupManageButton
 import com.catchat.app.ui.common.shouldShowTimeDivider
 import com.catchat.app.ui.common.showToast
+import com.catchat.app.ui.common.worldChatArchiveMessageRes
 import com.catchat.app.ui.common.skillSlashCommands
 import com.catchat.app.ui.common.slashCommandFillText
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -199,6 +207,7 @@ fun ChatRoomScreen(
     val currentUserId = currentUser?.id
     val isAdmin = currentUser?.role == "admin"
     val isGroup = conversation?.type == "group"
+    val isWorldChat = isWorldConversationKind(conversation?.kind)
     val members = remember(conversation?.membersJson) {
         parseMembers(conversation?.membersJson ?: "[]")
     }
@@ -241,6 +250,10 @@ fun ChatRoomScreen(
         }
         !isGroup && botStatusLabel.isNotBlank() -> botStatusLabel
         !isGroup -> if (otherOnline) context.getString(R.string.chat_online) else context.getString(R.string.chat_offline)
+        isWorldChat && members.isNotEmpty() -> context.getString(
+            R.string.world_chat_subtitle_members,
+            members.size
+        )
         members.isNotEmpty() -> context.getString(R.string.chat_members_count, members.size)
         else -> ""
     }
@@ -254,6 +267,8 @@ fun ChatRoomScreen(
         mutableStateOf<String?>(null)
     }
     var selectedMessage by remember { mutableStateOf<MessageEntity?>(null) }
+    var showWorldMembersDialog by remember(conversationId) { mutableStateOf(false) }
+    var archiveHandled by remember(conversationId) { mutableStateOf(false) }
     var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var viewerMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var inputText by remember(conversationId) { mutableStateOf("") }
@@ -385,6 +400,39 @@ fun ChatRoomScreen(
             )
             if (commands.isNotEmpty()) {
                 slashCommands = commands
+            }
+        }
+    }
+
+    val latestOnBack by rememberUpdatedState(onBack)
+    val latestConversationKind by rememberUpdatedState(conversation?.kind)
+    val worldChatKnown = remember(conversationId) {
+        booleanArrayOf(isWorldChat)
+    }
+    if (isWorldChat) worldChatKnown[0] = true
+    LaunchedEffect(conversationId) {
+        container.chatRepository.archivedConversations.collect { event ->
+            val currentKind = if (worldChatKnown[0]) {
+                "world"
+            } else {
+                latestConversationKind
+            }
+            if (
+                !archiveHandled &&
+                shouldExitArchivedWorldConversation(
+                    currentConversationId = conversationId,
+                    archivedConversationId = event.conversationId,
+                    conversationKind = currentKind
+                )
+            ) {
+                archiveHandled = true
+                showToast(
+                    context,
+                    context.getString(
+                        worldChatArchiveMessageRes(event.reason)
+                    )
+                )
+                latestOnBack()
             }
         }
     }
@@ -763,15 +811,17 @@ fun ChatRoomScreen(
                 title = {
                     Row(
                         modifier = Modifier.then(
-                            if (canOpenDirectProfile) {
-                                Modifier.clickable {
+                            when {
+                                isWorldChat && isReadOnlyWorldMembersMode(conversation?.kind) -> {
+                                    Modifier.clickable { showWorldMembersDialog = true }
+                                }
+                                canOpenDirectProfile -> Modifier.clickable {
                                     onOpenProfile(
                                         directProfileType ?: "bot",
                                         directProfileId.orEmpty()
                                     )
                                 }
-                            } else {
-                                Modifier
+                                else -> Modifier
                             }
                         ),
                         verticalAlignment = Alignment.CenterVertically
@@ -788,13 +838,33 @@ fun ChatRoomScreen(
                             Spacer(Modifier.width(8.dp))
                         }
                         Column {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (isWorldChat) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.world_chat_badge),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(
+                                                horizontal = 6.dp,
+                                                vertical = 2.dp
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                             if (subtitle.isNotBlank()) {
                                 Text(
                                     text = subtitle,
@@ -828,7 +898,12 @@ fun ChatRoomScreen(
                             contentDescription = stringResource(R.string.chat_history)
                         )
                     }
-                    if (isGroup) {
+                    if (
+                        shouldShowGroupManageButton(
+                            conversationType = conversation?.type,
+                            conversationKind = conversation?.kind
+                        )
+                    ) {
                         IconButton(onClick = onOpenGroupManage) {
                             Icon(
                                 imageVector = Icons.Filled.Settings,
@@ -1088,6 +1163,63 @@ fun ChatRoomScreen(
                 }
             }
         }
+    }
+
+    if (showWorldMembersDialog) {
+        AlertDialog(
+            onDismissRequest = { showWorldMembersDialog = false },
+            title = { Text(stringResource(R.string.world_chat_members_title)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (members.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.world_chat_members_empty),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        members.forEach { member ->
+                            val liveBotProfile = botMap[member.profile.id]
+                            val liveUserProfile = userMap[member.profile.id]
+                            val memberName = member.profile.displayName
+                                .takeIf { it.isNotBlank() }
+                                ?: liveBotProfile?.displayName?.takeIf { it.isNotBlank() }
+                                ?: liveUserProfile?.displayName?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.chat_members)
+                            val memberAvatar = member.profile.avatarUrl
+                                ?: liveBotProfile?.avatarUrl
+                                ?: liveUserProfile?.avatarUrl
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                UserAvatar(
+                                    url = memberAvatar,
+                                    displayName = memberName,
+                                    size = 36.dp
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = memberName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showWorldMembersDialog = false }) {
+                    Text(stringResource(R.string.common_close))
+                }
+            }
+        )
     }
 
     if (showTargetBotPicker) {

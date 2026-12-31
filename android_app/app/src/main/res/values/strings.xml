@@ -615,4 +615,13 @@
     <string name="world_sheet_title">当前感知</string>
     <string name="world_sheet_empty">还没有感知到你的位置状态</string>
     <string name="world_sheet_leave">离开当前地点</string>
+    <string name="world_chat_badge">现场</string>
+    <string name="world_chat_subtitle_members">%1$d 人在场</string>
+    <string name="world_chat_members_title">在场成员</string>
+    <string name="world_chat_members_empty">暂无在场成员</string>
+    <string name="world_chat_archived_user_left">你已离开现场，临时群已归档</string>
+    <string name="world_chat_archived_ended">现场活动已结束，临时群已归档</string>
+    <string name="world_chat_archived_empty">现场已无同伴，临时群已归档</string>
+    <string name="world_chat_archived_disabled">共享世界状态已关闭，临时群已归档</string>
+    <string name="world_chat_archived_unknown">现场临时群已归档</string>
 </resources>

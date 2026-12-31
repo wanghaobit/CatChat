@@ -28,6 +28,7 @@ from .deps import (
     get_hub,
 )
 from .errors import (
+    ApiError,
     conflict,
     forbidden,
     not_a_member,
@@ -202,7 +203,10 @@ async def list_bot_conversations(
     convs = db.list_conversations_for_bot(bot["id"])
     return {
         "conversations": [
-            conversation_view(db, hub, conv) for conv in convs
+            conversation_view(
+                db, hub, conv, viewer_type="bot", viewer_id=bot["id"]
+            )
+            for conv in convs
         ]
     }
 
@@ -215,7 +219,9 @@ async def get_conversation_state(
     coord: Any = Depends(get_coord),
 ) -> dict[str, Any]:
     _require_bot_conversation(db, conv_id, bot["id"])
-    latest = db.get_latest_message(conv_id)
+    latest = db.get_latest_message(
+        conv_id, viewer_type="bot", viewer_id=bot["id"]
+    )
     return {
         "conversationId": conv_id,
         "latestMessageId": latest["id"] if latest is not None else None,
@@ -263,6 +269,18 @@ async def post_bot_message(
     hub: WebSocketHub = Depends(get_hub),
     coord: Any = Depends(get_coord),
 ) -> dict[str, Any]:
+    raw_conv = db.get_conversation(conv_id)
+    if raw_conv is None:
+        raise not_found("会话不存在")
+    if (
+        str(raw_conv.get("kind") or "normal") == "world"
+        and raw_conv.get("archived_at") is not None
+    ):
+        raise ApiError(
+            "WORLD_CHAT_ARCHIVED",
+            "现场临时群已归档，无法继续发送消息",
+            400,
+        )
     conv = _require_bot_conversation(db, conv_id, bot["id"])
     if payload.client_nonce:
         existing = db.get_message_by_nonce(

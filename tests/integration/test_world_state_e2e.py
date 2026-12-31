@@ -2543,66 +2543,97 @@ async def test_world_state_step_a2_stairs_lab_encounter_e2e(
                 for actor in view_lab["nearbyActors"]
             ), account_id
 
-        # Exactly one onsite bot receives greet_candidate and greets privately.
+        # User + onsite bots at an open local place auto-create one world
+        # temporary group; the single selected candidate greets there.
+        async def _active_world_convs() -> list[dict[str, Any]]:
+            resp = await http.get(
+                "/api/conversations", headers=user_headers
+            )
+            assert resp.status_code == 200, resp.text
+            return [
+                conv
+                for conv in resp.json().get("conversations", [])
+                if conv.get("kind") == "world"
+            ]
+
         await _wait_until(
-            lambda: any(
-                len(llms[account_id].calls)
-                > lab_baseline_calls[account_id]
-                for account_id in ("xiaohe", "nanzhi", "chengsha")
-            ),
+            lambda: _active_world_convs(),
             timeout=8.0,
-            label="single candidate greet",
+            label="lab world chat created",
         )
-        async def _private_greet_sent() -> bool:
-            for account_id in ("xiaohe", "nanzhi", "chengsha"):
-                for message in await _direct_messages(account_id):
-                    sender_type = str(
-                        message.get("senderType")
-                        or message.get("sender_type")
-                        or ""
-                    ).lower()
-                    if (
-                        sender_type == "bot"
-                        and "301实验室"
-                        in str(message.get("text") or "")
-                    ):
-                        return True
+        world_convs = await _active_world_convs()
+        assert len(world_convs) == 1
+        world_conv_id = str(world_convs[0]["id"])
+        assert world_convs[0]["title"] == "📍 301实验室"
+
+        async def _world_group_messages() -> list[dict[str, Any]]:
+            resp = await http.get(
+                f"/api/conversations/{world_conv_id}/messages",
+                headers=user_headers,
+            )
+            assert resp.status_code == 200, resp.text
+            return list(resp.json().get("messages") or [])
+
+        async def _world_greet_sent() -> bool:
+            for message in await _world_group_messages():
+                sender_type = str(
+                    message.get("senderType")
+                    or message.get("sender_type")
+                    or ""
+                ).lower()
+                if (
+                    sender_type == "bot"
+                    and "301实验室"
+                    in str(message.get("text") or "")
+                ):
+                    return True
             return False
 
         await _wait_until(
-            _private_greet_sent,
+            _world_greet_sent,
             timeout=8.0,
-            label="private greet sent",
+            label="world group greet sent",
+        )
+        chosen_messages = await _world_group_messages()
+        greet_messages = [
+            message
+            for message in chosen_messages
+            if str(message.get("senderType") or "").lower() == "bot"
+            and "301实验室" in str(message.get("text") or "")
+        ]
+        assert len(greet_messages) == 1
+        greet_sender = greet_messages[0].get("sender") or {}
+        chosen = next(
+            account_id
+            for account_id in ("xiaohe", "nanzhi", "chengsha")
+            if bots[account_id]["id"]
+            == (greet_sender.get("id") if isinstance(greet_sender, dict) else None)
         )
         arrived_deltas = {
             account_id: len(llms[account_id].calls)
             - lab_baseline_calls[account_id]
             for account_id in ("xiaohe", "nanzhi", "chengsha")
         }
-        candidates = [
-            account_id
-            for account_id, delta in arrived_deltas.items()
-            if delta > 0
-        ]
-        assert len(candidates) == 1, arrived_deltas
-        chosen = candidates[0]
-        assert arrived_deltas[chosen] == 1
-        for account_id in ("xiaohe", "nanzhi", "chengsha"):
-            if account_id != chosen:
-                assert arrived_deltas[account_id] == 0
+        assert arrived_deltas[chosen] == 1, arrived_deltas
         chosen_prompt = json.dumps(
             llms[chosen].calls[-1]["messages"], ensure_ascii=False
         )
         assert "碰见" in chosen_prompt
         assert "301实验室" in chosen_prompt
         assert "stay_silent" in chosen_prompt
-        # Greet landed in the chosen bot's direct chat, never in the group.
-        chosen_messages = await _direct_messages(chosen)
+        assert "现场临时群" in chosen_prompt
+        # Greet landed in the onsite world temporary group, never in the
+        # chosen bot's direct chat or an unrelated ordinary group.
         assert any(
             "301实验室" in str(message.get("text") or "")
             for message in chosen_messages
             if str(message.get("senderType") or "").lower() == "bot"
         )
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            for message in await _direct_messages(account_id):
+                assert "301实验室碰到你" not in str(
+                    message.get("text") or ""
+                )
         group_messages_resp = await http.get(
             f"/api/conversations/{group_id}/messages",
             headers=user_headers,

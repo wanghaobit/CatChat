@@ -1467,16 +1467,16 @@ class BotActor:
                 if lock is not None:
                     with lock:
                         rows = conn.execute(
-                            "SELECT ts, sender_type, role, visibility, "
-                            "meta_json FROM session_events "
+                            "SELECT ts, sender_type, sender_id, role, "
+                            "visibility, meta_json FROM session_events "
                             "WHERE channel_id = ? "
                             "ORDER BY ts DESC, seq DESC LIMIT 80",
                             (str(channel_id or ""),),
                         ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT ts, sender_type, role, visibility, "
-                        "meta_json FROM session_events "
+                        "SELECT ts, sender_type, sender_id, role, "
+                        "visibility, meta_json FROM session_events "
                         "WHERE channel_id = ? "
                         "ORDER BY ts DESC, seq DESC LIMIT 80",
                         (str(channel_id or ""),),
@@ -1537,19 +1537,105 @@ class BotActor:
                 return True
         return False
 
+    def _recent_chat_with_user_within(
+        self,
+        user_id: str,
+        now_ms: int,
+        window_ms: int = 10 * 60 * 1000,
+    ) -> bool:
+        target = str(user_id or "").strip()
+        if not target:
+            return False
+        cutoff = int(now_ms) - int(window_ms)
+        rows: list[Any] = []
+        conn = getattr(self.store, "_conn", None)
+        lock = getattr(self.store, "_lock", None)
+        if conn is None:
+            return False
+        try:
+            if lock is not None:
+                with lock:
+                    rows = conn.execute(
+                        "SELECT ts, sender_type, sender_id, channel_type, "
+                        "role, visibility, meta_json FROM session_events "
+                        "ORDER BY ts DESC, seq DESC LIMIT 120"
+                    ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT ts, sender_type, sender_id, channel_type, "
+                    "role, visibility, meta_json FROM session_events "
+                    "ORDER BY ts DESC, seq DESC LIMIT 120"
+                ).fetchall()
+        except Exception:  # noqa: BLE001
+            return False
+        direct_types = {
+            "catchat_direct",
+            "clawchat_dm",
+            "clawchat_direct",
+        }
+        for row in rows:
+            try:
+                ts = int(row["ts"] or 0)
+                sender = str(row["sender_type"] or "").lower()
+                channel_type = str(row["channel_type"] or "")
+                role = str(row["role"] or "").lower()
+                visibility = str(row["visibility"] or "")
+                raw_meta = row["meta_json"]
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if ts < cutoff:
+                continue
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, Mapping):
+                        meta = dict(parsed)
+                except (TypeError, ValueError):
+                    meta = {}
+            if (
+                meta.get("world_encounter_greet")
+                or meta.get("trigger") == "world.encounter.greet"
+                or visibility == "internal_tool"
+            ):
+                continue
+            if sender in {"system", ""}:
+                continue
+            if role not in {"user", "assistant"}:
+                continue
+            if (
+                channel_type in direct_types
+                and sender in {"user", "self", "bot"}
+            ):
+                return True
+        return False
+
     def _world_encounter_skip_reason(
         self,
         channel_type: str,
         channel_id: str,
         latest_meta: Mapping[str, Any],
     ) -> str | None:
-        del latest_meta
-        if not is_direct_channel(channel_type):
+        world_conv_id = str(
+            latest_meta.get("world_conversation_id")
+            or latest_meta.get("worldConversationId")
+            or ""
+        ).strip()
+        if not is_direct_channel(channel_type) and not (
+            channel_type == CHANNEL_GROUP and world_conv_id
+        ):
             return "non_direct_channel"
         now_ms = _now_ms()
         if self._world_encounter_quiet_now(now_ms):
             return "quiet_hours"
         if self._recent_direct_chat_within(channel_id, now_ms):
+            return "recent_chat"
+        user_id = str(
+            latest_meta.get("user_id")
+            or latest_meta.get("userId")
+            or ""
+        ).strip()
+        if user_id and self._recent_chat_with_user_within(user_id, now_ms):
             return "recent_chat"
         return None
 
@@ -2224,11 +2310,39 @@ class BotActor:
                 or latest_meta.get("placeName")
                 or "附近"
             ).strip() or "附近"
+            world_conv_id = str(
+                latest_meta.get("world_conversation_id")
+                or latest_meta.get("worldConversationId")
+                or ""
+            ).strip()
+            if world_conv_id or channel_type in {
+                CHANNEL_GROUP,
+                "catchat_group",
+                "clawchat_group",
+            }:
+                rendered += (
+                    f"\n[同地偶遇] 你刚好在「{place_name}」碰见了用户，"
+                    "可以自然顺嘴在现场临时群里打声招呼，如果正在忙或"
+                    "没必要也可以调用 stay_silent(reason) 不打扰。这是"
+                    "偶遇机会，不是对方发来的消息；不要假装对方先开口，"
+                    "也不要发到无关普通群聊。"
+                )
+            else:
+                rendered += (
+                    f"\n[同地偶遇] 你刚好在「{place_name}」碰见了用户，"
+                    "可以自然顺嘴在私聊打声招呼，如果正在忙或没必要也可以"
+                    "调用 stay_silent(reason) 不打扰。这是偶遇机会，不是对方"
+                    "发来的私聊消息；不要假装对方先开口，也不要发到无关群聊。"
+                )
+        conversation_kind = str(
+            latest_meta.get("conversation_kind")
+            or latest_meta.get("conversationKind")
+            or ""
+        ).strip().lower()
+        if conversation_kind == "world":
             rendered += (
-                f"\n[同地偶遇] 你刚好在「{place_name}」碰见了用户，"
-                "可以自然顺嘴在私聊打声招呼，如果正在忙或没必要也可以"
-                "调用 stay_silent(reason) 不打扰。这是偶遇机会，不是对方"
-                "发来的私聊消息；不要假装对方先开口，也不要发到无关群聊。"
+                "\n[现场临时群] 当前会话是由面对面同处自动拉起的现场"
+                "临时群，只用于眼前现场的自然交流，不要当作普通群聊。"
             )
         reminder_meta = next(
             (meta for meta in directive_metas if _is_reminder_meta(meta)),

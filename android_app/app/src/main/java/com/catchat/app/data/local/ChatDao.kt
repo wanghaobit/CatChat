@@ -18,15 +18,37 @@ const val MIN_MESSAGE_CURSOR_SQL =
         "AND sendStatus = 'SENT' AND serverId IS NOT NULL " +
         "ORDER BY createdAt ASC, serverId ASC LIMIT 1"
 
+const val CONVERSATION_ORDER_BY_SQL =
+    "CASE WHEN kind = 'world' THEN 0 ELSE 1 END ASC, " +
+        "isPinned DESC, " +
+        "MAX(COALESCE(lastMessageAt, 0), draftUpdatedAt, updatedAt) DESC"
+
+const val OBSERVE_CONVERSATIONS_SQL =
+    "SELECT * FROM conversations ORDER BY $CONVERSATION_ORDER_BY_SQL"
+
+const val LOCAL_WORLD_CONVERSATION_IDS_SQL =
+    "SELECT id FROM conversations WHERE kind = 'world'"
+
+const val DELETE_ARCHIVED_WORLD_CONVERSATIONS_SQL =
+    "DELETE FROM conversations WHERE kind = 'world' AND archivedAt IS NOT NULL"
+
 @Dao
 interface ChatDao {
+    companion object {
+        const val CONVERSATION_ORDER_BY_SQL =
+            com.catchat.app.data.local.CONVERSATION_ORDER_BY_SQL
+        const val OBSERVE_CONVERSATIONS_SQL =
+            com.catchat.app.data.local.OBSERVE_CONVERSATIONS_SQL
+        const val LOCAL_WORLD_CONVERSATION_IDS_SQL =
+            com.catchat.app.data.local.LOCAL_WORLD_CONVERSATION_IDS_SQL
+        const val DELETE_ARCHIVED_WORLD_CONVERSATIONS_SQL =
+            com.catchat.app.data.local.DELETE_ARCHIVED_WORLD_CONVERSATIONS_SQL
+    }
+
     // ------------------------------------------------------------------
     // Conversations
     // ------------------------------------------------------------------
-    @Query(
-        "SELECT * FROM conversations ORDER BY isPinned DESC, " +
-            "MAX(COALESCE(lastMessageAt, 0), draftUpdatedAt, updatedAt) DESC"
-    )
+    @Query(OBSERVE_CONVERSATIONS_SQL)
     fun observeConversations(): Flow<List<ConversationEntity>>
 
     @Query("SELECT * FROM conversations WHERE id = :conversationId LIMIT 1")
@@ -67,6 +89,15 @@ interface ChatDao {
 
     @Query("DELETE FROM conversations WHERE id = :conversationId")
     suspend fun deleteConversation(conversationId: String)
+
+    @Query(LOCAL_WORLD_CONVERSATION_IDS_SQL)
+    suspend fun getWorldConversationIds(): List<String>
+
+    @Query("DELETE FROM conversations WHERE id = :conversationId AND kind = 'world'")
+    suspend fun deleteWorldConversation(conversationId: String)
+
+    @Query(DELETE_ARCHIVED_WORLD_CONVERSATIONS_SQL)
+    suspend fun deleteArchivedWorldConversations(): Int
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesForConversation(conversationId: String)

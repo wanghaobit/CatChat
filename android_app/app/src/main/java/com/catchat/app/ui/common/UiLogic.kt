@@ -524,6 +524,39 @@ fun otherDirectMember(
         ?: others.firstOrNull()
 }
 
+const val WORLD_CONVERSATION_KIND = "world"
+
+fun isWorldConversationKind(kind: String?): Boolean =
+    kind?.trim()?.lowercase() == WORLD_CONVERSATION_KIND
+
+fun isWorldConversation(conversation: ConversationEntity?): Boolean =
+    conversation != null && isWorldConversationKind(conversation.kind)
+
+fun shouldShowGroupManageButton(
+    conversationType: String?,
+    conversationKind: String?
+): Boolean = conversationType == "group" && !isWorldConversationKind(conversationKind)
+
+fun isReadOnlyWorldMembersMode(kind: String?): Boolean =
+    isWorldConversationKind(kind)
+
+fun shouldExitArchivedWorldConversation(
+    currentConversationId: String,
+    archivedConversationId: String,
+    conversationKind: String?
+): Boolean =
+    currentConversationId == archivedConversationId &&
+        isWorldConversationKind(conversationKind)
+
+fun worldChatArchiveMessageRes(reason: String?): Int =
+    when (reason?.trim()?.lowercase()) {
+        "user_left" -> R.string.world_chat_archived_user_left
+        "ended" -> R.string.world_chat_archived_ended
+        "empty" -> R.string.world_chat_archived_empty
+        "disabled" -> R.string.world_chat_archived_disabled
+        else -> R.string.world_chat_archived_unknown
+    }
+
 fun conversationTitle(
     conversation: ConversationEntity,
     currentUserId: String?

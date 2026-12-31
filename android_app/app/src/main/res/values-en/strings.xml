@@ -615,4 +615,13 @@
     <string name="world_sheet_title">Current sensing</string>
     <string name="world_sheet_empty">No location is being sensed yet</string>
     <string name="world_sheet_leave">Leave current location</string>
+    <string name="world_chat_badge">Onsite</string>
+    <string name="world_chat_subtitle_members">%1$d here</string>
+    <string name="world_chat_members_title">People here</string>
+    <string name="world_chat_members_empty">No one else is here</string>
+    <string name="world_chat_archived_user_left">You left the place, so this onsite chat was archived</string>
+    <string name="world_chat_archived_ended">The onsite activity ended, so this chat was archived</string>
+    <string name="world_chat_archived_empty">No companions remain here, so this onsite chat was archived</string>
+    <string name="world_chat_archived_disabled">Shared world state was disabled, so this onsite chat was archived</string>
+    <string name="world_chat_archived_unknown">This onsite chat was archived</string>
 </resources>

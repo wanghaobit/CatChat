@@ -203,7 +203,12 @@ class ChannelAdapter(ABC):
         raise NotImplementedError
 
     async def respond_proposal(
-        self, proposal_id: Any = None, decision: Any = None, **kwargs: Any
+        self,
+        proposal_id: Any = None,
+        decision: Any = None,
+        *,
+        arrived: bool = True,
+        **kwargs: Any,
     ) -> Any:
         raise NotImplementedError
 

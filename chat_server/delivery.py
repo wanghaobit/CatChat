@@ -36,6 +36,23 @@ async def broadcast_message_created(
     message_row: dict[str, Any],
 ) -> None:
     user_ids, _ = conversation_member_ids(db, conv_id)
+    conv = db.get_conversation(conv_id)
+    if conv is not None and str(conv.get("kind") or "normal") == "world":
+        for uid in user_ids:
+            await hub.send_to_user(
+                uid,
+                {
+                    "type": "message.created",
+                    "message": message_view(
+                        db,
+                        hub,
+                        message_row,
+                        viewer_type="user",
+                        viewer_id=uid,
+                    ),
+                },
+            )
+        return
     payload = {
         "type": "message.created",
         "message": message_view(db, hub, message_row),
@@ -62,8 +79,6 @@ async def notify_message_inbound(
     ]
     if not recipients:
         return
-    message_payload = message_view(db, hub, message_row)
-    conversation_payload = conversation_view(db, hub, conv)
     settings = db.get_settings(conv["id"])
     autonomy_enabled = bool(settings["autonomy_enabled"])
     bots_since = coord.get_bots_since_last_user(conv["id"])
@@ -71,6 +86,20 @@ async def notify_message_inbound(
     for bot_id in recipients:
         speakers = coord.get_in_flight_speakers(
             conv["id"], exclude_bot_id=bot_id
+        )
+        message_payload = message_view(
+            db,
+            hub,
+            message_row,
+            viewer_type="bot",
+            viewer_id=bot_id,
+        )
+        conversation_payload = conversation_view(
+            db,
+            hub,
+            conv,
+            viewer_type="bot",
+            viewer_id=bot_id,
         )
         frame = {
             "type": "message.inbound",
@@ -121,6 +150,36 @@ async def broadcast_conversation_updated(
     if conv is None:
         return
     user_ids, bot_ids = conversation_member_ids(db, conv_id)
+    if str(conv.get("kind") or "normal") == "world":
+        for uid in user_ids:
+            await hub.send_to_user(
+                uid,
+                {
+                    "type": "conversation.updated",
+                    "conversation": conversation_view(
+                        db,
+                        hub,
+                        conv,
+                        viewer_type="user",
+                        viewer_id=uid,
+                    ),
+                },
+            )
+        for bot_id in bot_ids:
+            await hub.send_to_bot(
+                bot_id,
+                {
+                    "type": "conversation.updated",
+                    "conversation": conversation_view(
+                        db,
+                        hub,
+                        conv,
+                        viewer_type="bot",
+                        viewer_id=bot_id,
+                    ),
+                },
+            )
+        return
     payload = {
         "type": "conversation.updated",
         "conversation": conversation_view(db, hub, conv),

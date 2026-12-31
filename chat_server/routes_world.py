@@ -286,6 +286,7 @@ async def world_respond_proposal(
         on_behalf_of_user=payload.on_behalf_of_user,
         user_id=payload.user_id,
         timezone=payload.timezone,
+        arrived=payload.arrived,
     )
     if isinstance(result, Mapping):
         await _dispatch_events(

@@ -475,6 +475,8 @@ class CatChatAdapter(ChannelAdapter):
         self._conversation_types: dict[str, str] = {}
         self._conversation_labels: dict[str, str] = {}
         self._conversation_members: dict[str, list[dict[str, Any]]] = {}
+        self._conversation_kinds: dict[str, str] = {}
+        self._archived_world_chats: set[str] = set()
         self._world_view_cache: dict[str, Any] | None = None
         self._world_view_cache_timezone: str | None = None
         self.world_view: dict[str, Any] | None = None
@@ -789,6 +791,13 @@ class CatChatAdapter(ChannelAdapter):
                 await self._handle_feed_reply_created(frame)
             elif frame_type == "bot.updated":
                 await self._handle_bot_updated(frame)
+            elif frame_type in {
+                "conversation.created",
+                "conversation.updated",
+            }:
+                await self._handle_conversation_updated(frame)
+            elif frame_type == "conversation.archived":
+                self._handle_conversation_archived_frame(frame)
             elif frame_type in {
                 "world.proposal.received",
                 "world.scene.updated",
@@ -1243,14 +1252,108 @@ class CatChatAdapter(ChannelAdapter):
         )
         self._conversation_types[conv_id] = channel_type
         self._conversation_labels[conv_id] = label
+        self._conversation_kinds[conv_id] = str(
+            conv.get("kind") or "normal"
+        )
         if member_list:
             self._conversation_members[conv_id] = member_list
         return {
             "id": conv_id,
             "type": channel_type,
             "label": label,
+            "kind": self._conversation_kinds[conv_id],
             "members": member_list,
         }
+
+    def _clear_conversation_cache(self, conv_id: str) -> None:
+        key = str(conv_id or "").strip()
+        if not key:
+            return
+        self._conversation_types.pop(key, None)
+        self._conversation_labels.pop(key, None)
+        self._conversation_members.pop(key, None)
+        self._conversation_kinds.pop(key, None)
+        self._archived_world_chats.add(key)
+
+    def _register_conversation_metadata(
+        self, conv: Mapping[str, Any]
+    ) -> None:
+        conv_id = str(conv.get("id") or "").strip()
+        if not conv_id:
+            return
+        raw_type = str(conv.get("type") or "group").strip().lower()
+        channel_type = (
+            CHANNEL_DIRECT if raw_type in {"direct", "dm"} else CHANNEL_GROUP
+        )
+        self._conversation_types[conv_id] = channel_type
+        self._conversation_labels[conv_id] = self._conversation_label(
+            conv, channel_type, self.server_bot_id
+        )
+        self._conversation_kinds[conv_id] = str(
+            conv.get("kind") or "normal"
+        )
+        raw_members = conv.get("members")
+        if isinstance(raw_members, list):
+            self._conversation_members[conv_id] = [
+                dict(member)
+                for member in raw_members
+                if isinstance(member, Mapping)
+            ]
+        self._archived_world_chats.discard(conv_id)
+
+    async def _refresh_conversation_cache(self, conv_id: str) -> None:
+        target = str(conv_id or "").strip()
+        if not target:
+            return
+        try:
+            conversations = await self.get_conversations()
+        except Exception:  # noqa: BLE001 - cache refresh is best effort
+            conversations = []
+        for conv in conversations:
+            if isinstance(conv, Mapping) and str(conv.get("id") or "") == target:
+                self._register_conversation_metadata(conv)
+                return
+        self._conversation_types.setdefault(target, CHANNEL_GROUP)
+        self._conversation_labels.setdefault(target, f"现场临时群 {target}")
+        self._conversation_kinds.setdefault(target, "world")
+
+    async def _handle_conversation_updated(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        conv = frame.get("conversation")
+        if not isinstance(conv, Mapping):
+            return
+        conv_id = str(conv.get("id") or "").strip()
+        if not conv_id:
+            return
+        kind = str(conv.get("kind") or "normal")
+        if kind == "world" and conv.get("archivedAt") is not None:
+            self._clear_conversation_cache(conv_id)
+            return
+        self._register_conversation_metadata(conv)
+
+    def _handle_conversation_archived_frame(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        conv_id = str(
+            frame.get("conversationId")
+            or frame.get("conversation_id")
+            or ""
+        ).strip()
+        if not conv_id:
+            return
+        self._clear_conversation_cache(conv_id)
+        self._audit(
+            "conversation_archived",
+            {
+                "conversation_id": conv_id,
+                "reason": frame.get("reason"),
+                "archived_at": frame.get("archivedAt")
+                or frame.get("archived_at"),
+            },
+            channel_type=CHANNEL_GROUP,
+            channel_id=conv_id,
+        )
 
     async def _resolve_direct_conversation_for_user(
         self, user_id: str
@@ -1387,22 +1490,36 @@ class CatChatAdapter(ChannelAdapter):
                 {"reason": "missing_user_id", "place_name": place_name},
             )
             return
-        direct = await self._resolve_direct_conversation_for_user(user_id)
-        if direct is None:
-            self._audit(
-                "world_encounter_skipped",
-                {
-                    "reason": "no_direct_conversation",
-                    "place_name": place_name,
-                    "user_id": user_id,
-                },
+        world_conv_id = str(
+            frame.get("worldConversationId")
+            or frame.get("world_conversation_id")
+            or ""
+        ).strip()
+        if world_conv_id:
+            await self._refresh_conversation_cache(world_conv_id)
+            channel_id = world_conv_id
+            channel_type = CHANNEL_GROUP
+            channel_label = str(
+                self._conversation_labels.get(world_conv_id)
+                or f"现场临时群「{place_name}」"
             )
-            return
-        channel_id = str(direct.get("id") or "")
-        channel_type = str(direct.get("type") or CHANNEL_DIRECT)
-        channel_label = str(
-            direct.get("label") or f"私聊「{trigger_name}」"
-        )
+        else:
+            direct = await self._resolve_direct_conversation_for_user(user_id)
+            if direct is None:
+                self._audit(
+                    "world_encounter_skipped",
+                    {
+                        "reason": "no_direct_conversation",
+                        "place_name": place_name,
+                        "user_id": user_id,
+                    },
+                )
+                return
+            channel_id = str(direct.get("id") or "")
+            channel_type = str(direct.get("type") or CHANNEL_DIRECT)
+            channel_label = str(
+                direct.get("label") or f"私聊「{trigger_name}」"
+            )
         quiet, now_ms = self._world_encounter_quiet_now()
         if quiet:
             self._audit(
@@ -1444,6 +1561,9 @@ class CatChatAdapter(ChannelAdapter):
                 "userId": user_id,
                 "trigger_actor": trigger_actor,
                 "triggerActor": trigger_actor,
+                "world_conversation_id": world_conv_id or None,
+                "worldConversationId": world_conv_id or None,
+                "conversation_kind": "world" if world_conv_id else None,
                 "event_type": "world.encounter.greet",
                 "is_mandatory_reply": False,
             },
@@ -1606,6 +1726,13 @@ class CatChatAdapter(ChannelAdapter):
         )
         self._conversation_types[conv_id] = channel_type
         self._conversation_labels[conv_id] = channel_label
+        conversation_kind = str(
+            conversation.get("kind")
+            or frame.get("conversationKind")
+            or frame.get("conversation_kind")
+            or "normal"
+        )
+        self._conversation_kinds[conv_id] = conversation_kind
         raw_members = conversation.get("members")
         if conv_id and isinstance(raw_members, list):
             self._conversation_members[conv_id] = [
@@ -1623,6 +1750,9 @@ class CatChatAdapter(ChannelAdapter):
         meta: dict[str, Any] = {
             "conversation_id": conv_id,
             "conversation_type": conv_type_raw,
+            "conversation_kind": conversation_kind,
+            "world_place_id": conversation.get("worldPlaceId")
+            or conversation.get("world_place_id"),
             "conversation_title": conversation.get("title"),
             "autonomyEnabled": group_context.get("autonomyEnabled", True),
             "bots_since_last_user": group_context.get("botsSinceLastUser", 0),
@@ -2000,6 +2130,15 @@ class CatChatAdapter(ChannelAdapter):
                 "message": message if isinstance(message, Mapping) else {},
             }
         except AdapterError as exc:
+            if exc.code == "WORLD_CHAT_ARCHIVED":
+                self._clear_conversation_cache(channel_id)
+                return {
+                    "ok": False,
+                    "error": "world_chat_archived",
+                    "message": "现场临时群已归档，无法继续发送消息",
+                    "status": exc.status_code,
+                    "conversationId": channel_id,
+                }
             if exc.code != "EMERGENCY_BREAKER":
                 self._audit(
                     "error",
@@ -2096,6 +2235,15 @@ class CatChatAdapter(ChannelAdapter):
                 "client_nonce": nonce,
             }
         except AdapterError as exc:
+            if exc.code == "WORLD_CHAT_ARCHIVED":
+                self._clear_conversation_cache(channel_id)
+                return {
+                    "ok": False,
+                    "error": "world_chat_archived",
+                    "message": "现场临时群已归档，无法继续发送消息",
+                    "status": exc.status_code,
+                    "conversationId": channel_id,
+                }
             if exc.code != "EMERGENCY_BREAKER":
                 self._audit(
                     "error",
@@ -2252,6 +2400,15 @@ class CatChatAdapter(ChannelAdapter):
                 "message": message if isinstance(message, Mapping) else {},
             }
         except AdapterError as exc:
+            if exc.code == "WORLD_CHAT_ARCHIVED":
+                self._clear_conversation_cache(channel_id)
+                return {
+                    "ok": False,
+                    "error": "world_chat_archived",
+                    "message": "现场临时群已归档，无法继续发送消息",
+                    "status": exc.status_code,
+                    "conversationId": channel_id,
+                }
             if exc.code != "EMERGENCY_BREAKER":
                 self._audit(
                     "error",
@@ -2335,6 +2492,9 @@ class CatChatAdapter(ChannelAdapter):
                         conv,
                         self._conversation_types[conv_id],
                         self.server_bot_id,
+                    )
+                    self._conversation_kinds[conv_id] = str(
+                        conv.get("kind") or "normal"
                     )
                     members = conv.get("members")
                     if isinstance(members, list):
@@ -2531,8 +2691,12 @@ class CatChatAdapter(ChannelAdapter):
         self,
         proposal_id: Any = None,
         decision: Any = None,
+        *,
+        arrived: bool | None = None,
         **kwargs: Any,
     ) -> Any:
+        if arrived is not None:
+            kwargs["arrived"] = bool(arrived)
         fields: dict[str, Any] = {}
         if isinstance(proposal_id, Mapping):
             fields.update(proposal_id)

@@ -48,6 +48,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -90,6 +91,7 @@ import com.catchat.app.ui.common.localizePreviewToken
 import com.catchat.app.ui.common.formatRelativeTime
 import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.common.friendKey
+import com.catchat.app.ui.common.isWorldConversationKind
 import com.catchat.app.ui.common.otherDirectMember
 import com.catchat.app.ui.common.parseMembers
 import com.catchat.app.ui.common.showToast
@@ -493,28 +495,31 @@ fun ChatsScreen(
         val displayTitle = remember(conversation.id, conversation.membersJson, currentUserId) {
             conversationTitle(conversation, currentUserId)
         }
+        val isWorldChat = isWorldConversationKind(conversation.kind)
         AlertDialog(
             onDismissRequest = { menuConversation = null },
             title = { Text(displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             text = {
                 Column {
-                    TextButton(
-                        onClick = {
-                            val target = conversation
-                            menuConversation = null
-                            scope.launch {
-                                container.chatRepository.setConversationPinned(
-                                    target.id,
-                                    !target.isPinned
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = if (conversation.isPinned) context.getString(R.string.chats_unpin) else context.getString(R.string.chats_pin),
+                    if (!isWorldChat) {
+                        TextButton(
+                            onClick = {
+                                val target = conversation
+                                menuConversation = null
+                                scope.launch {
+                                    container.chatRepository.setConversationPinned(
+                                        target.id,
+                                        !target.isPinned
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth()
-                        )
+                        ) {
+                            Text(
+                                text = if (conversation.isPinned) context.getString(R.string.chats_unpin) else context.getString(R.string.chats_pin),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                     TextButton(
                         onClick = {
@@ -551,6 +556,7 @@ private fun ConversationListItem(
 ) {
     val context = LocalContext.current
     val isGroup = conversation.type == "group"
+    val isWorldChat = isWorldConversationKind(conversation.kind)
     val members = remember(conversation.membersJson) {
         parseMembers(conversation.membersJson)
     }
@@ -581,7 +587,7 @@ private fun ConversationListItem(
     }
     val languageTag = languageTagFor(context)
     val hasDraft = conversation.draftText.isNotBlank()
-    val preview = when {
+    val basePreview = when {
         hasDraft -> {
             val draftPrefix = localizePreviewToken("[草稿]", languageTag)
             "$draftPrefix ${conversation.draftText}"
@@ -590,6 +596,19 @@ private fun ConversationListItem(
             ?.takeIf { it.isNotBlank() }
             ?.let { localizePreviewToken(it, languageTag) }
             ?: context.getString(R.string.chats_no_messages)
+    }
+    val preview = if (isWorldChat && !hasDraft) {
+        val membersLabel = context.getString(
+            R.string.world_chat_subtitle_members,
+            members.size
+        )
+        if (basePreview == context.getString(R.string.chats_no_messages)) {
+            membersLabel
+        } else {
+            "$membersLabel · $basePreview"
+        }
+    } else {
+        basePreview
     }
     val timeText = formatRelativeTime(
         maxOf(
@@ -603,10 +622,10 @@ private fun ConversationListItem(
         modifier = Modifier
             .fillMaxWidth()
             .background(
-                if (conversation.isPinned) {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
-                } else {
-                    MaterialTheme.colorScheme.surface
+                when {
+                    isWorldChat -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+                    conversation.isPinned -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                    else -> MaterialTheme.colorScheme.surface
                 }
             )
     ) {
@@ -651,6 +670,23 @@ private fun ConversationListItem(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (isWorldChat) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = stringResource(R.string.world_chat_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(
+                                    horizontal = 6.dp,
+                                    vertical = 2.dp
+                                )
+                            )
+                        }
+                    }
                     if (timeText.isNotBlank()) {
                         Spacer(Modifier.width(8.dp))
                         Text(

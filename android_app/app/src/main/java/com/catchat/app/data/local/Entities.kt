@@ -18,7 +18,10 @@ data class ConversationEntity(
     val settingsJson: String = "{}",
     val updatedAt: Long = 0L,
     val draftText: String = "",
-    val draftUpdatedAt: Long = 0L
+    val draftUpdatedAt: Long = 0L,
+    val kind: String = "normal",
+    val worldPlaceId: String? = null,
+    val archivedAt: Long? = null
 )
 
 @Entity(

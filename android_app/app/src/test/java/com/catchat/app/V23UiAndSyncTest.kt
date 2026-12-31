@@ -53,7 +53,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-private class V23FakeSessionStore : SessionStore {
+internal class V23FakeSessionStore : SessionStore {
     override var serverUrl: String = "http://localhost:1"
     override var accessToken: String? = "token-v23"
     override var currentUserJson: String? = null
@@ -90,7 +90,7 @@ private class V23FakeSessionStore : SessionStore {
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
 }
 
-private class InMemoryChatDao : ChatDao {
+internal class InMemoryChatDao : ChatDao {
     private val conversations = linkedMapOf<String, ConversationEntity>()
     private val messages = linkedMapOf<String, MessageEntity>()
     private val bots = linkedMapOf<String, BotEntity>()
@@ -212,6 +212,28 @@ private class InMemoryChatDao : ChatDao {
     override suspend fun deleteConversation(conversationId: String) {
         conversations.remove(conversationId)
         emitConversations()
+    }
+
+    override suspend fun getWorldConversationIds(): List<String> =
+        conversations.values
+            .filter { it.kind == "world" }
+            .map { it.id }
+
+    override suspend fun deleteWorldConversation(conversationId: String) {
+        val existing = conversations[conversationId]
+        if (existing != null && existing.kind == "world") {
+            conversations.remove(conversationId)
+            emitConversations()
+        }
+    }
+
+    override suspend fun deleteArchivedWorldConversations(): Int {
+        val targets = conversations.values
+            .filter { it.kind == "world" && it.archivedAt != null }
+            .map { it.id }
+        targets.forEach { conversations.remove(it) }
+        if (targets.isNotEmpty()) emitConversations()
+        return targets.size
     }
 
     override suspend fun deleteMessagesForConversation(conversationId: String) {

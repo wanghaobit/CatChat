@@ -516,6 +516,7 @@ class WorldProposalRespondRequest(CamelModel):
     on_behalf_of_user: bool = False
     user_id: str | None = None
     timezone: str | None = None
+    arrived: bool = True
 
 
 class WorldUserNoteRequest(CamelModel):

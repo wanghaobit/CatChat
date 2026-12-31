@@ -65,6 +65,16 @@ fun localizedApiErrorMessage(
             AppLanguage.ZH_TW -> "無法確定目標，請更具體指定"
             AppLanguage.EN -> "Ambiguous target, please be more specific"
         }
+        "WORLD_CHAT_ARCHIVED" -> when (lang) {
+            AppLanguage.ZH_CN -> "现场临时群已归档，无法继续发送消息"
+            AppLanguage.ZH_TW -> "現場臨時群已封存，無法繼續傳送訊息"
+            AppLanguage.EN -> "This onsite chat has been archived and can no longer receive messages"
+        }
+        "WORLD_CHAT_MANAGED_BY_ENGINE" -> when (lang) {
+            AppLanguage.ZH_CN -> "现场临时群由世界状态自动管理"
+            AppLanguage.ZH_TW -> "現場臨時群由世界狀態自動管理"
+            AppLanguage.EN -> "Onsite chats are managed automatically by world state"
+        }
         else -> null
     }
     if (mapped != null) return mapped

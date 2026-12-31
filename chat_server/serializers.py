@@ -138,6 +138,38 @@ def message_view(
         if upload_row is not None:
             upload = attachment_view(upload_row)
     mentioned = db.parse_mentioned_bot_ids(row)
+    reply_to_id = row.get("reply_to_id")
+    reply_preview = None
+    if reply_to_id:
+        reply_target = db.get_message(str(reply_to_id))
+        visible_reply = (
+            reply_target is not None
+            and reply_target.get("conversation_id")
+            == row.get("conversation_id")
+        )
+        if visible_reply and reply_target is not None:
+            try:
+                visible_reply = db.is_message_visible_to_viewer(
+                    str(row["conversation_id"]),
+                    str(reply_target["id"]),
+                    viewer_type,
+                    viewer_id,
+                )
+            except Exception:  # noqa: BLE001 - conservative visibility
+                visible_reply = False
+        if visible_reply and reply_target is not None:
+            reply_deleted = reply_target.get("deleted_at") is not None
+            reply_preview = {
+                "id": reply_target["id"],
+                "senderType": reply_target["sender_type"],
+                "senderId": reply_target["sender_id"],
+                "text": None
+                if reply_deleted
+                else reply_target.get("text"),
+                "deleted": reply_deleted,
+            }
+        else:
+            reply_to_id = None
     view: dict[str, Any] = {
         "id": row["id"],
         "conversationId": row["conversation_id"],
@@ -146,7 +178,8 @@ def message_view(
         "type": row["message_type"],
         "text": None if deleted else row.get("text"),
         "attachment": upload,
-        "replyToId": row.get("reply_to_id"),
+        "replyToId": reply_to_id,
+        "replyTo": reply_preview,
         "mentionedBotIds": mentioned,
         "clientNonce": row.get("client_nonce"),
         "deleted": deleted,
@@ -173,7 +206,12 @@ def message_view(
 
 
 def conversation_view(
-    db: Any, hub: Any, conv: Mapping[str, Any]
+    db: Any,
+    hub: Any,
+    conv: Mapping[str, Any],
+    *,
+    viewer_type: str | None = None,
+    viewer_id: str | None = None,
 ) -> dict[str, Any]:
     settings = db.get_settings(conv["id"])
     members: list[dict[str, Any]] = []
@@ -209,11 +247,16 @@ def conversation_view(
                 "profile": profile,
             }
         )
-    last = db.get_latest_message(conv["id"])
+    last = db.get_latest_message(
+        conv["id"], viewer_type, viewer_id
+    )
     return {
         "id": conv["id"],
         "type": conv["type"],
+        "kind": str(conv.get("kind") or "normal"),
         "title": conv.get("title"),
+        "worldPlaceId": conv.get("world_place_id"),
+        "archivedAt": conv.get("archived_at"),
         "avatarUrl": avatar_url(conv.get("avatar_upload_id")),
         "createdAt": int(conv["created_at"]),
         "updatedAt": int(conv["updated_at"]),
@@ -224,7 +267,17 @@ def conversation_view(
             ),
         },
         "members": members,
-        "lastMessage": message_view(db, hub, last) if last is not None else None,
+        "lastMessage": (
+            message_view(
+                db,
+                hub,
+                last,
+                viewer_type=viewer_type,
+                viewer_id=viewer_id,
+            )
+            if last is not None
+            else None
+        ),
     }
 
 

@@ -7,6 +7,7 @@ import com.catchat.app.data.local.MessageCursor
 import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.local.UserEntity
 import com.catchat.app.data.remote.ApiClient
+import com.catchat.app.data.remote.ApiException
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.data.remote.BotProfile
@@ -29,8 +30,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -43,6 +47,12 @@ data class TypingActor(
     val actorType: String,
     val actorId: String,
     val displayName: String
+)
+
+data class ConversationArchivedEvent(
+    val conversationId: String,
+    val reason: String? = null,
+    val archivedAt: Long? = null
 )
 
 fun shouldUpdateDirectTitleOnProfileEvent(
@@ -103,6 +113,13 @@ class ChatRepository(
     private val _typingActors = MutableStateFlow<Map<String, List<TypingActor>>>(emptyMap())
     val typingActors: StateFlow<Map<String, List<TypingActor>>> =
         _typingActors.asStateFlow()
+
+    private val _archivedConversations = MutableSharedFlow<ConversationArchivedEvent>(
+        replay = 1,
+        extraBufferCapacity = 8
+    )
+    val archivedConversations: SharedFlow<ConversationArchivedEvent> =
+        _archivedConversations.asSharedFlow()
 
     private val activeConversations = mutableSetOf<String>()
     private val slashCommandCache = mutableMapOf<String, List<SlashCommandDescriptor>>()
@@ -172,6 +189,7 @@ class ChatRepository(
     }
 
     /** Clears account-scoped in-memory state when logging out or switching accounts. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun resetInMemoryState() {
         activeConversations.clear()
         slashCommandCache.clear()
@@ -182,6 +200,7 @@ class ChatRepository(
             knownEmptyConversationUpdatedAt.clear()
         }
         _typingActors.value = emptyMap()
+        _archivedConversations.resetReplayCache()
     }
 
     suspend fun cachedConversation(conversationId: String): ConversationEntity? =
@@ -252,7 +271,7 @@ class ChatRepository(
     // ------------------------------------------------------------------
     // Realtime event ingestion
     // ------------------------------------------------------------------
-    private suspend fun handleRealtimeEvent(event: WsEvent) {
+    suspend fun handleRealtimeEvent(event: WsEvent) {
         when (event.type) {
             "message.created" -> event.message?.let { mergeIncomingMessage(it, true) }
             "message.deleted" -> {
@@ -269,7 +288,10 @@ class ChatRepository(
                     }
                 }
             }
-            "conversation.updated" -> event.conversation?.let { upsertConversationDto(it) }
+            "conversation.created", "conversation.updated" -> {
+                handleConversationUpsertEvent(event)
+            }
+            "conversation.archived" -> handleConversationArchivedEvent(event)
             "typing.status" -> handleTypingEvent(event)
             "bot.presence" -> {
                 val botId = event.botId ?: return
@@ -292,6 +314,59 @@ class ChatRepository(
                 }
             }
         }
+    }
+
+    private suspend fun handleConversationUpsertEvent(event: WsEvent) {
+        val conversation = event.conversation
+        if (conversation == null) {
+            runCatching { refreshConversations() }
+            return
+        }
+        val archivedAt = conversation.archivedAt ?: event.archivedAt
+        if (archivedAt != null) {
+            archiveWorldConversationLocally(
+                conversationId = conversation.id,
+                reason = event.reason,
+                archivedAt = archivedAt
+            )
+            return
+        }
+        upsertConversationDto(conversation)
+    }
+
+    private suspend fun handleConversationArchivedEvent(event: WsEvent) {
+        val conversationId = event.conversationId
+            ?.takeIf { it.isNotBlank() }
+            ?: event.conversation?.id?.takeIf { it.isNotBlank() }
+            ?: return
+        val archivedAt = event.archivedAt ?: event.conversation?.archivedAt
+        archiveWorldConversationLocally(
+            conversationId = conversationId,
+            reason = event.reason,
+            archivedAt = archivedAt
+        )
+    }
+
+    private suspend fun archiveWorldConversationLocally(
+        conversationId: String,
+        reason: String?,
+        archivedAt: Long?
+    ) {
+        val id = conversationId.trim()
+        if (id.isEmpty()) return
+        val existing = chatDao.getConversation(id)
+        if (existing != null && existing.kind != "world") return
+        activeConversations.remove(id)
+        clearTyping(id)
+        chatDao.deleteMessagesForConversation(id)
+        chatDao.deleteConversation(id)
+        _archivedConversations.emit(
+            ConversationArchivedEvent(
+                conversationId = id,
+                reason = reason,
+                archivedAt = archivedAt
+            )
+        )
     }
 
     private suspend fun handleBotUpdated(bot: BotProfile) {
@@ -448,7 +523,10 @@ class ChatRepository(
             settingsJson = AppJson.encodeToString(conversation.settings),
             updatedAt = conversation.updatedAt,
             draftText = existing?.draftText ?: "",
-            draftUpdatedAt = existing?.draftUpdatedAt ?: 0L
+            draftUpdatedAt = existing?.draftUpdatedAt ?: 0L,
+            kind = conversation.kind.ifBlank { "normal" },
+            worldPlaceId = conversation.worldPlaceId,
+            archivedAt = conversation.archivedAt
         )
     }
 
@@ -649,8 +727,18 @@ class ChatRepository(
     // ------------------------------------------------------------------
     suspend fun refreshConversations(): List<Conversation> {
         val list = apiClient.getConversations()
+        val activeServerIds = list.map { it.id }.toSet()
         for (conversation in list) {
             upsertConversationDto(conversation)
+        }
+        for (worldId in chatDao.getWorldConversationIds()) {
+            val local = chatDao.getConversation(worldId) ?: continue
+            if (worldId !in activeServerIds || local.archivedAt != null) {
+                activeConversations.remove(worldId)
+                clearTyping(worldId)
+                chatDao.deleteMessagesForConversation(worldId)
+                chatDao.deleteWorldConversation(worldId)
+            }
         }
         return list
     }
@@ -1150,8 +1238,19 @@ class ChatRepository(
             val serverMessage = apiClient.sendMessage(local.conversationId, request)
             mergeIncomingMessage(serverMessage, incrementUnreadIfNew = false)
             cleanupSentOutgoingMedia(local.id, nonce)
-        } catch (_: Exception) {
-            chatDao.updateSendStatus(local.id, OutboxState.FAILED)
+        } catch (error: Exception) {
+            if (
+                error is ApiException &&
+                error.code == "WORLD_CHAT_ARCHIVED"
+            ) {
+                archiveWorldConversationLocally(
+                    conversationId = local.conversationId,
+                    reason = null,
+                    archivedAt = System.currentTimeMillis()
+                )
+            } else {
+                chatDao.updateSendStatus(local.id, OutboxState.FAILED)
+            }
         }
     }
 

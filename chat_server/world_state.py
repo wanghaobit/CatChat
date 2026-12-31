@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .config import ServerConfig
 from .db import ChatDatabase
 from .errors import ApiError, forbidden, not_found, validation_error
+from .world_chat import WorldChatManager
 
 TIER_DEFAULT_TTL_MINUTES = {
     "transient": 15,
@@ -475,6 +476,7 @@ class WorldStateArbitrator:
         self.config = config
         self.clock = clock
         self.hub = hub
+        self.world_chats = WorldChatManager(db, hub)
 
     # ------------------------------------------------------------------
     # Clock / timezone helpers
@@ -1898,6 +1900,9 @@ class WorldStateArbitrator:
             "id": arriver_id,
             "name": arriver_name,
         }
+        active_world_chat = (
+            self.world_chats.get_active_world_chat_tx(conn, place_id)
+        )
         event = self._make_event(
             "world.encounter.greet_candidate",
             [chosen_id],
@@ -1906,6 +1911,11 @@ class WorldStateArbitrator:
             triggerActor=trigger_actor,
             nearbyNames=nearby_names,
             userId=user_id or None,
+            worldConversationId=(
+                str(active_world_chat["id"])
+                if active_world_chat is not None
+                else None
+            ),
             suggestedChannelType="direct",
             reason="encounter_greet",
         )
@@ -2092,6 +2102,9 @@ class WorldStateArbitrator:
                     uid = str(item["actorId"])
                     if uid not in affected_users:
                         affected_users.append(uid)
+            self.world_chats.reconcile_world_chats_tx(
+                conn, now_ms, events
+            )
             self._maybe_greet_candidate_tx(
                 conn,
                 actor_type,
@@ -2108,6 +2121,9 @@ class WorldStateArbitrator:
             self._append_user_view_event_tx(
                 conn, uid, now_ms, events, tz_name, tz_map
             )
+        self.world_chats.reconcile_world_chats_tx(
+            conn, now_ms, events
+        )
         _ = (actor_key, place_changed)
 
     def _emit_place_user_view_events_tx(
@@ -2243,6 +2259,10 @@ class WorldStateArbitrator:
                 "remainingPlace": True,
             },
         )
+        if place_id:
+            self.world_chats.suppress_place_after_end_tx(
+                conn, str(place_id), now_ms, events
+            )
         self._emit_place_user_view_events_tx(
             conn,
             str(place_id) if place_id else None,
@@ -2791,6 +2811,9 @@ class WorldStateArbitrator:
                     "WHERE actor_type = ? AND actor_id = ?",
                     (str(place["id"]), actor_type, actor_id),
                 )
+        self.world_chats.reconcile_world_chats_tx(
+            conn, now_ms, events
+        )
         return events
 
     def materialize_world(
@@ -3267,6 +3290,8 @@ class WorldStateArbitrator:
                 continue
             if str(response.get("decision") or "").lower() != "accept":
                 continue
+            if response.get("arrived") is False:
+                continue
             responses.pop(actor_key, None)
             conn.execute(
                 "UPDATE world_proposals SET responses_json = ?, "
@@ -3478,6 +3503,10 @@ class WorldStateArbitrator:
                 "updated_at = ? WHERE actor_type = ? AND actor_id = ?",
                 (scene_id, new_place_id, now_ms, actor_type, actor_id),
             )
+            if new_place_id:
+                self.world_chats.clear_suppression_tx(
+                    conn, new_place_id
+                )
         else:
             conn.execute(
                 f"UPDATE world_actors SET {pointer_col} = ?, updated_at = ? "
@@ -3767,6 +3796,7 @@ class WorldStateArbitrator:
             left_physical: str | None = None
             left_virtual: str | None = None
             ended_scene_id: str | None = None
+            arrived_location_value: str | None = None
             handled_movement = False
             if scene_action_value == "end_activity":
                 row = self._ensure_actor_row(
@@ -4118,6 +4148,7 @@ class WorldStateArbitrator:
                             "placeId": new_place_id,
                         },
                     )
+                    arrived_location_value = loc_value
                     transition_needed = True
             elif (
                 leave_scene is not None
@@ -4217,6 +4248,21 @@ class WorldStateArbitrator:
                                 str(phys_scene["id"]),
                             ),
                         )
+            if (
+                arrived_location_value is not None
+                and new_place_id
+                and new_movement == "present"
+            ):
+                self._mark_proposal_arrivals_tx(
+                    conn,
+                    actor_type,
+                    actor_id,
+                    arrived_location_value,
+                    new_place_id,
+                    now,
+                    None,
+                    events,
+                )
             if transition_needed:
                 self._notify_place_transition_tx(
                     conn,
@@ -4230,6 +4276,10 @@ class WorldStateArbitrator:
                     events,
                     explicit=True,
                     tz_name=timezone,
+                )
+            else:
+                self.world_chats.reconcile_world_chats_tx(
+                    conn, now, events
                 )
             view = self._build_view_tx(
                 conn, actor_type, actor_id, now, timezone
@@ -4397,14 +4447,16 @@ class WorldStateArbitrator:
         target_keys = [key for key in targets if key != proposer_key]
         if not target_keys:
             return False
-        accepted = [
-            key
-            for key in target_keys
-            if str(
-                (responses.get(key) or {}).get("decision") or ""
-            ).lower()
-            == "accept"
-        ]
+        accepted = []
+        for key in target_keys:
+            response = responses.get(key)
+            if not isinstance(response, Mapping):
+                continue
+            if str(response.get("decision") or "").lower() != "accept":
+                continue
+            if response.get("arrived") is False:
+                continue
+            accepted.append(key)
         policy = str(proposal.get("join_policy") or "partial_ok")
         if policy == "all_required":
             return len(accepted) == len(target_keys)
@@ -4717,10 +4769,12 @@ class WorldStateArbitrator:
             key
             for key in targets
             if key != proposer_key
+            and isinstance(responses.get(key), Mapping)
             and str(
                 (responses.get(key) or {}).get("decision") or ""
             ).lower()
             == "accept"
+            and (responses.get(key) or {}).get("arrived") is not False
         ]
         participant_keys: list[str] = []
         seen: set[str] = set()
@@ -5475,6 +5529,220 @@ class WorldStateArbitrator:
                 "events": events,
             }
 
+    def _set_proposal_accept_en_route_tx(
+        self,
+        conn: Any,
+        actor_type: str,
+        actor_id: str,
+        proposal: Mapping[str, Any],
+        now_ms: int,
+        tz_map: Mapping[Any, Any] | None,
+        events: list[dict[str, Any]],
+    ) -> None:
+        row = self._ensure_actor_row(conn, actor_type, actor_id, now_ms)
+        old_place_id, old_movement = self._snapshot_actor_place_tx(
+            conn, row, now_ms, tz_map
+        )
+        if self._actor_mode_scene(conn, row, "physical") is not None:
+            left = self._leave_scene_tx(
+                conn,
+                row,
+                "physical",
+                now_ms,
+                events,
+                reason="proposal_accept_en_route",
+            )
+            _ = left
+            row = self._ensure_actor_row(
+                conn, actor_type, actor_id, now_ms
+            )
+        self._withdraw_or_cancel_intentions_tx(
+            conn,
+            actor_type,
+            actor_id,
+            "physical",
+            now_ms,
+            exclude_proposal_id=str(proposal.get("id") or ""),
+        )
+        actor_key = self._actor_key(actor_type, actor_id)
+        location = str(proposal.get("location") or "").strip()
+        dest_place = (
+            self._resolve_write_place_tx(
+                conn,
+                actor_key,
+                location,
+                now_ms,
+                place_id=(
+                    str(proposal.get("place_id") or "").strip() or None
+                ),
+                place_scope=proposal.get("place_scope"),
+            )
+            if location
+            else None
+        )
+        try:
+            ttl_minutes = max(
+                1, int(proposal.get("ttl_minutes") or 90)
+            )
+        except (TypeError, ValueError):
+            ttl_minutes = 90
+        expires_at = now_ms + ttl_minutes * 60 * 1000
+        loc_value = location or "unknown"
+        conn.execute(
+            "UPDATE world_actors SET personal_location = ?, "
+            "personal_activity = '在路上', tier = 'activity', "
+            "confidence = 'authoritative', prev_stable_location = NULL, "
+            "prev_stable_activity = NULL, last_transition_note = '', "
+            "place_id = NULL, movement_state = 'en_route', "
+            "destination_place_id = ?, destination_location = ?, "
+            "transient_location = NULL, transient_activity = NULL, "
+            "transient_expires_at = NULL, updated_at = ?, expires_at = ? "
+            "WHERE actor_type = ? AND actor_id = ?",
+            (
+                loc_value,
+                dest_place["id"] if dest_place is not None else None,
+                location or None,
+                now_ms,
+                expires_at,
+                actor_type,
+                actor_id,
+            ),
+        )
+        self._insert_transition(
+            conn,
+            now_ms,
+            actor_type,
+            actor_id,
+            "movement_en_route",
+            proposal_id=str(proposal.get("id") or ""),
+            summary=f"答应赴约，前往{location or '目的地'}路上",
+            detail={
+                "destination": location,
+                "destinationPlaceId": (
+                    dest_place["id"] if dest_place is not None else None
+                ),
+                "arrived": False,
+            },
+        )
+        self._notify_place_transition_tx(
+            conn,
+            actor_type,
+            actor_id,
+            old_place_id,
+            old_movement,
+            None,
+            "en_route",
+            now_ms,
+            events,
+            explicit=True,
+            tz_map=tz_map,
+        )
+
+    def _mark_proposal_arrivals_tx(
+        self,
+        conn: Any,
+        actor_type: str,
+        actor_id: str,
+        location: str | None,
+        new_place_id: str | None,
+        now_ms: int,
+        tz_map: Mapping[Any, Any] | None,
+        events: list[dict[str, Any]],
+    ) -> None:
+        actor_key = self._actor_key(actor_type, actor_id)
+        rows = conn.execute(
+            "SELECT * FROM world_proposals WHERE status IN "
+            "('proposed', 'committed') ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+        arrived_loc = normalize_location_name(location or "")
+        for raw in rows:
+            proposal = dict(raw)
+            targets = [
+                str(item)
+                for item in _parse_json_list(
+                    proposal.get("targets_json")
+                )
+            ]
+            if actor_key not in targets:
+                continue
+            responses = _parse_json_obj(
+                proposal.get("responses_json")
+            )
+            response = responses.get(actor_key)
+            if not isinstance(response, Mapping):
+                continue
+            if str(response.get("decision") or "").lower() != "accept":
+                continue
+            if response.get("arrived") is not False:
+                continue
+            proposal_loc = normalize_location_name(
+                proposal.get("location") or ""
+            )
+            proposal_place_id = str(
+                proposal.get("place_id") or ""
+            ).strip()
+            matches_location = bool(
+                arrived_loc and proposal_loc and arrived_loc == proposal_loc
+            )
+            matches_place = bool(
+                proposal_place_id
+                and new_place_id
+                and str(new_place_id) == proposal_place_id
+            )
+            if not (matches_location or matches_place):
+                continue
+            response = dict(response)
+            response["arrived"] = True
+            response["arrivedAt"] = int(now_ms)
+            responses[actor_key] = response
+            proposal["responses_json"] = _json_dump(responses)
+            proposal["updated_at"] = int(now_ms)
+            conn.execute(
+                "UPDATE world_proposals SET responses_json = ?, "
+                "updated_at = ? WHERE id = ?",
+                (
+                    _json_dump(responses),
+                    int(now_ms),
+                    str(proposal["id"]),
+                ),
+            )
+            status = str(proposal.get("status") or "proposed")
+            if status == "committed":
+                scene_id = str(
+                    proposal.get("committed_scene_id") or ""
+                )
+                scene_row = (
+                    conn.execute(
+                        "SELECT * FROM world_scenes WHERE id = ?",
+                        (scene_id,),
+                    ).fetchone()
+                    if scene_id
+                    else None
+                )
+                if scene_row is not None and str(
+                    scene_row["status"] or ""
+                ) == "active":
+                    self._join_actor_to_scene_tx(
+                        conn,
+                        actor_type,
+                        actor_id,
+                        dict(scene_row),
+                        now_ms,
+                        tz_map,
+                        events,
+                        exclude_proposal_id=str(proposal["id"]),
+                    )
+            elif status == "proposed" and self._proposal_commit_ready(
+                proposal
+            ):
+                self._commit_proposal_tx(
+                    conn,
+                    proposal,
+                    now_ms,
+                    tz_map,
+                    events,
+                )
+
     def respond_to_proposal(
         self,
         caller_bot_id: str,
@@ -5485,9 +5753,16 @@ class WorldStateArbitrator:
         on_behalf_of_user: bool = False,
         user_id: str | None = None,
         timezone: str | None = None,
+        arrived: bool = True,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         now = self._now(now_ms)
+        arrived_value = (
+            arrived
+            if isinstance(arrived, bool)
+            else str(arrived).strip().lower()
+            not in {"false", "0", "no", "off"}
+        )
         proposal_key = str(proposal_id or "").strip()
         if not proposal_key:
             raise validation_error("proposalId 不能为空")
@@ -5682,11 +5957,14 @@ class WorldStateArbitrator:
                         "scene": None,
                         "events": events,
                     }
-            responses[responder_key] = {
+            response_record: dict[str, Any] = {
                 "decision": decision_value,
                 "note": note_value,
                 "at": now,
             }
+            if decision_value == "accept":
+                response_record["arrived"] = bool(arrived_value)
+            responses[responder_key] = response_record
             conn.execute(
                 "UPDATE world_proposals SET responses_json = ?, "
                 "updated_at = ? WHERE id = ?",
@@ -5694,6 +5972,33 @@ class WorldStateArbitrator:
             )
             proposal["responses_json"] = _json_dump(responses)
             proposal["updated_at"] = now
+            if decision_value == "accept" and not arrived_value:
+                actor_type, actor_id = self._parse_actor_key(
+                    responder_key
+                )
+                self._set_proposal_accept_en_route_tx(
+                    conn,
+                    actor_type,
+                    actor_id,
+                    proposal,
+                    now,
+                    tz_map,
+                    events,
+                )
+                proposal_row_after = conn.execute(
+                    "SELECT * FROM world_proposals WHERE id = ?",
+                    (proposal_key,),
+                ).fetchone()
+                assert proposal_row_after is not None
+                return {
+                    "ok": True,
+                    "arrived": False,
+                    "proposal": self._proposal_summary(
+                        conn, dict(proposal_row_after)
+                    ),
+                    "scene": None,
+                    "events": events,
+                }
             scene_result: dict[str, Any] | None = None
             if status == "committed":
                 if decision_value == "accept":
@@ -6167,6 +6472,21 @@ class WorldStateArbitrator:
             )
             new_place_id = None
             new_movement = "unknown"
+        if (
+            presence_action == "present"
+            and new_place_id
+            and new_movement == "present"
+        ):
+            self._mark_proposal_arrivals_tx(
+                conn,
+                actor_type,
+                user_id,
+                location,
+                new_place_id,
+                now_dt,
+                None,
+                events,
+            )
         self._notify_place_transition_tx(
             conn,
             actor_type,
@@ -6712,6 +7032,41 @@ class WorldStateArbitrator:
                         "updatedAt": int(place["updated_at"]),
                     }
                 )
+            world_chat_rows = conn.execute(
+                "SELECT * FROM conversations WHERE kind = 'world' "
+                "AND archived_at IS NULL "
+                "ORDER BY created_at ASC, id ASC"
+            ).fetchall()
+            world_chats = []
+            for raw_chat in world_chat_rows:
+                chat = dict(raw_chat)
+                member_rows = conn.execute(
+                    "SELECT member_type, member_id, member_role "
+                    "FROM conversation_members WHERE conversation_id = ? "
+                    "ORDER BY joined_at ASC, member_type ASC, member_id ASC",
+                    (str(chat["id"]),),
+                ).fetchall()
+                chat_members = [
+                    {
+                        "actorType": str(member["member_type"]),
+                        "actorId": str(member["member_id"]),
+                        "displayName": self._display_name(
+                            conn,
+                            str(member["member_type"]),
+                            str(member["member_id"]),
+                        ),
+                    }
+                    for member in member_rows
+                ]
+                world_chats.append(
+                    {
+                        "id": str(chat["id"]),
+                        "title": str(chat.get("title") or ""),
+                        "worldPlaceId": chat.get("world_place_id"),
+                        "members": chat_members,
+                        "createdAt": int(chat.get("created_at") or 0),
+                    }
+                )
             return {
                 "enabled": True,
                 "nowMs": int(now),
@@ -6723,6 +7078,7 @@ class WorldStateArbitrator:
                 "actors": actors,
                 "proposals": proposals,
                 "recentTransitions": transitions,
+                "worldChats": world_chats,
             }
 
 

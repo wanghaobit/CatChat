@@ -1507,6 +1507,7 @@ class WorldTools:
         *,
         user_id: str | None = None,
         timezone: str | None = None,
+        arrived: bool = True,
         **kwargs: Any,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
@@ -1526,12 +1527,24 @@ class WorldTools:
             )
         if user_id is None:
             user_id = kwargs.get("userId") or kwargs.get("user_id")
+        if "arrived" in kwargs and arrived is True:
+            raw_arrived = kwargs.get("arrived")
+            if isinstance(raw_arrived, bool):
+                arrived = raw_arrived
+            else:
+                arrived = str(raw_arrived or "").strip().lower() not in {
+                    "false",
+                    "0",
+                    "no",
+                    "off",
+                }
         tz_value = timezone if timezone is not None else self._timezone(ctx)
         fields: dict[str, Any] = {
             "proposalId": str(proposal_id or ""),
             "decision": str(decision or ""),
             "note": str(note or ""),
             "onBehalfOfUser": bool(on_behalf_of_user),
+            "arrived": bool(arrived),
         }
         if user_id:
             fields["userId"] = str(user_id)
@@ -1553,6 +1566,7 @@ class WorldTools:
             {
                 "proposalId": str(proposal_id or ""),
                 "decision": str(decision or ""),
+                "arrived": bool(arrived),
                 "onBehalfOfUser": bool(on_behalf_of_user),
                 "status": (
                     (

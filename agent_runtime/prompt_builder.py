@@ -571,6 +571,48 @@ def _is_world_encounter_event_record(event: Any) -> bool:
     return event_type == "world.encounter.greet"
 
 
+def _event_meta_mapping(event: Any) -> dict[str, Any]:
+    if event is None:
+        return {}
+    raw_meta: Any = None
+    if isinstance(event, Mapping):
+        raw_meta = event.get("meta")
+        if raw_meta is None:
+            raw_meta = event.get("meta_json")
+    else:
+        raw_meta = getattr(event, "meta", None)
+        if raw_meta is None:
+            raw_meta = getattr(event, "meta_json", None)
+    if isinstance(raw_meta, Mapping):
+        return dict(raw_meta)
+    if isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except (TypeError, ValueError):
+            return {}
+    return {}
+
+
+def _is_world_chat_event_record(event: Any) -> bool:
+    meta = _event_meta_mapping(event)
+    kind = str(
+        meta.get("conversation_kind")
+        or meta.get("conversationKind")
+        or ""
+    ).strip().lower()
+    if kind == "world":
+        return True
+    if isinstance(event, Mapping):
+        raw_kind = event.get("conversation_kind") or event.get(
+            "conversationKind"
+        )
+        if str(raw_kind or "").strip().lower() == "world":
+            return True
+    return False
+
+
 def _scene_companion_names(
     scene: Mapping[str, Any], self_view: Mapping[str, Any] | None = None
 ) -> list[str]:
@@ -1405,6 +1447,27 @@ class PromptBuilder:
                 group_chat=group_turn,
             )
         )
+        is_world_chat_turn = any(
+            _is_world_chat_event_record(event) for event in batch_events
+        )
+        if (
+            not is_world_chat_turn
+            and isinstance(turn_directive, Mapping)
+            and str(turn_directive.get("conversation_kind") or "").lower()
+            == "world"
+        ):
+            is_world_chat_turn = True
+        directive_text = str(turn_directive or "")
+        if not is_world_chat_turn and (
+            "conversation_kind=world" in directive_text
+            or "现场临时群" in directive_text
+        ):
+            is_world_chat_turn = True
+        if is_world_chat_turn and "现场临时群" not in directive_text:
+            zone_c_sections.append(
+                "[现场临时群] 当前会话是面对面同处自动拉起的现场临时群，"
+                "只围绕眼前现场自然交流。"
+            )
         zone_c_text = "\n\n".join(zone_c_sections)
 
         image_parts: list[dict[str, Any]] = []
