@@ -907,7 +907,22 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
         event_id = str(event.get("id") or "")
         assert event_id.startswith("we_")
         assert event.get("description") == "走过去一把抱住了南枝"
-        assert event.get("expiresAt") == hug_time + 150_000
+        # Bug 2: occurredAt comes from the send receipt's authoritative
+        # message.createdAt (not local ctx/world clock). Locate the sent
+        # message and assert expiresAt is derived from its server timestamp.
+        sent_msgs = (
+            await http.get(
+                f"/api/conversations/{stairs_group_id}/messages",
+                headers=user_headers,
+            )
+        ).json().get("messages", [])
+        sent_hug = next(
+            msg
+            for msg in sent_msgs
+            if str(msg.get("sender", {}).get("id") or "") == bots["xiaohe"]["id"]
+            and msg.get("text") == "我好想你"
+        )
+        assert event.get("expiresAt") == int(sent_hug["createdAt"]) + 150_000
         inspect_hug = (
             await http.get(
                 "/api/admin/world/inspect", headers=admin_headers

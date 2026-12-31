@@ -76,6 +76,8 @@ class _EventAdapter(ChannelAdapter):
         self.sent: list[dict[str, Any]] = []
         self.report_calls: list[dict[str, Any]] = []
         self.end_calls: list[dict[str, Any]] = []
+        self.send_created_at: int | None = None
+        self.send_created_at_location: str = "message"
         self._conversation_members = {
             "conv-1": [
                 {
@@ -147,11 +149,20 @@ class _EventAdapter(ChannelAdapter):
                 **kwargs,
             }
         )
-        return {
+        message: dict[str, Any] = {"id": message_id, "text": text}
+        result: dict[str, Any] = {
             "ok": True,
             "id": message_id,
-            "message": {"id": message_id, "text": text},
+            "message": message,
         }
+        if self.send_created_at is not None:
+            if self.send_created_at_location == "top":
+                result["created_at"] = self.send_created_at
+            elif self.send_created_at_location == "snake":
+                message["created_at"] = self.send_created_at
+            else:
+                message["createdAt"] = self.send_created_at
+        return result
 
     async def set_typing(self, channel_id: str, is_typing: bool) -> None:
         return
@@ -478,10 +489,12 @@ async def test_scene_action_extraction_strict_gates_and_world_chat_path(
                 }
             ],
         )
+        world_ctx.last_sent_message_id = "msg-bot-world"
         task = extractor.maybe_schedule(
             ctx=world_ctx,
             bot_text="（走到王同学身边）",
-            source_message_id="msg-bot-world",
+            source_message_id="user-trigger-msg",
+            event_source_message_id="msg-bot-world",
             turn_start_ms=222,
             occurred_at=222,
             world_view=None,
@@ -522,10 +535,12 @@ async def test_scene_action_extraction_strict_gates_and_world_chat_path(
             channel_label="私聊「王同学」",
             batch_events=private_ctx.batch_events,
         )
+        co_present_ctx.last_sent_message_id = "msg-bot-co"
         co_task = extractor.maybe_schedule(
             ctx=co_present_ctx,
             bot_text="（摸了摸你的头）",
-            source_message_id="msg-bot-co",
+            source_message_id="user-trigger-msg",
+            event_source_message_id="msg-bot-co",
             turn_start_ms=333,
             world_view=adapter.world_view,
         )
@@ -746,3 +761,366 @@ def test_world_cli_inspect_shows_places_version_scope_aliases_chats_events(
     assert "活跃现场事件" in outputs["zh-CN"]
     assert "活躍現場事件" in outputs["zh-TW"]
     assert "Active onsite events" in outputs["en"]
+
+async def test_send_reply_scrubs_or_drops_leaked_scene_action(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    try:
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            mandatory_reply=True,
+            occurred_at=1_800_000_000_000,
+        )
+        cleaned = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "你好",
+                        "scene_action": "<think>秘密推理</think>轻轻抱住了南枝",
+                        "scene_action_targets": ["南枝"],
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert cleaned["ok"] is True
+        assert adapter.sent[-1]["text"] == "你好"
+        report = adapter.report_calls[-1]
+        assert report["description"] == "轻轻抱住了南枝"
+        assert "秘密推理" not in json.dumps(report, ensure_ascii=False)
+        assert "<think>" not in json.dumps(report, ensure_ascii=False)
+
+        # Scrubbed scene_action is also used for empty-text fallback bubble.
+        seen = len(adapter.report_calls)
+        fallback = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "",
+                        "scene_action": "<think>内心</think>拍了拍南枝",
+                        "scene_action_targets": ["南枝"],
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert fallback["ok"] is True
+        assert adapter.sent[-1]["text"] == "（拍了拍南枝）"
+        assert adapter.report_calls[-1]["description"] == "拍了拍南枝"
+        assert len(adapter.report_calls) == seen + 1
+
+        # Sentinel / leaked scene_action with text is dropped and audited,
+        # never forwarded to report_world_event; the safe text bubble remains.
+        before_reports = len(adapter.report_calls)
+        before_audits = len(
+            store.list_audit_logs(event_type="leak_suppressed")
+        )
+        leaked = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "我在听",
+                        "scene_action": "NO_REPLY",
+                        "scene_action_targets": ["南枝"],
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert leaked["ok"] is True
+        assert adapter.sent[-1]["text"] == "我在听"
+        assert len(adapter.report_calls) == before_reports
+        audits = store.list_audit_logs(event_type="leak_suppressed")
+        assert len(audits) == before_audits + 1
+        assert audits[-1]["detail"].get("field") == "scene_action"
+        assert ctx.scene_action_reported is True
+
+        # Empty text plus blocked scene_action must not strip/send secret or
+        # report any scene event.
+        before_sent = len(adapter.sent)
+        blocked_only = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "scene_action": "NO_REPLY",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert blocked_only["ok"] is False
+        assert len(adapter.sent) == before_sent
+        assert len(adapter.report_calls) == before_reports
+    finally:
+        store.close()
+
+
+async def test_send_reply_uses_receipt_created_at_for_occurred_at(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    try:
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            mandatory_reply=True,
+            occurred_at=111,
+        )
+        adapter.send_created_at = 1_700_000_123_456
+        adapter.send_created_at_location = "message"
+        await registry.execute(
+            "send_reply",
+            json.dumps(
+                {
+                    "text": "抱住你",
+                    "scene_action": "抱住了南枝",
+                    "scene_action_targets": ["南枝"],
+                },
+                ensure_ascii=False,
+            ),
+            ctx,
+        )
+        assert ctx.last_sent_created_at == 1_700_000_123_456
+        assert ctx.last_sent_message_id == "msg-1"
+        assert adapter.report_calls[-1]["occurredAt"] == 1_700_000_123_456
+
+        # Top-level snake_case created_at + different message id works too.
+        adapter.send_created_at = 1_700_000_999_000
+        adapter.send_created_at_location = "top"
+        await registry.execute(
+            "send_reply",
+            json.dumps(
+                {
+                    "text": "再抱一下",
+                    "scene_action": "又抱住了南枝",
+                    "scene_action_targets": ["南枝"],
+                },
+                ensure_ascii=False,
+            ),
+            ctx,
+        )
+        assert ctx.last_sent_message_id == "msg-2"
+        assert ctx.last_sent_created_at == 1_700_000_999_000
+        assert adapter.report_calls[-1]["occurredAt"] == 1_700_000_999_000
+
+        # Missing receipt timestamp falls back to ctx/_world_event time.
+        adapter.send_created_at = None
+        ctx.occurred_at = 222
+        await registry.execute(
+            "send_reply",
+            json.dumps(
+                {
+                    "text": "最后一次",
+                    "scene_action": "松开了南枝",
+                    "scene_action_targets": ["南枝"],
+                },
+                ensure_ascii=False,
+            ),
+            ctx,
+        )
+        assert ctx.last_sent_created_at is None
+        assert adapter.report_calls[-1]["occurredAt"] == 222
+    finally:
+        store.close()
+
+
+async def test_scene_action_reported_does_not_block_presence_fallback(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    triage = _TriageLLM(
+        {
+            "has_real_state_change": True,
+            "subject": "self",
+            "location": "家里浴室",
+            "activity": "洗澡",
+            "tier": "transient",
+            "ttl_minutes": 15,
+            "reason": "明确说去洗澡",
+        }
+    )
+
+    class _Tools:
+        def __init__(self) -> None:
+            self.update_calls: list[dict[str, Any]] = []
+
+        async def update_my_presence(self, **kwargs: Any) -> Any:
+            self.update_calls.append(kwargs)
+            return {"ok": True}
+
+    tools = _Tools()
+    actor = SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        store=store,
+        triage_llm=triage,
+        world_tools=tools,
+        adapters={"catchat": adapter},
+        runtime_config=SimpleNamespace(
+            timezone=TZ,
+            world_state_enabled=True,
+            world_fallback_enabled=True,
+            world_event_extract_enabled=True,
+        ),
+        llm_config=SimpleNamespace(triage_model="triage"),
+        effective_timezone=lambda: TZ,
+    )
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        extractor = WorldFallbackExtractor(actor, store=store)
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            scene_action_reported=True,
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "m-user-1",
+                    "content": "快去洗澡吧",
+                }
+            ],
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="我去洗个澡啦，等会聊",
+            user_text="快去洗澡吧",
+            source_message_id="m-user-1",
+            turn_start_ms=444,
+            occurred_at=444,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        assert len(tools.update_calls) == 1
+        assert tools.update_calls[0]["source"] == "fallback"
+        assert adapter.report_calls == []
+    finally:
+        store.close()
+
+
+async def test_event_extraction_never_uses_user_message_id_as_source(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    triage = _TriageLLM(
+        {
+            "has_scene_action": True,
+            "description": "摸了摸王同学的头",
+            "targets": ["王同学"],
+            "kind": "ongoing",
+        }
+    )
+    actor = SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        store=store,
+        triage_llm=triage,
+        adapters={"catchat": adapter},
+        runtime_config=SimpleNamespace(
+            timezone=TZ,
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+            world_event_extract_enabled=True,
+        ),
+        llm_config=SimpleNamespace(triage_model="triage"),
+        effective_timezone=lambda: TZ,
+    )
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        adapter._conversation_kinds["conv-1"] = "world"
+        extractor = WorldFallbackExtractor(actor, store=store)
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「📍 301实验室」",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "user-msg-42",
+                    "content": "摸摸头",
+                    "meta": {"conversation_kind": "world"},
+                }
+            ],
+            last_sent_message_id="bot-msg-A",
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="（摸了摸你的头）",
+            source_message_id="user-msg-42",
+            turn_start_ms=555,
+            occurred_at=555,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        first_report = adapter.report_calls[-1]
+        assert first_report["sourceMessageId"] == "bot-msg-A"
+        assert first_report["sourceMessageId"] != "user-msg-42"
+
+        # No bot message id -> omit sourceMessageId entirely, never use the
+        # user message id (two bots replying to same user message won't collide).
+        ctx.last_sent_message_id = None
+        second_task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="（又摸了摸你的头）",
+            source_message_id="user-msg-42",
+            turn_start_ms=556,
+            occurred_at=556,
+        )
+        assert second_task is not None
+        await extractor.wait_for_pending()
+        second_report = adapter.report_calls[-1]
+        assert "sourceMessageId" not in second_report
+        assert "source_message_id" not in second_report
+        assert second_report["occurredAt"] == 556
+
+        # Explicit event_source_message_id always wins over user message id.
+        third_task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="（继续摸了摸你的头）",
+            source_message_id="user-msg-42",
+            event_source_message_id="bot-msg-explicit",
+            turn_start_ms=557,
+            occurred_at=557,
+        )
+        assert third_task is not None
+        await extractor.wait_for_pending()
+        assert (
+            adapter.report_calls[-1]["sourceMessageId"]
+            == "bot-msg-explicit"
+        )
+    finally:
+        store.close()

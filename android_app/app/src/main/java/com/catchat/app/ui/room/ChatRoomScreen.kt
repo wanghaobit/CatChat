@@ -118,6 +118,7 @@ import com.catchat.app.ui.common.copyUriToTempImageFile
 import com.catchat.app.ui.common.filterSlashCommands
 import com.catchat.app.ui.common.formatBotStatusLabel
 import com.catchat.app.ui.common.formatChatTime
+import com.catchat.app.ui.common.filterActiveObservableEvents
 import com.catchat.app.ui.common.isOwnMessage
 import com.catchat.app.ui.common.isReadOnlyWorldMembersMode
 import com.catchat.app.ui.common.isWorldConversationKind
@@ -237,7 +238,7 @@ fun ChatRoomScreen(
         mutableStateOf(0L)
     }
     val worldViewBaseNowMs = worldView?.nowMs ?: 0L
-    val worldViewReceivedAtElapsed = remember(worldViewBaseNowMs) {
+    val worldViewReceivedAtElapsed = remember(worldView) {
         SystemClock.elapsedRealtime()
     }
     val observableEvents = remember(
@@ -252,9 +253,7 @@ fun ChatRoomScreen(
         } else {
             System.currentTimeMillis()
         }
-        rawObservableEvents.filter { event ->
-            event.expiresAt <= 0L || event.expiresAt > serverNow
-        }
+        filterActiveObservableEvents(rawObservableEvents, serverNow)
     }
     LaunchedEffect(observableEvents) {
         val nextExpiry = observableEvents
@@ -492,6 +491,7 @@ fun ChatRoomScreen(
                 )
             ) {
                 archiveHandled = true
+                showWorldMembersDialog = false
                 showToast(
                     context,
                     context.getString(

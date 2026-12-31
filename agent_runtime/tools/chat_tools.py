@@ -57,6 +57,74 @@ def _extract_message_id(result: Any) -> str | None:
     return None
 
 
+def _extract_message_created_at(result: Any) -> int | None:
+    if result is None:
+        return None
+    candidates: list[Any] = []
+    if isinstance(result, Mapping):
+        message = result.get("message")
+        if isinstance(message, Mapping):
+            candidates.extend(
+                [
+                    message.get("createdAt"),
+                    message.get("created_at"),
+                ]
+            )
+        candidates.extend(
+            [
+                result.get("createdAt"),
+                result.get("created_at"),
+            ]
+        )
+        send_result = result.get("send_result")
+        if isinstance(send_result, Mapping):
+            candidates.extend(
+                [
+                    send_result.get("createdAt"),
+                    send_result.get("created_at"),
+                ]
+            )
+            nested_message = send_result.get("message")
+            if isinstance(nested_message, Mapping):
+                candidates.extend(
+                    [
+                        nested_message.get("createdAt"),
+                        nested_message.get("created_at"),
+                    ]
+                )
+    else:
+        message = getattr(result, "message", None)
+        if message is not None:
+            candidates.extend(
+                [
+                    getattr(message, "createdAt", None),
+                    getattr(message, "created_at", None),
+                    message.get("createdAt")
+                    if isinstance(message, Mapping)
+                    else None,
+                    message.get("created_at")
+                    if isinstance(message, Mapping)
+                    else None,
+                ]
+            )
+        candidates.extend(
+            [
+                getattr(result, "createdAt", None),
+                getattr(result, "created_at", None),
+            ]
+        )
+    for candidate in candidates:
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        try:
+            value = int(candidate)
+        except (TypeError, ValueError):
+            continue
+        if value > 0:
+            return value
+    return None
+
+
 def _normalize_alias(alias: str) -> str:
     text = str(alias or "").strip().lower()
     for ch in "「」『』【】[]()（）\"'“”‘’:：":
@@ -845,7 +913,29 @@ class ChatTools:
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
         raw_text = "" if text is None else str(text)
-        scene_action_clean = " ".join(str(scene_action or "").split()).strip()
+        raw_scene_action = " ".join(str(scene_action or "").split()).strip()
+        scene_action_clean = ""
+        scene_action_suppressed = False
+        scene_action_suppressed_reason: str | None = None
+        scene_action_stripped_think = False
+        if raw_scene_action:
+            scene_scrub = scrub_outbound_text(raw_scene_action)
+            if scene_scrub.clean_text is None:
+                scene_action_suppressed = True
+                scene_action_suppressed_reason = scene_scrub.suppressed_reason
+                self._audit(
+                    "leak_suppressed",
+                    ctx,
+                    {
+                        "tool": "send_reply",
+                        "field": "scene_action",
+                        "reason": scene_scrub.suppressed_reason,
+                        "stripped_think": scene_scrub.stripped_think,
+                    },
+                )
+            else:
+                scene_action_clean = scene_scrub.clean_text.strip()
+                scene_action_stripped_think = bool(scene_scrub.stripped_think)
         end_event_id = str(end_world_event_id or "").strip()
         if not raw_text.strip() and scene_action_clean:
             raw_text = f"（{scene_action_clean}）"
@@ -858,10 +948,16 @@ class ChatTools:
                 "message": "单条消息不能同时附带图片和文件",
             }
         scrub = scrub_outbound_text(raw_text)
-        stripped_think = scrub.stripped_think
+        stripped_think = bool(scrub.stripped_think) or scene_action_stripped_think
         if scrub.clean_text is None:
             if (has_image or has_file) and not raw_text.strip():
                 clean_text = ""
+            elif scene_action_suppressed and not raw_text.strip():
+                return {
+                    "ok": False,
+                    "error": "leak_suppressed",
+                    "suppressed_reason": scene_action_suppressed_reason,
+                }
             else:
                 self._audit(
                     "leak_suppressed",
@@ -1064,6 +1160,7 @@ class ChatTools:
             return error
 
         message_id = _extract_message_id(result)
+        created_at_ms = _extract_message_created_at(result)
         if resolved_image_path is not None:
             self._record_sent_image(
                 str(getattr(ctx, "channel_id", "") or ""),
@@ -1072,6 +1169,7 @@ class ChatTools:
         ctx.sent_count = int(getattr(ctx, "sent_count", 0) or 0) + 1
         ctx.last_sent_text = clean_text
         ctx.last_sent_message_id = message_id
+        ctx.last_sent_created_at = created_at_ms
         self._append_self_sent(
             self.store,
             self._bot_id(),
@@ -1109,7 +1207,7 @@ class ChatTools:
             response["image_path"] = resolved_image_path
         if resolved_file_path is not None:
             response["file_path"] = resolved_file_path
-        if scene_action_clean or end_event_id:
+        if scene_action_clean or end_event_id or scene_action_suppressed:
             ctx.scene_action_reported = True
             event_result: Any = None
             if scene_action_clean:
@@ -1122,12 +1220,17 @@ class ChatTools:
                     == "instant"
                     else "ongoing"
                 )
+                occurred_at_value = (
+                    created_at_ms
+                    if created_at_ms is not None
+                    else self._world_event_occurred_at(ctx)
+                )
                 fields: dict[str, Any] = {
                     "conversationId": str(
                         getattr(ctx, "channel_id", "") or ""
                     ),
                     "sourceMessageId": message_id,
-                    "occurredAt": self._world_event_occurred_at(ctx),
+                    "occurredAt": occurred_at_value,
                     "description": scene_action_clean,
                     "targetIds": target_keys,
                     "kind": kind_value,

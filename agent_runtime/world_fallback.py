@@ -1075,10 +1075,7 @@ class WorldFallbackExtractor:
             or captured.get("turn_start_ms")
             or self._now_ms()
         )
-        source_message_id = (
-            captured.get("event_source_message_id")
-            or captured.get("source_message_id")
-        )
+        source_message_id = captured.get("event_source_message_id") or None
         fields: dict[str, Any] = {
             "conversationId": str(
                 captured.get("conversation_id") or ""
@@ -1372,8 +1369,6 @@ class WorldFallbackExtractor:
                 else False
             )
         )
-        if scene_action_reported:
-            return None
         world_tool_called = bool(
             getattr(ctx, "world_tool_called", False)
         ) if ctx is not None else False
@@ -1386,6 +1381,7 @@ class WorldFallbackExtractor:
         )
         can_extract_scene_action = bool(
             self.event_extract_enabled
+            and not scene_action_reported
             and matches_scene_action_gate(bot_text)
             and (
                 self._is_world_chat_context(ctx, conversation_kind)
@@ -1428,8 +1424,14 @@ class WorldFallbackExtractor:
         event_source_message_id = (
             kwargs.get("event_source_message_id")
             or kwargs.get("eventSourceMessageId")
-            or source_message_id
+            or (
+                getattr(ctx, "last_sent_message_id", None)
+                if ctx is not None
+                else None
+            )
         )
+        if not event_source_message_id:
+            event_source_message_id = None
         timezone = ""
         if self.actor is not None:
             effective = getattr(self.actor, "effective_timezone", None)

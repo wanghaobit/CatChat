@@ -173,6 +173,9 @@ fun UserSettingsDrawer(
                 runCatching {
                     container.worldRepository.refreshWorldView()
                 }
+                runCatching {
+                    container.chatRepository.refreshConversations()
+                }
                 worldEnabled = effective
                 showToast(
                     context,

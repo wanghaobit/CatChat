@@ -2852,7 +2852,10 @@ class BotActor:
                         bot_text=reply_text,
                         user_text=user_info.get("text", ""),
                         turn_start_ms=turn_start_ms,
-                        occurred_at=getattr(ctx, "occurred_at", None)
+                        occurred_at=getattr(
+                            ctx, "last_sent_created_at", None
+                        )
+                        or getattr(ctx, "occurred_at", None)
                         or turn_start_ms,
                         user_id=user_info.get("sender_id") or None,
                         source_message_id=user_info.get(

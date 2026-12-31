@@ -16,6 +16,7 @@ import com.catchat.app.data.remote.WorldSelfState
 import com.catchat.app.data.remote.WorldUserView
 import com.catchat.app.data.remote.WsEvent
 import com.catchat.app.data.repo.WorldRepository
+import com.catchat.app.ui.common.filterActiveObservableEvents
 import com.catchat.app.ui.common.shouldShowWorldBanner
 import com.catchat.app.ui.common.shouldShowWorldLeaveAction
 import com.catchat.app.ui.common.worldCompanionNames
@@ -790,5 +791,129 @@ class WorldUiTest {
         assertTrue(roomSource.contains("worldObservableEventsForPlace"))
         assertTrue(roomSource.contains("isWorldChat && observableEvents.isNotEmpty()"))
         assertTrue(roomSource.contains("world_chat_observable_prefix"))
+    }
+
+    @Test
+    fun filterActiveObservableEventsBoundaryAndSheetSourceContracts() {
+        val expiresSoon = WorldObservableEvent(
+            id = "we_expiring",
+            description = "快到期",
+            expiresAt = 1_001L
+        )
+        val atBoundary = WorldObservableEvent(
+            id = "we_boundary",
+            description = "恰好到期",
+            expiresAt = 1_000L
+        )
+        val expired = WorldObservableEvent(
+            id = "we_expired",
+            description = "已过期",
+            expiresAt = 999L
+        )
+        val noExpiry = WorldObservableEvent(
+            id = "we_no_expiry",
+            description = "无到期时间",
+            expiresAt = 0L
+        )
+        val events = listOf(
+            expiresSoon,
+            atBoundary,
+            expired,
+            noExpiry
+        )
+        assertEquals(
+            listOf("we_expiring", "we_no_expiry"),
+            filterActiveObservableEvents(events, 1_000L).map { it.id }
+        )
+        assertEquals(
+            listOf("we_expiring", "we_no_expiry"),
+            filterActiveObservableEvents(events, 1_000L).map { it.id }
+        )
+        assertEquals(
+            listOf("we_expiring", "we_boundary", "we_no_expiry"),
+            filterActiveObservableEvents(events, 999L).map { it.id }
+        )
+        assertEquals(
+            listOf("we_no_expiry"),
+            filterActiveObservableEvents(events, 1_001L).map { it.id }
+        )
+        assertEquals(
+            listOf("we_expiring", "we_boundary", "we_expired", "we_no_expiry"),
+            filterActiveObservableEvents(events, 0L).map { it.id }
+        )
+
+        val componentsFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/common/WorldStatusComponents.kt")
+        ).first { it.isFile }
+        val componentsSource = componentsFile.readText()
+        assertTrue(
+            componentsSource.contains(
+                "fun filterActiveObservableEvents("
+            )
+        )
+        assertTrue(
+            componentsSource.contains(
+                "filterActiveObservableEvents(rawObservableEvents, serverNow)"
+            )
+        )
+        assertTrue(componentsSource.contains("LaunchedEffect(Unit)"))
+        assertTrue(
+            componentsSource.contains(
+                "container.worldRepository.refreshWorldView()"
+            )
+        )
+        val submitBlock = componentsSource.substringAfter(
+            "fun submitLeave()"
+        ).substringBefore("AlertDialog(")
+        assertTrue(
+            submitBlock.contains(
+                "container.chatRepository.refreshConversations()"
+            )
+        )
+    }
+
+    @Test
+    fun qaRound2DrawerAndChatRoomSourceContracts() {
+        val roomFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt")
+        ).first { it.isFile }
+        val roomSource = roomFile.readText()
+        assertTrue(roomSource.contains("remember(worldView)"))
+        assertFalse(roomSource.contains("remember(worldViewBaseNowMs)"))
+        assertTrue(
+            roomSource.contains(
+                "filterActiveObservableEvents(rawObservableEvents, serverNow)"
+            )
+        )
+        val archiveBlock = roomSource.substringAfter(
+            "archivedConversations.collect"
+        ).substringBefore("DisposableEffect(conversationId)")
+        val closeIndex = archiveBlock.indexOf(
+            "showWorldMembersDialog = false"
+        )
+        val backIndex = archiveBlock.indexOf("latestOnBack()")
+        assertTrue(closeIndex >= 0)
+        assertTrue(backIndex > closeIndex)
+
+        val drawerFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/profile/UserSettingsDrawer.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/profile/UserSettingsDrawer.kt")
+        ).first { it.isFile }
+        val drawerSource = drawerFile.readText()
+        val toggleBlock = drawerSource.substringAfter(
+            "fun toggleWorldState("
+        ).substringBefore("LaunchedEffect(worldView?.enabled)")
+        assertTrue(
+            toggleBlock.contains(
+                "container.worldRepository.refreshWorldView()"
+            )
+        )
+        assertTrue(
+            toggleBlock.contains(
+                "container.chatRepository.refreshConversations()"
+            )
+        )
     }
 }

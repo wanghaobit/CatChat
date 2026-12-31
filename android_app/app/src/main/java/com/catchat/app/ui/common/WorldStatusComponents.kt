@@ -2,6 +2,7 @@
 
 package com.catchat.app.ui.common
 
+import android.os.SystemClock
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +37,7 @@ import com.catchat.app.data.remote.WorldNearbyScene
 import com.catchat.app.data.remote.WorldObservableEvent
 import com.catchat.app.data.remote.WorldSceneMember
 import com.catchat.app.data.remote.WorldUserView
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private fun cleanWorldText(value: String?): String {
@@ -174,6 +177,13 @@ fun worldObservableEventsForPlace(
     }
 }
 
+fun filterActiveObservableEvents(
+    events: List<WorldObservableEvent>,
+    serverNowMs: Long
+): List<WorldObservableEvent> = events.filter { event ->
+    event.expiresAt <= 0L || event.expiresAt > serverNowMs
+}
+
 fun worldHasPerceivedState(view: WorldUserView?): Boolean {
     if (view == null || !view.enabled) return false
     return worldEffectiveLocation(view).isNotEmpty() ||
@@ -241,6 +251,49 @@ fun WorldStatusSheet(
     )
     val currentView = liveView ?: view
     var submitting by remember { mutableStateOf(false) }
+    var observableClockTick by remember { mutableStateOf(0L) }
+    val rawObservableEvents = remember(currentView) {
+        worldObservableEventsForPlace(currentView)
+    }
+    val serverBaseNowMs = currentView?.nowMs ?: 0L
+    val receivedAtElapsed = remember(liveView) {
+        SystemClock.elapsedRealtime()
+    }
+    val activeObservableEvents = remember(
+        rawObservableEvents,
+        serverBaseNowMs,
+        receivedAtElapsed,
+        observableClockTick
+    ) {
+        val serverNow = if (serverBaseNowMs > 0L) {
+            serverBaseNowMs +
+                (SystemClock.elapsedRealtime() - receivedAtElapsed)
+        } else {
+            System.currentTimeMillis()
+        }
+        filterActiveObservableEvents(rawObservableEvents, serverNow)
+    }
+    LaunchedEffect(Unit) {
+        runCatching {
+            container.worldRepository.refreshWorldView()
+        }
+    }
+    LaunchedEffect(activeObservableEvents, serverBaseNowMs, receivedAtElapsed) {
+        val nextExpiry = activeObservableEvents
+            .mapNotNull { event -> event.expiresAt.takeIf { it > 0L } }
+            .minOrNull() ?: return@LaunchedEffect
+        val serverNow = if (serverBaseNowMs > 0L) {
+            serverBaseNowMs +
+                (SystemClock.elapsedRealtime() - receivedAtElapsed)
+        } else {
+            System.currentTimeMillis()
+        }
+        val waitMs = nextExpiry - serverNow
+        if (waitMs > 0L) {
+            delay(waitMs + 100L)
+        }
+        observableClockTick += 1L
+    }
 
     fun submitLeave() {
         if (submitting) return
@@ -248,6 +301,9 @@ fun WorldStatusSheet(
         scope.launch {
             val succeeded = try {
                 container.worldRepository.updateMyWorldPresence(action = "leave")
+                runCatching {
+                    container.chatRepository.refreshConversations()
+                }
                 showToast(context, context.getString(R.string.world_dialog_left))
                 true
             } catch (error: Exception) {
@@ -276,7 +332,11 @@ fun WorldStatusSheet(
                 val displayedView = currentView
                 if (
                     displayedView == null ||
-                    !worldHasPerceivedState(displayedView)
+                    !worldHasPerceivedState(
+                        displayedView.copy(
+                            observableEvents = activeObservableEvents
+                        )
+                    )
                 ) {
                     Text(
                         text = stringResource(R.string.world_sheet_empty),
@@ -394,7 +454,7 @@ fun WorldStatusSheet(
                             Text(text = "• $line")
                         }
                     }
-                    val observableEvents = worldObservableEventsForPlace(activeView)
+                    val observableEvents = activeObservableEvents
                     if (observableEvents.isNotEmpty()) {
                         HorizontalDivider(
                             color = MaterialTheme.colorScheme.outlineVariant
