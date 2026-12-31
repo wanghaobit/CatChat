@@ -1025,6 +1025,7 @@ def test_launcher_stage2_dispatch_reserved_words_and_purge(
         "trash",
         "doctor",
         "backup",
+        "world",
         "gateway",
         "chat",
         "bots",

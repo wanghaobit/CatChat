@@ -926,7 +926,7 @@ class CatChatAdapter(ChannelAdapter):
             )
         ).hexdigest()[:12]
         external_id = (
-            f"world:{event_type}:{proposal_id or scene_id or digest}"
+            f"world:{event_type}:{proposal_id or scene_id or ''}:{digest}"
         )
         meta: dict[str, Any] = {
             "event": event_type,

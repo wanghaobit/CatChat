@@ -22,6 +22,7 @@ from . import (
     bot_cli,
     cli_utils,
     onboarding,
+    world_cli,
 )
 from . import doctor as doctor_module
 from .channels.cli_client import run_cli_session
@@ -102,6 +103,12 @@ def run_backup(
     return backup_module.run_backup(home, args=args)
 
 
+def run_world(
+    home: Path, args: Sequence[str] | None = None
+) -> int:
+    return world_cli.run_world_command(home, args=args)
+
+
 def _handle_init(home: Path, args: Sequence[str]) -> int:
     if any(arg in {"-h", "--help"} for arg in args):
         print(INIT_HELP_TEXT)
@@ -142,6 +149,14 @@ def _handle_backup(home: Path, args: Sequence[str]) -> int:
         return 1
 
 
+def _handle_world(home: Path, args: Sequence[str]) -> int:
+    try:
+        return run_world(home, args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
 RESERVED_COMMANDS = {
     "start",
     "stop",
@@ -157,6 +172,7 @@ RESERVED_COMMANDS = {
     "trash",
     "doctor",
     "backup",
+    "world",
     "gateway",
     "chat",
     "bots",
@@ -181,6 +197,8 @@ HELP_TEXT = (
     "  catchat bots [--config|-c <path>]       列出配置的 Bot（在线时显示运行态）\n"
     "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
     "                                          无损快进更新代码并按需优雅重启\n"
+    "  catchat world inspect [--bot <name_or_id>] [--json] [--home <dir>]\n"
+    "                                          查看世界状态诊断（活跃场景、成员态、提案、变迁）\n"
     "  catchat gateway start|stop|restart|status|logs\n"
     "                                          兼容旧网关子命令（等价于顶层命令）\n"
     "  catchat --help | -h | help              显示本帮助\n"
@@ -219,6 +237,8 @@ HELP_TEXT_EN_BASE = (
     "  catchat bots [--config|-c <path>]       List configured Bots and runtime state\n"
     "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
     "                                          Lossless fast-forward self-update\n"
+    "  catchat world inspect [--bot <name_or_id>] [--json] [--home <dir>]\n"
+    "                                          Inspect world state diagnostics\n"
     "  catchat gateway start|stop|restart|status|logs\n"
     "  catchat --help | -h | help              Show this help\n\n"
 )
@@ -238,6 +258,8 @@ HELP_TEXT_ZH_TW_BASE = (
     "  catchat bots [--config|-c <path>]       列出設定的 Bot（在線顯示執行狀態）\n"
     "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
     "                                          無損快轉更新程式碼並視需要重啟\n"
+    "  catchat world inspect [--bot <name_or_id>] [--json] [--home <dir>]\n"
+    "                                          檢視世界狀態診斷（活躍場景、成員態、提案、變遷）\n"
     "  catchat gateway start|stop|restart|status|logs\n"
     "  catchat --help | -h | help              顯示本說明\n\n"
 )
@@ -2144,6 +2166,12 @@ def main(
     args = list(sys.argv[1:] if argv is None else argv)
     resolved_home = resolve_home(home)
     try:
+        if args and args[0] == "world":
+            world_args = args[1:]
+            explicit_home = world_cli.extract_home_argument(world_args)
+            world_home = explicit_home or resolved_home
+            prepare_environment(world_home)
+            return _handle_world(world_home, world_args)
         prepare_environment(resolved_home)
         if not args:
             return run_chat(resolved_home, None, None)

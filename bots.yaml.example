@@ -11,6 +11,11 @@ runtime:
   chat_server_url: "${CATCHAT_SERVER_URL:-http://127.0.0.1:8787}"
   # Bot workspace directory / Bot 工作区根目录
   bots_dir: "./bots"
+  # World State engine (experimental, default off) / 共享世界状态引擎（实验开关，默认关闭）
+  # 开启后启用 4 个 Default-No 世界工具、Zone C 轻锚点与漏报兜底
+  world_state_enabled: false
+  # Fallback extractor only applies when world_state_enabled is true / 仅总开关开启时生效
+  world_fallback_enabled: true
 
 # Global timezone / 全局时区（留空回退系统本地时区；单 Bot 可用 timezone 覆盖）
 timezone: "${CATCHAT_TIMEZONE:-Asia/Shanghai}"

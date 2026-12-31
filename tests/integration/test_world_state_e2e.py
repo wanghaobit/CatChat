@@ -1,0 +1,1046 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import socket
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+import uvicorn
+
+from agent_runtime import launcher
+from agent_runtime.actor import BotActor
+from agent_runtime.channels.base import CHANNEL_GROUP
+from agent_runtime.config import (
+    BotConfig,
+    LlmConfig,
+    RuntimeConfig,
+    RuntimeDefaults,
+    SkillsPolicyConfig,
+)
+from agent_runtime.llm_client import LLMResponse, LLMUsage
+from agent_runtime.main import AgentRuntimeManager
+from agent_runtime.tool_registry import TurnContext
+from chat_server.app import create_app
+from chat_server.config import ServerConfig
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _wait_until(
+    predicate: Any, timeout: float = 10.0, label: str = ""
+) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        value = predicate()
+        if asyncio.iscoroutine(value):
+            value = await value
+        if value:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError(f"condition not met before timeout: {label}")
+        await asyncio.sleep(0.03)
+
+
+async def _start_uvicorn(
+    app: Any, port: int
+) -> tuple[uvicorn.Server, asyncio.Task[Any]]:
+    config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        access_log=False,
+        lifespan="on",
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    await _wait_until(lambda: server.started, timeout=8.0, label="uvicorn")
+    return server, task
+
+
+async def _stop_uvicorn(
+    server: uvicorn.Server, task: asyncio.Task[Any]
+) -> None:
+    server.should_exit = True
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=8.0)
+    except Exception:  # noqa: BLE001
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                pass
+
+
+class _MainLLM:
+    def __init__(self, bot_id: str) -> None:
+        self.bot_id = bot_id
+        self.reply_text = "好的。"
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        json_mode: bool = False,
+        model_override: str | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "messages": messages,
+                "tools": tools,
+                "json_mode": json_mode,
+                "model_override": model_override,
+                "max_tokens": max_tokens,
+            }
+        )
+        if json_mode:
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "interest_score": 0,
+                        "relevance_score": 0,
+                        "social_fit": "already_covered",
+                        "action": "silent",
+                        "reason": "E2E silent triage",
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=LLMUsage(),
+            )
+        if tools is not None:
+            return LLMResponse(
+                content=self.reply_text, usage=LLMUsage()
+            )
+        return LLMResponse(content="摘要", usage=LLMUsage())
+
+
+class _FallbackTriageLLM:
+    def __init__(
+        self, payload: dict[str, Any], *, block: bool = False
+    ) -> None:
+        self.payload = payload
+        self.calls: list[dict[str, Any]] = []
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        if not block:
+            self.release.set()
+
+    async def complete(
+        self, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> LLMResponse:
+        self.calls.append({"messages": messages, **kwargs})
+        self.started.set()
+        await self.release.wait()
+        return LLMResponse(
+            content=json.dumps(self.payload, ensure_ascii=False),
+            usage=LLMUsage(),
+        )
+
+
+def _bot_headers(account_id: str, token: str) -> dict[str, str]:
+    return {
+        "X-Bot-Account": account_id,
+        "Authorization": f"Bearer {token}",
+    }
+
+
+def _ctx(
+    *,
+    channel_type: str,
+    channel_id: str,
+    label: str,
+    latest_msg_id: str | None = None,
+    user_id: str = "",
+    user_text: str = "",
+) -> TurnContext:
+    events = []
+    if latest_msg_id:
+        events.append(
+            {
+                "sender_type": "user",
+                "sender_id": user_id,
+                "external_msg_id": latest_msg_id,
+                "content": user_text,
+            }
+        )
+    return TurnContext(
+        channel_type=channel_type,
+        channel_id=channel_id,
+        channel_label=label,
+        latest_trigger_msg_id=latest_msg_id,
+        batch_events=events,
+    )
+
+
+def _session_events(store: Any) -> list[dict[str, Any]]:
+    epoch = store.get_current_epoch()
+    epoch_id = int(epoch["epoch_id"]) if epoch else 0
+    return [dict(event) for event in store.list_epoch_events(epoch_id, None)]
+
+
+def _has_passive_scene_event(
+    store: Any, actor_name: str, needle: str
+) -> bool:
+    for event in _session_events(store):
+        meta = event.get("meta")
+        if not isinstance(meta, dict):
+            try:
+                meta = json.loads(event.get("meta_json") or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+        content = str(event.get("content") or "")
+        if (
+            meta.get("passive_only") is True
+            and meta.get("world_event") == "world.scene.updated"
+            and actor_name in content
+            and needle in content
+        ):
+            return True
+    return False
+
+
+def _local_hhmm(ts_ms: int) -> tuple[int, int]:
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=TZ)
+    return dt.hour, dt.minute
+
+
+def _expected_routine(ts_ms: int) -> tuple[str, str]:
+    hour, minute = _local_hhmm(ts_ms)
+    minutes = hour * 60 + minute
+    if minutes >= 23 * 60 + 30 or minutes < 7 * 60 + 30:
+        return ("夜间网吧", "通宵打游戏")
+    return ("科技园工位", "写代码上班")
+
+
+async def test_world_state_stage3_full_e2e(
+    tmp_path: Path,
+) -> None:
+    env_snapshot = dict(os.environ)
+    home = tmp_path / "home"
+    data_dir = home / "data"
+    home.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    server_port = _free_port()
+    server_config = ServerConfig(
+        host="127.0.0.1",
+        port=server_port,
+        data_dir=data_dir,
+        jwt_secret="world-state-e2e-secret-key-at-least-32-chars",
+        admin_username="admin",
+        admin_password="admin-pass",
+        default_timezone="Asia/Shanghai",
+        world_state_enabled=True,
+        world_proposal_ttl_minutes=20,
+        world_user_note_cooldown_seconds=180,
+    )
+    chat_app = create_app(server_config)
+    base_ms = int(time.time() * 1000)
+    clock_state = {"now": base_ms}
+    chat_app.state.world.clock = lambda: clock_state["now"]
+    server, server_task = await _start_uvicorn(
+        chat_app, server_port
+    )
+    base_url = f"http://127.0.0.1:{server_port}"
+    http = httpx.AsyncClient(
+        base_url=base_url, timeout=20.0, trust_env=False
+    )
+    manager: AgentRuntimeManager | None = None
+    try:
+        # ------------------------------------------------------------------
+        # Seed admin, human user, 3 bots and a group conversation.
+        # ------------------------------------------------------------------
+        login = await http.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-pass"},
+        )
+        assert login.status_code == 200, login.text
+        admin_headers = {
+            "Authorization": f"Bearer {login.json()['accessToken']}"
+        }
+        user_resp = await http.post(
+            "/api/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "wangh",
+                "displayName": "王同学",
+                "password": "user-pass",
+            },
+        )
+        assert user_resp.status_code == 201, user_resp.text
+        user_id = user_resp.json()["user"]["id"]
+        user_login = await http.post(
+            "/api/auth/login",
+            json={"username": "wangh", "password": "user-pass"},
+        )
+        assert user_login.status_code == 200, user_login.text
+        user_token = user_login.json()["accessToken"]
+        user_headers = {
+            "Authorization": f"Bearer {user_token}"
+        }
+        bot_specs = (
+            ("xiaohe", "苏禾", "温柔细心"),
+            ("nanzhi", "南枝", "安静爱听歌"),
+            ("chengsha", "程飒", "爱连麦打游戏"),
+        )
+        bot_records: dict[str, dict[str, Any]] = {}
+        for account_id, display_name, bio in bot_specs:
+            resp = await http.post(
+                "/api/admin/bots",
+                headers=admin_headers,
+                json={
+                    "accountId": account_id,
+                    "displayName": display_name,
+                    "bio": bio,
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            payload = resp.json()
+            bot_records[account_id] = {
+                "id": payload["bot"]["id"],
+                "token": payload["token"],
+                "displayName": display_name,
+                "accountId": account_id,
+                "headers": _bot_headers(
+                    account_id, payload["token"]
+                ),
+            }
+        xiaohe = bot_records["xiaohe"]
+        nanzhi = bot_records["nanzhi"]
+        chengsha = bot_records["chengsha"]
+        group_resp = await http.post(
+            "/api/conversations",
+            headers=user_headers,
+            json={
+                "type": "group",
+                "title": "今晚聚餐群",
+                "botIds": [xiaohe["id"], nanzhi["id"], chengsha["id"]],
+            },
+        )
+        assert group_resp.status_code == 201, group_resp.text
+        group_id = group_resp.json()["conversation"]["id"]
+        direct_c = await http.post(
+            "/api/conversations",
+            headers=user_headers,
+            json={"type": "direct", "botIds": [chengsha["id"]]},
+        )
+        assert direct_c.status_code in (200, 201), direct_c.text
+        direct_c_id = direct_c.json()["conversation"]["id"]
+
+        # ------------------------------------------------------------------
+        # Start 3 real BotActor instances with real CatChatAdapters.
+        # ------------------------------------------------------------------
+        runtime_config = RuntimeConfig(
+            control_host="127.0.0.1",
+            control_port=_free_port(),
+            chat_server_url=base_url,
+            bots_dir=tmp_path / "bots",
+            timezone="Asia/Shanghai",
+            world_state_enabled=True,
+            world_fallback_enabled=True,
+            defaults=RuntimeDefaults(
+                llm=LlmConfig(
+                    base_url=f"{base_url}/v1",
+                    api_key="",
+                    model="e2e-mock",
+                    triage_model="e2e-triage",
+                ),
+                skills=SkillsPolicyConfig(),
+            ),
+            bots=[
+                BotConfig(
+                    id="xiaohe",
+                    display_name="苏禾",
+                    account_id="xiaohe",
+                    bot_token=xiaohe["token"],
+                    bio="温柔细心",
+                    timezone="Asia/Shanghai",
+                    heartbeat={"enabled": False},
+                    memory_curator={"enabled": False},
+                ),
+                BotConfig(
+                    id="nanzhi",
+                    display_name="南枝",
+                    account_id="nanzhi",
+                    bot_token=nanzhi["token"],
+                    bio="安静爱听歌",
+                    timezone="Asia/Shanghai",
+                    heartbeat={"enabled": False},
+                    memory_curator={"enabled": False},
+                ),
+                BotConfig(
+                    id="chengsha",
+                    display_name="程飒",
+                    account_id="chengsha",
+                    bot_token=chengsha["token"],
+                    bio="爱连麦打游戏",
+                    timezone="Asia/Shanghai",
+                    heartbeat={"enabled": False},
+                    memory_curator={"enabled": False},
+                ),
+            ],
+        )
+        llms = {
+            bot.id: _MainLLM(bot.id) for bot in runtime_config.bots
+        }
+        manager = AgentRuntimeManager(
+            runtime_config,
+            llm_factory=lambda bot, _cfg: llms[bot.id],
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+            feed_read_delay_range=(0.0, 0.0),
+            start_control_bus=False,
+        )
+        await manager.start()
+        actors: dict[str, BotActor] = manager.actors
+
+        async def _all_online() -> bool:
+            resp = await http.get("/api/bots", headers=user_headers)
+            if resp.status_code != 200:
+                return False
+            online = {
+                bot["accountId"]: bool(bot.get("online"))
+                for bot in resp.json().get("bots", [])
+            }
+            return all(
+                online.get(name)
+                for name in ("xiaohe", "nanzhi", "chengsha")
+            )
+
+        await _wait_until(
+            _all_online, timeout=10.0, label="bots online"
+        )
+
+        # ------------------------------------------------------------------
+        # 1) Home + cross-midnight routine + transient expiry after +20m.
+        # ------------------------------------------------------------------
+        ctx_a = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            user_id=user_id,
+        )
+        setup_a = await actors["xiaohe"].world_tools.update_my_presence(
+            home_location="城南老小区单间",
+            home_activity="宅家休息",
+            routine_slots=[
+                {
+                    "start": "23:30",
+                    "end": "07:30",
+                    "location": "夜间网吧",
+                    "activity": "通宵打游戏",
+                },
+                {
+                    "start": "07:30",
+                    "end": "23:30",
+                    "location": "科技园工位",
+                    "activity": "写代码上班",
+                },
+            ],
+            ctx=ctx_a,
+        )
+        assert setup_a.get("ok") is True
+        view_a_setup = (
+            await http.get(
+                "/internal/world/view",
+                headers=xiaohe["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_a_setup["self"]["homeLocation"] == "城南老小区单间"
+        assert len(view_a_setup["self"]["routineSlots"]) == 2
+        assert view_a_setup["self"]["needsHomeSetup"] is False
+
+        transient_a = await actors["xiaohe"].world_tools.update_my_presence(
+            location="公司洗手间",
+            activity="上厕所",
+            tier="transient",
+            ttl_minutes=15,
+            ctx=ctx_a,
+        )
+        assert transient_a.get("ok") is True
+        view_a_transient = (
+            await http.get(
+                "/internal/world/view",
+                headers=xiaohe["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_a_transient["self"]["location"] == "公司洗手间"
+        assert view_a_transient["self"]["tier"] == "transient"
+
+        clock_state["now"] = base_ms + 20 * 60 * 1000
+        view_a_settled = (
+            await http.get(
+                "/internal/world/view",
+                headers=xiaohe["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        expected_loc, expected_act = _expected_routine(
+            clock_state["now"]
+        )
+        assert view_a_settled["self"]["location"] == expected_loc
+        assert view_a_settled["self"]["activity"] == expected_act
+        assert view_a_settled["self"]["confidence"] == "routine"
+        assert view_a_settled["self"]["tier"] != "transient"
+        assert "公司洗手间" in view_a_settled["self"][
+            "lastTransitionNote"
+        ]
+        assert "现已回来" in view_a_settled["self"][
+            "lastTransitionNote"
+        ]
+        assert view_a_settled["scene"] is None
+
+        # Reset server clock back near real time for later fallback
+        # if_not_updated_since comparisons and CLI local inspection.
+        clock_state["now"] = int(time.time() * 1000)
+
+        # ------------------------------------------------------------------
+        # 2) Group message + concurrent coalescing + Fog-of-War.
+        # ------------------------------------------------------------------
+        invite_text = "今晚一起去城西火锅店吃火锅吧"
+        send_resp = await http.post(
+            f"/api/conversations/{group_id}/messages",
+            headers=user_headers,
+            json={
+                "type": "text",
+                "text": invite_text,
+                "clientNonce": "e2e-invite-1",
+            },
+        )
+        assert send_resp.status_code == 201, send_resp.text
+        trigger_msg_id = str(
+            send_resp.json()["message"]["id"]
+        )
+
+        async def _members_cached() -> bool:
+            return all(
+                bool(
+                    manager.adapters[bot_id]._conversation_members.get(
+                        group_id
+                    )
+                )
+                for bot_id in ("xiaohe", "nanzhi", "chengsha")
+            )
+
+        await _wait_until(
+            _members_cached, timeout=8.0, label="group members cached"
+        )
+        await asyncio.sleep(0.3)
+
+        # Bot C stays alone at home desk.
+        ctx_c_home = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        await actors["chengsha"].world_tools.update_my_presence(
+            location="家里书桌",
+            activity="看书",
+            tier="stable",
+            ttl_minutes=240,
+            home_location="家里书桌",
+            home_activity="看书",
+            ctx=ctx_c_home,
+        )
+
+        ctx_a_group = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        ctx_b_group = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        first = await actors["xiaohe"].world_tools.propose_activity(
+            targets=["用户"],
+            mode="physical",
+            location="城西火锅店",
+            activity="吃火锅",
+            ttl_minutes=90,
+            proposer_is_user=True,
+            ctx=ctx_a_group,
+        )
+        second = await actors["nanzhi"].world_tools.propose_activity(
+            targets=["用户"],
+            mode="physical",
+            location="城西火锅店",
+            activity="吃火锅",
+            ttl_minutes=90,
+            proposer_is_user=True,
+            ctx=ctx_b_group,
+        )
+        assert first.get("ok") is True and second.get("ok") is True
+        assert second.get("coalesced") is True
+        assert second.get("joinedExistingScene") is True
+        assert second["scene"]["id"] == first["scene"]["id"]
+        inspect_after_dinner = (
+            await http.get(
+                "/api/admin/world/inspect",
+                headers=admin_headers,
+            )
+        )
+        assert inspect_after_dinner.status_code == 200
+        dinner_snapshot = inspect_after_dinner.json()
+        assert len(dinner_snapshot["scenes"]) == 1
+        assert len(dinner_snapshot["proposals"]) == 1
+        assert dinner_snapshot["scenes"][0]["location"] == "城西火锅店"
+        assert dinner_snapshot["scenes"][0]["activity"] == "吃火锅"
+        dinner_members = {
+            member["actorId"]
+            for member in dinner_snapshot["scenes"][0]["members"]
+        }
+        assert xiaohe["id"] in dinner_members
+        assert nanzhi["id"] in dinner_members
+        assert user_id in dinner_members
+        assert chengsha["id"] not in dinner_members
+
+        # Fog-of-War: C's view and Zone C prompt never see dinner details.
+        view_c_http = await http.get(
+            "/internal/world/view",
+            headers=chengsha["headers"],
+            params={"timezone": "Asia/Shanghai"},
+        )
+        assert view_c_http.status_code == 200
+        view_c = view_c_http.json()
+        view_c_text = json.dumps(view_c, ensure_ascii=False)
+        assert "城西火锅店" not in view_c_text
+        assert "苏禾" not in view_c_text
+        assert "南枝" not in view_c_text
+        assert view_c["scene"] is None
+        assert view_c["self"]["location"] == "家里书桌"
+
+        llms["chengsha"].reply_text = "在家看书呢。"
+        before_c_calls = len(llms["chengsha"].calls)
+        direct_send = await http.post(
+            f"/api/conversations/{direct_c_id}/messages",
+            headers=user_headers,
+            json={
+                "type": "text",
+                "text": "你现在在家干什么呢？",
+                "clientNonce": "e2e-c-zonec-1",
+            },
+        )
+        assert direct_send.status_code == 201, direct_send.text
+
+        async def _c_main_called() -> bool:
+            return len(llms["chengsha"].calls) > before_c_calls
+
+        await _wait_until(
+            _c_main_called, timeout=8.0, label="C direct reply"
+        )
+        await _wait_until(
+            lambda: any(
+                event.get("visibility") == "self_sent"
+                and "在家看书呢" in str(event.get("content") or "")
+                for event in _session_events(actors["chengsha"].store)
+            ),
+            timeout=8.0,
+            label="C reply stored",
+        )
+        c_zone_prompt = str(
+            llms["chengsha"].calls[-1]["messages"][-1].get(
+                "content", ""
+            )
+        )
+        assert "位置：家里书桌" in c_zone_prompt
+        assert "城西火锅店" not in c_zone_prompt
+        assert "苏禾" not in c_zone_prompt
+        assert "南枝" not in c_zone_prompt
+        assert "同处：无" in c_zone_prompt
+
+        # ------------------------------------------------------------------
+        # 3) A leaves early -> B gets passive WS scene update, no chatter.
+        # ------------------------------------------------------------------
+        b_llm_calls_before_leave = len(llms["nanzhi"].calls)
+        b_events_before_leave = _session_events(actors["nanzhi"].store)
+        ctx_a_leave = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        leave_result = await actors[
+            "xiaohe"
+        ].world_tools.update_my_presence(
+            location="城南老小区单间",
+            activity="回家休息",
+            tier="stable",
+            ttl_minutes=240,
+            ctx=ctx_a_leave,
+        )
+        assert leave_result.get("ok") is True
+        assert leave_result.get("leftSceneId")
+        await _wait_until(
+            lambda: _has_passive_scene_event(
+                actors["nanzhi"].store, "苏禾", "离开"
+            ),
+            timeout=8.0,
+            label="B passive leave event",
+        )
+        await asyncio.sleep(0.25)
+        assert len(llms["nanzhi"].calls) == b_llm_calls_before_leave
+        b_events_after_leave = _session_events(
+            actors["nanzhi"].store
+        )
+        assert not any(
+            event.get("visibility") == "self_sent"
+            and event.get("seq")
+            not in {
+                item.get("seq") for item in b_events_before_leave
+            }
+            for event in b_events_after_leave
+        )
+        view_b_after_leave = (
+            await http.get(
+                "/internal/world/view",
+                headers=nanzhi["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_b_after_leave["scene"] is not None
+        assert view_b_after_leave["scene"]["location"] == "城西火锅店"
+        companion_ids = {
+            item["actorId"]
+            for item in view_b_after_leave["scene"]["companions"]
+        }
+        assert xiaohe["id"] not in companion_ids
+        view_a_after_leave = (
+            await http.get(
+                "/internal/world/view",
+                headers=xiaohe["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_a_after_leave["scene"] is None
+        assert view_a_after_leave["self"]["location"] == "城南老小区单间"
+        assert view_a_after_leave["self"]["activity"] == "回家休息"
+
+        # ------------------------------------------------------------------
+        # 4) Virtual co-play preserves distinct personal locations.
+        # ------------------------------------------------------------------
+        ctx_b_virtual = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        virtual_prop = await actors[
+            "nanzhi"
+        ].world_tools.propose_activity(
+            targets=["程飒"],
+            mode="virtual",
+            location="线上语音房",
+            activity="连麦打游戏",
+            ttl_minutes=90,
+            ctx=ctx_b_virtual,
+        )
+        assert virtual_prop.get("ok") is True
+        virtual_proposal_id = virtual_prop["proposal"]["id"]
+        assert virtual_prop["proposal"]["status"] == "proposed"
+
+        ctx_c_virtual = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「今晚聚餐群」",
+            latest_msg_id=trigger_msg_id,
+            user_id=user_id,
+            user_text=invite_text,
+        )
+        virtual_accept = await actors[
+            "chengsha"
+        ].world_tools.respond_proposal(
+            proposal_id=virtual_proposal_id,
+            decision="accept",
+            ctx=ctx_c_virtual,
+        )
+        assert virtual_accept.get("ok") is True
+        assert virtual_accept["proposal"]["status"] == "committed"
+        assert virtual_accept["scene"]["mode"] == "virtual"
+
+        view_b_virtual = (
+            await http.get(
+                "/internal/world/view",
+                headers=nanzhi["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        view_c_virtual = (
+            await http.get(
+                "/internal/world/view",
+                headers=chengsha["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_b_virtual["scene"]["mode"] == "virtual"
+        assert view_b_virtual["scene"]["location"] == "线上语音房"
+        assert view_b_virtual["scene"]["activity"] == "连麦打游戏"
+        assert view_c_virtual["scene"]["mode"] == "virtual"
+        assert view_c_virtual["self"]["location"] == "家里书桌"
+        assert view_c_virtual["self"]["personalLocation"] == "家里书桌"
+        assert (
+            view_b_virtual["self"]["location"]
+            == view_b_virtual["self"]["personalLocation"]
+        )
+        assert (
+            view_b_virtual["self"]["personalLocation"]
+            != view_c_virtual["self"]["personalLocation"]
+        )
+        b_companions = {
+            item["actorId"]
+            for item in view_b_virtual["scene"]["companions"]
+        }
+        c_companions = {
+            item["actorId"]
+            for item in view_c_virtual["scene"]["companions"]
+        }
+        assert chengsha["id"] in b_companions
+        assert nanzhi["id"] in c_companions
+
+        # ------------------------------------------------------------------
+        # 5) Missed "- I'm going to shower" triggers async fallback write,
+        #    with zero Session Zone A/B pollution.
+        # ------------------------------------------------------------------
+        blocking_triage = _FallbackTriageLLM(
+            {
+                "has_real_state_change": True,
+                "subject": "self",
+                "location": "家里浴室",
+                "activity": "洗澡",
+                "tier": "transient",
+                "ttl_minutes": 30,
+                "reason": "Bot 明说去洗澡",
+            },
+            block=True,
+        )
+        actors["chengsha"].triage_llm = blocking_triage
+        llms["chengsha"].reply_text = "我去洗个澡啦，等会聊"
+        epoch_before = dict(
+            actors["chengsha"].store.get_current_epoch() or {}
+        )
+        before_reply_calls = len(llms["chengsha"].calls)
+        shower_send = await http.post(
+            f"/api/conversations/{direct_c_id}/messages",
+            headers=user_headers,
+            json={
+                "type": "text",
+                "text": "那你现在准备干嘛呀？",
+                "clientNonce": "e2e-c-shower-1",
+            },
+        )
+        assert shower_send.status_code == 201, shower_send.text
+        await _wait_until(
+            lambda: len(llms["chengsha"].calls) > before_reply_calls,
+            timeout=8.0,
+            label="C shower reply turn",
+        )
+        await _wait_until(
+            lambda: blocking_triage.started.is_set(),
+            timeout=8.0,
+            label="fallback triage started",
+        )
+        await _wait_until(
+            lambda: any(
+                event.get("visibility") == "self_sent"
+                and "我去洗个澡啦" in str(event.get("content") or "")
+                for event in _session_events(actors["chengsha"].store)
+            ),
+            timeout=8.0,
+            label="C shower reply stored",
+        )
+        events_during_fallback = _session_events(
+            actors["chengsha"].store
+        )
+        assert (
+            actors["chengsha"].store.get_current_epoch()["frozen_zone_a"]
+            == epoch_before["frozen_zone_a"]
+        )
+        blocking_triage.release.set()
+        await actors[
+            "chengsha"
+        ].world_fallback_extractor.wait_for_pending()
+        events_after_fallback = _session_events(
+            actors["chengsha"].store
+        )
+        assert events_after_fallback == events_during_fallback
+        assert (
+            actors["chengsha"].store.get_current_epoch()["frozen_zone_a"]
+            == epoch_before["frozen_zone_a"]
+        )
+        assert len(blocking_triage.calls) == 1
+        assert blocking_triage.calls[0]["max_tokens"] == 120
+        fallback_audits = actors["chengsha"].store.list_audit_logs(
+            event_type="world_fallback"
+        )
+        assert any(
+            item["detail"].get("applied") is True
+            and item["detail"].get("subject") == "self"
+            for item in fallback_audits
+        )
+        view_c_after_shower = (
+            await http.get(
+                "/internal/world/view",
+                headers=chengsha["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+        ).json()
+        assert view_c_after_shower["self"]["personalLocation"] == "家里浴室"
+        assert view_c_after_shower["self"]["personalActivity"] == "洗澡"
+        assert view_c_after_shower["self"]["location"] == "家里浴室"
+
+        # ------------------------------------------------------------------
+        # 6) Admin HTTP inspect + permission matrix + CLI inspect.
+        # ------------------------------------------------------------------
+        admin_inspect = await http.get(
+            "/api/admin/world/inspect",
+            headers=admin_headers,
+        )
+        assert admin_inspect.status_code == 200
+        admin_snapshot = admin_inspect.json()
+        for key in (
+            "enabled",
+            "nowMs",
+            "scenes",
+            "actors",
+            "proposals",
+            "recentTransitions",
+        ):
+            assert key in admin_snapshot
+        assert admin_snapshot["scenes"]
+        assert admin_snapshot["actors"]
+        assert admin_snapshot["proposals"]
+        assert admin_snapshot["recentTransitions"]
+        c_actor_row = next(
+            actor
+            for actor in admin_snapshot["actors"]
+            if actor["actorType"] == "bot"
+            and actor["actorId"] == chengsha["id"]
+        )
+        assert c_actor_row["personalLocation"] == "家里浴室"
+        assert c_actor_row["personalActivity"] == "洗澡"
+        assert c_actor_row["tier"] == "transient"
+        assert c_actor_row["confidence"] == "inferred"
+
+        normal_user_inspect = await http.get(
+            "/api/admin/world/inspect",
+            headers=user_headers,
+        )
+        assert normal_user_inspect.status_code == 403
+        assert (
+            normal_user_inspect.json()["error"]["code"] == "FORBIDDEN"
+        )
+        bot_token_inspect = await http.get(
+            "/api/admin/world/inspect",
+            headers=xiaohe["headers"],
+        )
+        assert bot_token_inspect.status_code == 401
+        assert (
+            bot_token_inspect.json()["error"]["code"]
+            == "UNAUTHORIZED"
+        )
+
+        # CLI local DB diagnostics (also works while server is online).
+        (home / ".env").write_text(
+            "CATCHAT_WORLD_STATE_ENABLED=true\n"
+            "CATCHAT_DATA_DIR=./data\n"
+            "CATCHAT_LANGUAGE=zh-CN\n",
+            encoding="utf-8",
+        )
+        os.environ["CATCHAT_WORLD_STATE_ENABLED"] = "true"
+        os.environ["CATCHAT_LANGUAGE"] = "zh-CN"
+        os.environ["CATCHAT_DATA_DIR"] = str(data_dir)
+
+        json_buf = io.StringIO()
+        with contextlib.redirect_stdout(json_buf):
+            cli_code = await asyncio.to_thread(
+                launcher.main,
+                [
+                    "world",
+                    "inspect",
+                    "--json",
+                    "--home",
+                    str(home),
+                ],
+                home=home,
+            )
+        assert cli_code == 0, json_buf.getvalue()
+        cli_snapshot = json.loads(json_buf.getvalue())
+        for key in (
+            "enabled",
+            "nowMs",
+            "scenes",
+            "actors",
+            "proposals",
+            "recentTransitions",
+        ):
+            assert key in cli_snapshot
+        assert cli_snapshot["scenes"]
+        assert cli_snapshot["proposals"]
+        assert cli_snapshot["recentTransitions"]
+        assert any(
+            actor["actorId"] == xiaohe["id"]
+            for actor in cli_snapshot["actors"]
+        )
+
+        bot_buf = io.StringIO()
+        with contextlib.redirect_stdout(bot_buf):
+            cli_code_bot = await asyncio.to_thread(
+                launcher.main,
+                [
+                    "world",
+                    "inspect",
+                    "--bot",
+                    "xiaohe",
+                    "--home",
+                    str(home),
+                ],
+                home=home,
+            )
+        assert cli_code_bot == 0, bot_buf.getvalue()
+        bot_output = bot_buf.getvalue()
+        assert "苏禾" in bot_output
+        assert "城南老小区单间" in bot_output
+        assert "活跃场景" in bot_output
+        assert "最近状态变迁" in bot_output
+    finally:
+        if manager is not None:
+            try:
+                await manager.stop()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        await http.aclose()
+        await _stop_uvicorn(server, server_task)
+        os.environ.clear()
+        os.environ.update(env_snapshot)
