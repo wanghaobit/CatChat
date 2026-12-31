@@ -12,6 +12,7 @@ from .auth import verify_bot_token
 from .config import ServerConfig
 from .db import ChatDatabase
 from .deps import (
+    get_current_user,
     get_db,
     get_hub,
     require_admin,
@@ -22,6 +23,7 @@ from .schemas import (
     WorldProposalCreateRequest,
     WorldProposalRespondRequest,
     WorldUserNoteRequest,
+    WorldUserPresenceUpdateRequest,
 )
 from .world_state import WorldStateArbitrator
 
@@ -92,18 +94,37 @@ async def _dispatch_events(
     for event in events or []:
         if not isinstance(event, Mapping):
             continue
-        recipients = event.get("botIds") or event.get("recipientBotIds") or []
-        if isinstance(recipients, str):
-            recipients = [recipients]
+        bot_recipients = (
+            event.get("botIds") or event.get("recipientBotIds") or []
+        )
+        if isinstance(bot_recipients, str):
+            bot_recipients = [bot_recipients]
+        user_recipients = (
+            event.get("userIds") or event.get("recipientUserIds") or []
+        )
+        if isinstance(user_recipients, str):
+            user_recipients = [user_recipients]
         payload = {
             key: value
             for key, value in event.items()
-            if key not in {"botIds", "recipientBotIds"}
+            if key
+            not in {
+                "botIds",
+                "recipientBotIds",
+                "userIds",
+                "recipientUserIds",
+            }
         }
-        for bot_id in recipients:
+        for bot_id in bot_recipients:
             bot_key = str(bot_id or "").strip()
             if bot_key:
                 await hub.send_to_bot(bot_key, payload)
+        sender = getattr(hub, "send_to_user", None)
+        if callable(sender):
+            for user_id in user_recipients:
+                user_key = str(user_id or "").strip()
+                if user_key:
+                    await sender(user_key, payload)
 
 
 @router.get("/internal/world/view")
@@ -143,6 +164,10 @@ async def world_update_me(
         ttl_minutes=payload.ttl_minutes,
         leave_scene=payload.leave_scene,
         leave_mode=payload.leave_mode,
+        scene_action=payload.scene_action,
+        visibility=payload.visibility,
+        movement_state=payload.movement_state,
+        destination=payload.destination,
         home_location=payload.home_location,
         home_activity=payload.home_activity,
         routine_slots=payload.routine_slots,
@@ -226,9 +251,10 @@ async def world_user_note(
     payload: WorldUserNoteRequest,
     bot: dict[str, Any] = Depends(get_world_bot),
     db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
     world: WorldStateArbitrator = Depends(_world),
 ) -> dict[str, Any]:
-    return await db.write_transaction(
+    result = await db.write_transaction(
         world.note_user_presence,
         str(bot["id"]),
         user_id=payload.user_id,
@@ -240,7 +266,77 @@ async def world_user_note(
         source_message_ts=payload.source_message_ts,
         if_not_updated_since=payload.if_not_updated_since,
         source=payload.source,
+        presence_action=payload.presence_action,
+        destination=payload.destination,
     )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+        response = dict(result)
+        response.pop("events", None)
+        return response
+    return dict(result)
+
+
+@router.get("/api/world/me")
+async def user_world_me(
+    request: Request,
+    timezone: str | None = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    config: ServerConfig = request.app.state.config
+    if not config.world_state_enabled:
+        return {"enabled": False}
+    view, events = await db.write_transaction(
+        world.project_user_view_with_events,
+        str(user["id"]),
+        None,
+        timezone,
+    )
+    await _dispatch_events(hub, events)
+    response = dict(view)
+    response.pop("events", None)
+    return response
+
+
+@router.put("/api/world/me")
+async def user_world_update_me(
+    request: Request,
+    payload: WorldUserPresenceUpdateRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    config: ServerConfig = request.app.state.config
+    if not config.world_state_enabled:
+        raise ApiError(
+            "WORLD_STATE_DISABLED",
+            "世界状态功能未开启",
+            404,
+        )
+    result = await db.write_transaction(
+        world.update_user_presence_api,
+        str(user["id"]),
+        action=payload.action,
+        location=payload.location,
+        activity=payload.activity,
+        destination=payload.destination,
+        ttl_minutes=payload.ttl_minutes,
+        timezone=payload.timezone,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+        response = dict(result)
+        response.pop("events", None)
+        return response
+    return dict(result)
 
 
 @router.get("/api/admin/world/inspect")

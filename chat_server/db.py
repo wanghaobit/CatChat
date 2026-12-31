@@ -184,6 +184,18 @@ CREATE TABLE IF NOT EXISTS feed_notifications (
 CREATE INDEX IF NOT EXISTS idx_feed_notif_recipient
     ON feed_notifications(recipient_user_id, created_at DESC, id DESC);
 
+CREATE TABLE IF NOT EXISTS world_places (
+    id TEXT PRIMARY KEY,
+    normalized_name TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
+    owner_actor_key TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_world_places_updated
+    ON world_places(updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS world_scenes (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL CHECK (mode IN ('physical', 'virtual')) DEFAULT 'physical',
@@ -193,6 +205,8 @@ CREATE TABLE IF NOT EXISTS world_scenes (
     status TEXT NOT NULL CHECK (status IN ('active', 'ended')) DEFAULT 'active',
     conversation_id TEXT,
     trigger_message_id TEXT,
+    place_id TEXT REFERENCES world_places(id) ON DELETE SET NULL,
+    visibility TEXT NOT NULL DEFAULT 'open',
     created_by_type TEXT NOT NULL CHECK (created_by_type IN ('user', 'bot', 'system')),
     created_by_id TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
@@ -204,6 +218,8 @@ CREATE INDEX IF NOT EXISTS idx_world_scenes_status_exp
     ON world_scenes(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_world_scenes_conv
     ON world_scenes(conversation_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_world_scenes_place
+    ON world_scenes(place_id);
 
 CREATE TABLE IF NOT EXISTS world_actors (
     actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'bot')),
@@ -211,6 +227,11 @@ CREATE TABLE IF NOT EXISTS world_actors (
     scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
     physical_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
     virtual_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    place_id TEXT REFERENCES world_places(id) ON DELETE SET NULL,
+    movement_state TEXT NOT NULL DEFAULT 'present' CHECK (movement_state IN ('present', 'en_route', 'unknown')),
+    destination_place_id TEXT,
+    destination_location TEXT,
+    last_encounter_greet_at INTEGER,
     personal_location TEXT NOT NULL DEFAULT 'unknown',
     personal_activity TEXT NOT NULL DEFAULT 'unknown',
     tier TEXT NOT NULL CHECK (tier IN ('transient', 'activity', 'stable', 'unknown')) DEFAULT 'unknown',
@@ -237,6 +258,8 @@ CREATE INDEX IF NOT EXISTS idx_world_actors_physical_scene
     ON world_actors(physical_scene_id);
 CREATE INDEX IF NOT EXISTS idx_world_actors_virtual_scene
     ON world_actors(virtual_scene_id);
+CREATE INDEX IF NOT EXISTS idx_world_actors_place
+    ON world_actors(place_id);
 
 CREATE TABLE IF NOT EXISTS world_proposals (
     id TEXT PRIMARY KEY,
@@ -389,6 +412,7 @@ class ChatDatabase:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA busy_timeout = 5000")
             self._migrate_messages_table_for_card_support()
+            self._migrate_world_place_columns_before_schema()
             self._migrate_world_actor_columns_before_schema()
             self.conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
@@ -398,6 +422,81 @@ class ChatDatabase:
     def _table_columns(self, table: str) -> set[str]:
         rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {str(row["name"]) for row in rows}
+
+    def _migrate_world_place_columns_before_schema(self) -> None:
+        """Create/migrate place columns before SCHEMA_SQL builds indexes."""
+
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS world_places (
+                id TEXT PRIMARY KEY,
+                normalized_name TEXT NOT NULL UNIQUE,
+                display_name TEXT NOT NULL,
+                visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
+                owner_actor_key TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_world_places_updated "
+            "ON world_places(updated_at DESC)"
+        )
+        scene_exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'world_scenes'"
+        ).fetchone()
+        if scene_exists is not None:
+            scene_columns = self._table_columns("world_scenes")
+            for column, definition in (
+                (
+                    "place_id",
+                    "TEXT REFERENCES world_places(id) ON DELETE SET NULL",
+                ),
+                ("visibility", "TEXT NOT NULL DEFAULT 'open'"),
+            ):
+                if column not in scene_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE world_scenes ADD COLUMN "
+                        f"{column} {definition}"
+                    )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_scenes_place "
+                "ON world_scenes(place_id)"
+            )
+        actor_exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'world_actors'"
+        ).fetchone()
+        if actor_exists is not None:
+            actor_columns = self._table_columns("world_actors")
+            for column, definition in (
+                (
+                    "place_id",
+                    "TEXT REFERENCES world_places(id) ON DELETE SET NULL",
+                ),
+                (
+                    "movement_state",
+                    (
+                        "TEXT NOT NULL DEFAULT 'present' "
+                        "CHECK (movement_state IN "
+                        "('present', 'en_route', 'unknown'))"
+                    ),
+                ),
+                ("destination_place_id", "TEXT"),
+                ("destination_location", "TEXT"),
+                ("last_encounter_greet_at", "INTEGER"),
+            ):
+                if column not in actor_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE world_actors ADD COLUMN "
+                        f"{column} {definition}"
+                    )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_actors_place "
+                "ON world_actors(place_id)"
+            )
 
     def _migrate_world_actor_columns_before_schema(self) -> None:
         """Add new world_actors columns before SCHEMA_SQL creates indexes."""
@@ -567,6 +666,29 @@ class ChatDatabase:
         """Additive, backwards-compatible column migrations for old databases."""
 
         self._migrate_card_actions_table_for_shared_support()
+        self._migrate_world_place_columns_before_schema()
+        world_scene_columns = self._table_columns("world_scenes")
+        if world_scene_columns:
+            for column, definition in (
+                (
+                    "place_id",
+                    "TEXT REFERENCES world_places(id) ON DELETE SET NULL",
+                ),
+                ("visibility", "TEXT NOT NULL DEFAULT 'open'"),
+            ):
+                if column not in world_scene_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE world_scenes ADD COLUMN "
+                        f"{column} {definition}"
+                    )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_scenes_place "
+                "ON world_scenes(place_id)"
+            )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_world_places_updated "
+            "ON world_places(updated_at DESC)"
+        )
         world_actor_columns = self._table_columns("world_actors")
         if world_actor_columns:
             for column, definition in (
@@ -583,6 +705,21 @@ class ChatDatabase:
                 ("transient_expires_at", "INTEGER"),
                 ("source_conversation_id", "TEXT"),
                 ("last_source_message_ts", "INTEGER"),
+                (
+                    "place_id",
+                    "TEXT REFERENCES world_places(id) ON DELETE SET NULL",
+                ),
+                (
+                    "movement_state",
+                    (
+                        "TEXT NOT NULL DEFAULT 'present' "
+                        "CHECK (movement_state IN "
+                        "('present', 'en_route', 'unknown'))"
+                    ),
+                ),
+                ("destination_place_id", "TEXT"),
+                ("destination_location", "TEXT"),
+                ("last_encounter_greet_at", "INTEGER"),
             ):
                 if column not in world_actor_columns:
                     self.conn.execute(
@@ -596,6 +733,10 @@ class ChatDatabase:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_world_actors_virtual_scene "
                 "ON world_actors(virtual_scene_id)"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_actors_place "
+                "ON world_actors(place_id)"
             )
             # Backfill dual pointers from legacy single pointer by scene mode.
             self.conn.execute(

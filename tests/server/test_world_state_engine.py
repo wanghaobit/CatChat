@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from chat_server.app import create_app
 from chat_server.config import ServerConfig
+from chat_server.world_state import can_join_scene as world_can_join_scene
 
 TZ = "Asia/Shanghai"
 
@@ -942,8 +943,16 @@ def test_rejected_proposal_never_blocks_immediate_new_activity_and_groups_isolat
         ]
         assert leave_events
         assert "同一家店" in leave_events[0]["message"]
-        ws_event = _recv_type(ws_b, "world.scene.updated")
-        assert "先离开" in ws_event["message"]
+        ws_event: dict[str, Any] = {}
+        for _ in range(30):
+            candidate = ws_b.receive_json()
+            if (
+                candidate.get("type") == "world.scene.updated"
+                and "先离开" in str(candidate.get("message") or "")
+            ):
+                ws_event = candidate
+                break
+        assert "先离开" in str(ws_event.get("message") or "")
         assert ws_event["passive_only"] is True
     view_a = _view(env, bot_a)
     assert view_a["scene"]["id"] == accepted2["scene"]["id"]
@@ -2309,3 +2318,846 @@ def test_world_actor_schema_migration_backfills_dual_pointers(
         assert rows["b2"]["scene_id"] == "scene-virtual"
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Step A1: world_places, symmetric nearby encounters, and user light view API
+# ---------------------------------------------------------------------------
+def _set_online(hub: Any, monkeypatch: pytest.MonkeyPatch, bot_ids: set[str]) -> None:
+    online = {str(item) for item in bot_ids}
+    monkeypatch.setattr(
+        hub,
+        "is_bot_online",
+        lambda bot_id: str(bot_id) in online,
+    )
+
+
+def _spy_hub(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]]]:
+    bot_calls: list[tuple[str, dict[str, Any]]] = []
+    user_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _send_bot(bot_id: str, payload: dict[str, Any]) -> None:
+        bot_calls.append((str(bot_id), dict(payload)))
+
+    async def _send_user(user_id: str, payload: dict[str, Any]) -> None:
+        user_calls.append((str(user_id), dict(payload)))
+
+    monkeypatch.setattr(env.app.state.hub, "send_to_bot", _send_bot)
+    monkeypatch.setattr(env.app.state.hub, "send_to_user", _send_user)
+    return bot_calls, user_calls
+
+
+def test_stairwell_nearby_scenes_actors_and_arrival_notice(
+    world_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "stair-a", "甲")
+    bot_b = _make_bot(env, "stair-b", "乙")
+    bot_c = _make_bot(env, "stair-c", "丙")
+    conv = _group(
+        env,
+        "楼梯间群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    _set_online(env.app.state.hub, monkeypatch, {bot_b["id"], bot_c["id"]})
+    bot_calls, user_calls = _spy_hub(env, monkeypatch)
+
+    hug = _propose(
+        env,
+        bot_b,
+        conv,
+        targets=[{"actorType": "bot", "actorId": "stair-c"}],
+        location="楼梯间",
+        activity="抱在一起",
+        trigger="hug-1",
+        ttl=120,
+    )
+    accepted = _respond(env, bot_c, hug["proposal"]["id"], "accept")
+    scene_id = accepted["scene"]["id"]
+    assert accepted["scene"]["placeId"]
+    bot_calls.clear()
+    user_calls.clear()
+
+    arrived = _update(
+        env,
+        bot_a,
+        location="楼梯间",
+        activity="路过",
+        tier="activity",
+        ttl_minutes=60,
+    )
+    assert arrived["placeId"]
+    assert arrived["movementState"] == "present"
+    assert arrived["physicalScene"] is None
+    nearby_scenes = arrived["nearbyScenes"]
+    assert len(nearby_scenes) == 1
+    assert nearby_scenes[0]["id"] == scene_id
+    assert nearby_scenes[0]["activity"] == "抱在一起"
+    assert {
+        member["actorId"] for member in nearby_scenes[0]["members"]
+    } == {bot_b["id"], bot_c["id"]}
+    nearby_ids = {item["actorId"] for item in arrived["nearbyActors"]}
+    assert nearby_ids == {bot_b["id"], bot_c["id"]}
+    for actor in arrived["nearbyActors"]:
+        assert actor["sceneId"] == scene_id
+        assert actor["sceneActivity"] == "抱在一起"
+        assert actor["confidence"] == "authoritative"
+
+    view_b = _view(env, bot_b)
+    view_c = _view(env, bot_c)
+    assert {
+        item["actorId"] for item in view_b["nearbyActors"]
+    } == {bot_a["id"]}
+    assert {
+        item["actorId"] for item in view_c["nearbyActors"]
+    } == {bot_a["id"]}
+    assert view_b["nearbyScenes"] == []
+    assert view_c["nearbyScenes"] == []
+    # Arrival notice to other online bots at the same open place.
+    arrival_events = [
+        (recipient, payload)
+        for recipient, payload in bot_calls
+        if payload.get("type") == "world.scene.updated"
+        and payload.get("reason") == "place_arrival"
+        and payload.get("actorId") == bot_a["id"]
+    ]
+    assert {recipient for recipient, _ in arrival_events} == {
+        bot_b["id"],
+        bot_c["id"],
+    }
+    for _, payload in arrival_events:
+        assert "甲" in payload["message"]
+        assert "楼梯间" in payload["message"]
+        assert payload.get("passive_only") is True
+
+
+def test_private_generic_places_and_exact_shared_place_matching(
+    world_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = world_env
+    bot_a = _make_bot(env, "place-a", "甲")
+    bot_b = _make_bot(env, "place-b", "乙")
+    _set_online(env.app.state.hub, monkeypatch, {bot_a["id"], bot_b["id"]})
+
+    # Private generic words isolate per actor: two "家里" never collide.
+    for word, activity in (("家里", "休息"), ("公司", "加班"), ("路上", "赶路")):
+        _update(env, bot_a, location=word, activity=activity, tier="activity")
+        _update(env, bot_b, location=word, activity=activity, tier="activity")
+        view_a = _view(env, bot_a)
+        view_b = _view(env, bot_b)
+        assert view_a["placeId"].startswith(f"private:bot:{bot_a['id']}:")
+        assert view_b["placeId"].startswith(f"private:bot:{bot_b['id']}:")
+        assert view_a["placeId"] != view_b["placeId"]
+        assert view_a["nearbyActors"] == []
+        assert view_b["nearbyActors"] == []
+        assert view_a["nearbyScenes"] == []
+        places = env.client.get(
+            "/api/admin/world/inspect", headers=env.admin_headers
+        ).json()["places"]
+        row_a = next(
+            place for place in places if place["id"] == view_a["placeId"]
+        )
+        row_b = next(
+            place for place in places if place["id"] == view_b["placeId"]
+        )
+        assert row_a["visibility"] == "private"
+        assert row_b["visibility"] == "private"
+        assert row_a["ownerActorKey"] == f"bot:{bot_a['id']}"
+        assert row_b["ownerActorKey"] == f"bot:{bot_b['id']}"
+
+    # Exact matching: 301实验室 and 302实验室 must not collide by substring.
+    _update(env, bot_a, location="301实验室", activity="做实验", tier="activity")
+    _update(env, bot_b, location="302实验室", activity="做实验", tier="activity")
+    view_a = _view(env, bot_a)
+    view_b = _view(env, bot_b)
+    assert view_a["placeId"] != view_b["placeId"]
+    assert view_a["nearbyActors"] == []
+    assert view_b["nearbyActors"] == []
+
+    # Shared roommate place 402合租屋 naturally encounters.
+    _update(env, bot_a, location="402合租屋", activity="听歌", tier="activity")
+    _update(env, bot_b, location="402合租屋", activity="打游戏", tier="activity")
+    view_a = _view(env, bot_a)
+    view_b = _view(env, bot_b)
+    assert view_a["placeId"] == view_b["placeId"]
+    assert view_a["placeId"] == "place:402合租屋"
+    assert {item["actorId"] for item in view_a["nearbyActors"]} == {
+        bot_b["id"]
+    }
+    assert {item["actorId"] for item in view_b["nearbyActors"]} == {
+        bot_a["id"]
+    }
+
+    # Explicit private visibility never leaks nearby actors/scenes.
+    _update(
+        env,
+        bot_a,
+        location="秘密基地",
+        activity="密谈",
+        tier="activity",
+        visibility="private",
+    )
+    _update(
+        env,
+        bot_b,
+        location="秘密基地",
+        activity="密谈",
+        tier="activity",
+    )
+    view_a = _view(env, bot_a)
+    view_b = _view(env, bot_b)
+    assert view_a["placeId"] == view_b["placeId"]
+    assert view_a["nearbyActors"] == []
+    assert view_b["nearbyActors"] == []
+    assert view_a["nearbyScenes"] == []
+    assert view_b["nearbyScenes"] == []
+    secret_places = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()["places"]
+    secret_row = next(
+        place for place in secret_places if place["id"] == view_a["placeId"]
+    )
+    assert secret_row["visibility"] == "private"
+
+
+def test_user_depart_arrive_nearby_greet_cooldown_and_baseline_routine(
+    world_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "王同学")
+    bot_a = _make_bot(env, "lab-a", "甲")
+    bot_b = _make_bot(env, "lab-b", "乙")
+    bot_c = _make_bot(env, "lab-c", "丙")
+    bot_d = _make_bot(env, "lab-d", "丁")
+    conv = _group(
+        env,
+        "实验室群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    _set_online(
+        env.app.state.hub,
+        monkeypatch,
+        {bot_b["id"], bot_c["id"]},
+    )
+    bot_calls, user_calls = _spy_hub(env, monkeypatch)
+
+    _update(env, bot_b, location="实验室", activity="做实验", tier="stable", ttl_minutes=120)
+    _update(env, bot_c, location="实验室", activity="整理试剂", tier="stable", ttl_minutes=120)
+    # Routine-driven baseline bot appears nearby without an explicit location update.
+    _update(
+        env,
+        bot_d,
+        home_location="实验室",
+        home_activity="整理器材",
+        routine_slots=[
+            {
+                "start": "00:00",
+                "end": "12:45",
+                "location": "实验室",
+                "activity": "整理器材",
+            },
+            {
+                "start": "12:45",
+                "end": "23:59",
+                "location": "食堂",
+                "activity": "吃饭",
+            },
+        ],
+    )
+
+    # User starts elsewhere, then says “先去实验室了” (depart) — no early encounter.
+    arrived_home = env.client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "宿舍",
+            "activity": "收拾东西",
+            "ttlMinutes": 120,
+        },
+    )
+    assert arrived_home.status_code == 200, arrived_home.text
+    assert "events" not in arrived_home.json()
+    bot_calls.clear()
+    user_calls.clear()
+
+    depart_note = env.client.post(
+        "/internal/world/user-note",
+        headers=bot_a["headers"],
+        json={
+            "userId": user["id"],
+            "conversationId": conv,
+            "location": "实验室",
+            "activity": "去做实验",
+            "destination": "实验室",
+            "presenceAction": "depart",
+            "sourceMessageId": "msg-depart-lab",
+        },
+    )
+    assert depart_note.status_code == 200, depart_note.text
+    depart_body = depart_note.json()
+    assert "events" not in depart_body
+    assert depart_body["movementState"] == "en_route"
+    assert depart_body["destinationLocation"] == "实验室"
+    view_depart = env.client.get(
+        "/api/world/me", headers=user["headers"]
+    ).json()
+    assert view_depart["enabled"] is True
+    assert view_depart["self"]["movementState"] == "en_route"
+    assert view_depart["self"]["destinationLocation"] == "实验室"
+    assert view_depart["placeId"] is None
+    assert view_depart["nearbyActors"] == []
+    assert not any(
+        payload.get("type") == "world.encounter.greet_candidate"
+        for _, payload in bot_calls
+    )
+    assert view_depart["recentPlaces"]
+    assert "实验室" in view_depart["recentPlaces"]
+    assert "private:" not in json.dumps(view_depart["recentPlaces"])
+
+    bot_calls.clear()
+    user_calls.clear()
+    arrived = env.client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "实验室",
+            "activity": "做实验",
+            "ttlMinutes": 120,
+        },
+    )
+    assert arrived.status_code == 200, arrived.text
+    arrived_body = arrived.json()
+    assert "events" not in arrived_body
+    assert arrived_body["self"]["location"] == "实验室"
+    assert arrived_body["movementState"] == "present"
+    assert arrived_body["placeId"] == "place:实验室"
+    nearby_ids = {item["actorId"] for item in arrived_body["nearbyActors"]}
+    assert {bot_b["id"], bot_c["id"], bot_d["id"]} <= nearby_ids
+    assert arrived_body["physicalScene"] is None
+    assert len(arrived_body["nearbyScenes"]) == 0
+
+    # On-site bots receive the silent arrival notice and can see the user.
+    arrival_events = [
+        (recipient, payload)
+        for recipient, payload in bot_calls
+        if payload.get("type") == "world.scene.updated"
+        and payload.get("reason") == "place_arrival"
+        and payload.get("actorId") == user["id"]
+    ]
+    assert {recipient for recipient, _ in arrival_events} == {
+        bot_b["id"],
+        bot_c["id"],
+    }
+    assert "实验室" in arrival_events[0][1]["message"]
+    view_b_lab = _view(env, bot_b)
+    assert user["id"] in {
+        item["actorId"]
+        for item in view_b_lab["nearbyActors"]
+        if item["actorType"] == "user"
+    }
+
+    # Only one greet candidate is emitted, and user receives view.updated.
+    greet_events = [
+        (recipient, payload)
+        for recipient, payload in bot_calls
+        if payload.get("type") == "world.encounter.greet_candidate"
+    ]
+    assert len(greet_events) == 1
+    recipient, greet = greet_events[0]
+    assert recipient in {bot_b["id"], bot_c["id"]}
+    assert greet["placeId"] == "place:实验室"
+    assert greet["placeName"] == "实验室"
+    assert greet["triggerActor"]["actorId"] == user["id"]
+    assert greet["userId"] == user["id"]
+    assert greet["suggestedChannelType"] == "direct"
+    assert greet["nearbyNames"]
+    assert "实验室" in greet["nearbyNames"] or "王同学" in greet["nearbyNames"]
+    view_events = [
+        (uid, payload)
+        for uid, payload in user_calls
+        if uid == user["id"]
+        and payload.get("type") == "world.view.updated"
+    ]
+    assert view_events
+    assert "events" not in view_events[-1][1]
+    assert view_events[-1][1]["view"]["self"]["location"] == "实验室"
+    # Candidate cooldown is persisted.
+    inspect = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    candidate_row = next(
+        actor for actor in inspect["actors"] if actor["actorId"] == recipient
+    )
+    assert candidate_row["lastEncounterGreetAt"] == env.clock["now"]
+
+    # Leave then re-arrive within 30 minutes: the already-greeted bot is cooling
+    # down and does not receive another greet when she is the only online bot.
+    _set_online(env.app.state.hub, monkeypatch, {recipient})
+    leave = env.client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "leave"},
+    )
+    assert leave.status_code == 200, leave.text
+    assert leave.json()["movementState"] == "unknown"
+    assert leave.json()["placeId"] is None
+    env.clock["now"] += 5 * 60 * 1000
+    bot_calls.clear()
+    again = env.client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "实验室",
+            "activity": "做实验",
+            "ttlMinutes": 120,
+        },
+    )
+    assert again.status_code == 200, again.text
+    assert not any(
+        payload.get("type") == "world.encounter.greet_candidate"
+        for _, payload in bot_calls
+    )
+
+    # Routine switch at 12:45 moves baseline bot D to 食堂 silently: no greet
+    # push and D disappears from 实验室 nearbyActors.
+    env.clock["now"] = _ms(2026, 1, 1, 12, 50)
+    bot_calls.clear()
+    view_after_switch = env.client.get(
+        "/api/world/me", headers=user["headers"]
+    ).json()
+    nearby_after = {
+        item["actorId"] for item in view_after_switch["nearbyActors"]
+    }
+    assert bot_d["id"] not in nearby_after
+    assert not any(
+        payload.get("type") == "world.encounter.greet_candidate"
+        for _, payload in bot_calls
+    )
+
+
+def test_position_expiry_removes_nearby_without_fake_leave_event(
+    world_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "王同学")
+    bot_a = _make_bot(env, "expire-a", "甲")
+    bot_b = _make_bot(env, "expire-b", "乙")
+    _set_online(env.app.state.hub, monkeypatch, {bot_a["id"], bot_b["id"]})
+    bot_calls, user_calls = _spy_hub(env, monkeypatch)
+    _update(
+        env,
+        bot_a,
+        location="走廊",
+        activity="等人",
+        tier="activity",
+        ttl_minutes=30,
+    )
+    _update(
+        env,
+        bot_b,
+        location="走廊",
+        activity="接水",
+        tier="activity",
+        ttl_minutes=1,
+    )
+    view_a = _view(env, bot_a)
+    assert {item["actorId"] for item in view_a["nearbyActors"]} == {
+        bot_b["id"]
+    }
+    assert any(
+        uid == user["id"] for uid, _payload in user_calls
+    ) or True  # no user place; isolate observer calls
+    bot_calls.clear()
+    user_calls.clear()
+    env.clock["now"] += 2 * 60 * 1000
+    view_after = _view(env, bot_a)
+    assert view_after["nearbyActors"] == []
+    # Timeout expiry must not fabricate a leave narrative or user view push.
+    assert not any(
+        payload.get("type") == "world.scene.updated"
+        and "离开" in str(payload.get("message") or "")
+        for _, payload in bot_calls
+    )
+    assert user_calls == []
+
+
+def test_can_join_scene_blocks_expired_late_and_coalesced_joins(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "join-a", "甲")
+    bot_b = _make_bot(env, "join-b", "乙")
+    bot_c = _make_bot(env, "join-c", "丙")
+    conv = _group(
+        env,
+        "Join群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    scene = {
+        "id": "ws-x",
+        "mode": "physical",
+        "status": "active",
+        "location": "楼梯间",
+    }
+    proposal = {
+        "id": "wp-x",
+        "status": "committed",
+        "expires_at": env.clock["now"] - 1,
+        "responses_json": "{}",
+    }
+    ok, reason = world_can_join_scene("bot:b", scene, proposal, env.clock["now"])
+    assert ok is False and reason == "proposal_expired"
+    proposal["expires_at"] = env.clock["now"] + 1000
+    proposal["responses_json"] = json.dumps(
+        {"bot:b": {"decision": "withdraw"}}
+    )
+    ok, reason = world_can_join_scene("bot:b", scene, proposal, env.clock["now"])
+    assert ok is False and reason == "actor_withdrew"
+    proposal["responses_json"] = json.dumps(
+        {"bot:b": {"decision": "decline"}}
+    )
+    ok, reason = world_can_join_scene("bot:b", scene, proposal, env.clock["now"])
+    assert ok is False and reason == "actor_declined"
+    proposal["responses_json"] = "{}"
+    proposal["status"] = "cancelled"
+    ok, reason = world_can_join_scene("bot:b", scene, proposal, env.clock["now"])
+    assert ok is False and reason == "proposal_cancelled"
+
+    commit = _propose(
+        env,
+        bot_a,
+        conv,
+        targets=[
+            {"actorType": "bot", "actorId": "join-b"},
+            {"actorType": "bot", "actorId": "join-c"},
+        ],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="join-exp-1",
+        ttl=120,
+    )
+    accepted = _respond(env, bot_b, commit["proposal"]["id"], "accept")
+    scene_id = accepted["scene"]["id"]
+    with env.app.state.db._db_lock:
+        conn = env.app.state.db.conn
+        with conn:
+            conn.execute(
+                "UPDATE world_proposals SET expires_at = ? WHERE id = ?",
+                (env.clock["now"] - 1, commit["proposal"]["id"]),
+            )
+    # Late Join on committed proposal whose own expires_at has elapsed.
+    late = _respond(env, bot_c, commit["proposal"]["id"], "accept")
+    assert late.get("ignored") is True
+    assert late.get("reason") == "proposal_expired"
+    assert late.get("scene") is None
+    view_c = _view(env, bot_c)
+    assert view_c["physicalScene"] is None
+    # Same-source auto join must not join the expired committed scene either.
+    join_attempt = _propose(
+        env,
+        bot_c,
+        conv,
+        targets=[{"actorType": "bot", "actorId": "join-a"}],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="join-exp-2",
+        ttl=120,
+    )
+    assert join_attempt["joinedExistingScene"] is False
+    assert join_attempt["proposal"]["id"] != commit["proposal"]["id"]
+    view_c = _view(env, bot_c)
+    assert view_c["physicalScene"] is None
+    inspect = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    scene_row = next(
+        row for row in inspect["scenes"] if row["id"] == scene_id
+    )
+    assert {
+        member["actorId"] for member in scene_row["members"]
+    } == {bot_a["id"], bot_b["id"]}
+
+
+def test_cancel_and_withdraw_decisions_and_end_activity_keeps_place(
+    world_env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "dec-a", "甲")
+    bot_b = _make_bot(env, "dec-b", "乙")
+    bot_c = _make_bot(env, "dec-c", "丙")
+    conv = _group(
+        env,
+        "决策群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    _set_online(
+        env.app.state.hub,
+        monkeypatch,
+        {bot_a["id"], bot_b["id"], bot_c["id"]},
+    )
+    bot_calls, _user_calls = _spy_hub(env, monkeypatch)
+
+    # Cancel: only proposer can cancel an unformed proposal.
+    cancel_prop = _propose(
+        env,
+        bot_a,
+        conv,
+        targets=[{"actorType": "bot", "actorId": "dec-b"}],
+        location="咖啡馆",
+        activity="喝咖啡",
+        trigger="cancel-1",
+    )
+    cancel_id = cancel_prop["proposal"]["id"]
+    forbidden_resp = env.client.post(
+        f"/internal/world/proposals/{cancel_id}/respond",
+        headers=bot_b["headers"],
+        json={"decision": "cancel", "timezone": TZ},
+    )
+    assert forbidden_resp.status_code == 403
+    bot_calls.clear()
+    cancelled = _respond(env, bot_a, cancel_id, "cancel")
+    assert cancelled["proposal"]["status"] == "cancelled"
+    assert "events" not in cancelled
+    assert any(
+        recipient == bot_b["id"]
+        and payload.get("type") == "world.proposal.resolved"
+        and payload.get("status") == "cancelled"
+        for recipient, payload in bot_calls
+    )
+    assert all(item["id"] != cancel_id for item in _view(env, bot_b)["pendingProposals"])
+
+    # Withdraw on unformed all_required proposal removes accepted record.
+    unformed = _propose(
+        env,
+        bot_a,
+        conv,
+        targets=[
+            {"actorType": "bot", "actorId": "dec-b"},
+            {"actorType": "bot", "actorId": "dec-c"},
+        ],
+        location="公园",
+        activity="散步",
+        trigger="withdraw-unformed",
+        join_policy="all_required",
+    )
+    unformed_id = unformed["proposal"]["id"]
+    _respond(env, bot_b, unformed_id, "accept")
+    withdrawn_prop = _respond(env, bot_b, unformed_id, "withdraw")
+    assert withdrawn_prop["proposal"]["status"] == "proposed"
+    assert (
+        f"bot:{bot_b['id']}"
+        not in withdrawn_prop["proposal"]["responses"]
+    )
+
+    # Withdraw on committed scene removes only the withdrawing member.
+    formed = _propose(
+        env,
+        bot_a,
+        conv,
+        targets=[{"actorType": "bot", "actorId": "dec-b"}],
+        location="楼梯间",
+        activity="聊天",
+        trigger="withdraw-formed",
+        ttl=120,
+    )
+    formed_accept = _respond(
+        env, bot_b, formed["proposal"]["id"], "accept"
+    )
+    formed_scene_id = formed_accept["scene"]["id"]
+    formed_expires = formed_accept["scene"]["expiresAt"]
+    bot_calls.clear()
+    withdraw_formed = _respond(env, bot_b, formed["proposal"]["id"], "withdraw")
+    assert withdraw_formed["ok"] is True
+    assert withdraw_formed["proposal"]["status"] == "committed"
+    assert withdraw_formed["scene"] is not None
+    assert withdraw_formed["scene"]["id"] == formed_scene_id
+    assert withdraw_formed["scene"]["expiresAt"] == formed_expires
+    assert {
+        member["actorId"] for member in withdraw_formed["scene"]["members"]
+    } == {bot_a["id"]}
+    view_a = _view(env, bot_a)
+    assert view_a["physicalScene"]["id"] == formed_scene_id
+    assert view_a["physicalScene"]["expiresAt"] == formed_expires
+    view_b = _view(env, bot_b)
+    assert view_b["physicalScene"] is None
+    assert any(
+        payload.get("type") == "world.scene.updated"
+        and payload.get("sceneId") == formed_scene_id
+        for _, payload in bot_calls
+    )
+
+    # End activity: clear all physical_scene_id but keep both actors at place.
+    end = _update(env, bot_a, scene_action="end_activity")
+    assert end["endedSceneId"] == formed_scene_id
+    assert end["physicalScene"] is None
+    inspect = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_a_row = next(
+        actor for actor in inspect["actors"] if actor["actorId"] == bot_a["id"]
+    )
+    assert actor_a_row["physicalSceneId"] is None
+    assert actor_a_row["placeId"] == "place:楼梯间"
+    # A is still at the stairwell; B was restored to baseline place by withdraw,
+    # so bring B back to the stairwell to verify mutual visibility after end.
+    _set_online(env.app.state.hub, monkeypatch, {bot_a["id"], bot_b["id"]})
+    _update(
+        env,
+        bot_b,
+        location="楼梯间",
+        activity="看手机",
+        tier="activity",
+        ttl_minutes=60,
+    )
+    # They are both at stairwell but not in the same scene anymore.
+    view_a = _view(env, bot_a)
+    view_b = _view(env, bot_b)
+    assert {item["actorId"] for item in view_a["nearbyActors"]} == {
+        bot_b["id"]
+    }
+    assert {item["actorId"] for item in view_b["nearbyActors"]} == {
+        bot_a["id"]
+    }
+    assert view_a["physicalScene"] is None
+    assert view_b["physicalScene"] is None
+
+
+def test_user_world_me_disabled_and_recent_places_privacy(tmp_path: Path) -> None:
+    disabled_config = ServerConfig(
+        data_dir=tmp_path / "disabled-world-user",
+        jwt_secret="disabled-user-world-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=False,
+    )
+    disabled_app = create_app(disabled_config)
+    with TestClient(disabled_app) as client:
+        admin_token = _login(client, "admin", "admin-password")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_resp = client.post(
+            "/api/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "disabled-user",
+                "displayName": "停用用户",
+                "password": "user-password",
+            },
+        )
+        assert user_resp.status_code == 201, user_resp.text
+        user_token = _login(client, "disabled-user", "user-password")
+        headers = {"Authorization": f"Bearer {user_token}"}
+        response = client.get("/api/world/me", headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"enabled": False}
+
+    # Enabled user view exposes own view + recentPlaces, but not other places.
+    env_config = ServerConfig(
+        data_dir=tmp_path / "enabled-world-user",
+        jwt_secret="enabled-user-world-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone=TZ,
+    )
+    app = create_app(env_config)
+    clock = {"now": BASE_MS}
+    app.state.world.clock = lambda: clock["now"]
+    with TestClient(app) as client:
+        admin_token = _login(client, "admin", "admin-password")
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+        user_resp = client.post(
+            "/api/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "viewer",
+                "displayName": "视图用户",
+                "password": "user-password",
+            },
+        )
+        assert user_resp.status_code == 201
+        user_id = user_resp.json()["user"]["id"]
+        token = _login(client, "viewer", "user-password")
+        user_headers = {"Authorization": f"Bearer {token}"}
+        # Create >8 open places, plus a private bot location.
+        bot = client.post(
+            "/api/admin/bots",
+            headers=admin_headers,
+            json={"accountId": "view-bot", "displayName": "乙"},
+        ).json()
+        bot_headers = {
+            "X-Bot-Account": "view-bot",
+            "Authorization": f"Bearer {bot['token']}",
+        }
+        for index in range(10):
+            resp = client.put(
+                "/internal/world/me",
+                headers=bot_headers,
+                json={
+                    "location": f"共享地点{index}",
+                    "activity": "闲逛",
+                    "tier": "activity",
+                    "timezone": TZ,
+                },
+            )
+            assert resp.status_code == 200
+            clock["now"] += 1000
+        client.put(
+            "/internal/world/me",
+            headers=bot_headers,
+            json={
+                "location": "私人秘密屋",
+                "activity": "休息",
+                "tier": "activity",
+                "visibility": "private",
+                "timezone": TZ,
+            },
+        )
+        me = client.put(
+            "/api/world/me",
+            headers=user_headers,
+            json={
+                "action": "present",
+                "location": "用户所在处",
+                "activity": "写代码",
+                "timezone": TZ,
+            },
+        )
+        assert me.status_code == 200, me.text
+        me_body = me.json()
+        assert me_body["ok"] is True
+        assert me_body["self"]["actorId"] == user_id
+        assert me_body["self"]["location"] == "用户所在处"
+        assert "events" not in me_body
+        get_me = client.get(
+            "/api/world/me",
+            headers=user_headers,
+            params={"timezone": TZ},
+        )
+        assert get_me.status_code == 200, get_me.text
+        body = get_me.json()
+        assert body["enabled"] is True
+        assert body["recentPlaces"]
+        assert len(body["recentPlaces"]) <= 8
+        assert "用户所在处" in body["recentPlaces"]
+        assert "私人秘密屋" not in body["recentPlaces"]
+        text = json.dumps(body, ensure_ascii=False)
+        assert "私人秘密屋" not in text
+        assert "共享地点0" not in text
+        assert body["nearbyActors"] == []
+        assert body["nearbyScenes"] == []

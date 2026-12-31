@@ -62,7 +62,7 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     db = ChatDatabase(config)
     coord = GroupCoordinator(config)
     hub = WebSocketHub(config, db, coord=coord)
-    world = WorldStateArbitrator(db, config)
+    world = WorldStateArbitrator(db, config, hub=hub)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:

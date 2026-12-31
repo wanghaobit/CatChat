@@ -478,6 +478,10 @@ class WorldPresenceUpdateRequest(CamelModel):
     ttl_minutes: int | None = None
     leave_scene: bool | None = None
     leave_mode: Literal["physical", "virtual", "all"] | None = None
+    scene_action: Literal["leave", "end_activity"] | None = None
+    visibility: Literal["open", "private"] | None = None
+    movement_state: Literal["present", "en_route"] | None = None
+    destination: str | None = None
     home_location: str | None = None
     home_activity: str | None = None
     routine_slots: list[dict[str, Any]] | None = None
@@ -517,3 +521,14 @@ class WorldUserNoteRequest(CamelModel):
     source_message_ts: int | None = None
     if_not_updated_since: int | None = None
     source: str = "tool"
+    presence_action: Literal["present", "depart", "leave"] = "present"
+    destination: str | None = None
+
+
+class WorldUserPresenceUpdateRequest(CamelModel):
+    action: Literal["present", "depart", "leave"] = "present"
+    location: str | None = None
+    activity: str | None = None
+    destination: str | None = None
+    ttl_minutes: int | None = None
+    timezone: str | None = None
