@@ -17,8 +17,17 @@ from typing import Any
 
 import httpx
 
+from . import backup as backup_module
+from . import (
+    bot_cli,
+    cli_utils,
+    onboarding,
+)
+from . import doctor as doctor_module
 from .channels.cli_client import run_cli_session
+from .cli_i18n import cli_t, resolve_cli_language
 from .config import RuntimeConfig, load_config, load_dotenv_if_present
+from .trash_manager import list_trashed_bots, purge_expired_trash
 
 DEFAULT_UPDATE_REMOTE = "git@github.com:wanghaobit/CatChat.git"
 DEFAULT_UPDATE_BRANCH = "main"
@@ -37,12 +46,117 @@ def env_first(
             return str(value)
     return default
 
+
+def _launcher_language(home: Path | None = None) -> str:
+    try:
+        merged = cli_utils.home_env(home or resolve_home())
+        return resolve_cli_language(env=merged)
+    except Exception:  # noqa: BLE001
+        return resolve_cli_language()
+
+
+def _help_text(language: str) -> str:
+    if language == "zh-TW":
+        return (
+            HELP_TEXT_ZH_TW_BASE
+            + cli_t("zh-TW", "launcher.help_new_commands")
+        )
+    if language == "en":
+        return (
+            HELP_TEXT_EN_BASE
+            + cli_t("en", "launcher.help_new_commands")
+        )
+    return HELP_TEXT
+
+
+def _purge_trash_before_start(home: Path) -> None:
+    try:
+        purge_expired_trash(home)
+    except Exception:  # noqa: BLE001, S110 - cleanup must not block startup
+        pass
+
+
+def run_init(
+    home: Path, args: Sequence[str] | None = None
+) -> int:
+    return onboarding.run_init(home, args=args)
+
+
+def run_bot_command(
+    home: Path,
+    command: str,
+    args: Sequence[str] | None = None,
+) -> int:
+    return bot_cli.run_bot_command(command, args, home=home)
+
+
+def run_doctor(
+    home: Path, args: Sequence[str] | None = None
+) -> int:
+    return doctor_module.run_doctor(home, args=args)
+
+
+def run_backup(
+    home: Path, args: Sequence[str] | None = None
+) -> int:
+    return backup_module.run_backup(home, args=args)
+
+
+def _handle_init(home: Path, args: Sequence[str]) -> int:
+    if any(arg in {"-h", "--help"} for arg in args):
+        print(INIT_HELP_TEXT)
+        return 0
+    try:
+        return run_init(home, args)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+def _handle_bot_lifecycle(
+    home: Path, command: str, args: Sequence[str]
+) -> int:
+    try:
+        return run_bot_command(home, command, args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+def _handle_doctor(home: Path, args: Sequence[str]) -> int:
+    try:
+        return run_doctor(home, args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+def _handle_backup(home: Path, args: Sequence[str]) -> int:
+    try:
+        return run_backup(home, args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
 RESERVED_COMMANDS = {
     "start",
     "stop",
     "restart",
     "logs",
     "update",
+    "init",
+    "addbot",
+    "stopbot",
+    "startbot",
+    "delbot",
+    "revivebot",
+    "trash",
+    "doctor",
+    "backup",
     "gateway",
     "chat",
     "bots",
@@ -79,7 +193,53 @@ HELP_TEXT = (
     "  CATCHAT_SKIP_DEP_SYNC=1  自更新时跳过 uv sync（测试/离线场景）\n"
     "\n"
     "终端版内置命令：\n"
-    "  /status /memory /skills /compact /switch <bot_id> /help /exit"
+    "  /status /memory /skills /compact /switch <bot_id> /help /exit\n"
+    "\n"
+    + cli_t("zh-CN", "launcher.help_new_commands")
+)
+
+INIT_HELP_TEXT = (
+    "catchat init [--lang zh-CN|zh-TW|en] [--reconfigure] "
+    "[--non-interactive] [--no-start]\n"
+    "  多语言首次部署引导：管理员/时区/LLM/服务地址/首批 Bot/启动"
+)
+
+HELP_TEXT_EN_BASE = (
+    "CatChat v2 unified CLI (single command: catchat)\n\n"
+    "Usage:\n"
+    "  catchat                                 Wake terminal chat (pick a Bot)\n"
+    "  catchat <bot_id>                        Chat directly with a Bot\n"
+    "  catchat chat [--bot|-b <id>] [--config|-c <path>]\n"
+    "                                          Terminal chat (Attach/Standalone)\n"
+    "  catchat start [--config|-c <path>]      Start chat_server + agent_runtime\n"
+    "  catchat stop                            Stop background gateway\n"
+    "  catchat restart [--config|-c <path>]    Restart gateway\n"
+    "  catchat status [--config|-c <path>]     Show status, health and online Bots\n"
+    "  catchat logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
+    "  catchat bots [--config|-c <path>]       List configured Bots and runtime state\n"
+    "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
+    "                                          Lossless fast-forward self-update\n"
+    "  catchat gateway start|stop|restart|status|logs\n"
+    "  catchat --help | -h | help              Show this help\n\n"
+)
+
+HELP_TEXT_ZH_TW_BASE = (
+    "CatChat v2 統一命令列工具（唯一命令 catchat）\n\n"
+    "用法：\n"
+    "  catchat                                 喚醒終端版（預設選擇 Bot）\n"
+    "  catchat <bot_id>                        直接進入指定 Bot 對話\n"
+    "  catchat chat [--bot|-b <id>] [--config|-c <path>]\n"
+    "                                          喚醒終端版（Attach/Standalone）\n"
+    "  catchat start [--config|-c <path>]      背景啟動 chat_server + agent_runtime\n"
+    "  catchat stop                            優雅停止背景閘道\n"
+    "  catchat restart [--config|-c <path>]    重啟背景閘道\n"
+    "  catchat status [--config|-c <path>]     查看閘道狀態、健康探測與線上 Bot\n"
+    "  catchat logs [server|runtime|ngrok|all] [-n|--lines 50] [-f|--follow]\n"
+    "  catchat bots [--config|-c <path>]       列出設定的 Bot（在線顯示執行狀態）\n"
+    "  catchat update [--check] [--no-restart] [--branch <branch>] [--remote <url>]\n"
+    "                                          無損快轉更新程式碼並視需要重啟\n"
+    "  catchat gateway start|stop|restart|status|logs\n"
+    "  catchat --help | -h | help              顯示本說明\n\n"
 )
 
 GATEWAY_HELP_TEXT = (
@@ -327,14 +487,36 @@ def _ngrok_domain() -> str:
     return raw.strip().strip("/")
 
 
-def _public_url() -> str | None:
+def _explicit_public_url() -> str | None:
     raw = env_first(
         None, "CATCHAT_PUBLIC_URL", "CLAWCHAT_PUBLIC_URL", ""
     ).strip().rstrip("/")
+    return raw or None
+
+
+def _public_url() -> str | None:
+    raw = _explicit_public_url()
     if raw:
         return raw
     domain = _ngrok_domain()
     return f"https://{domain}" if domain else None
+
+
+def _configured_lan_url(
+    server_port: int, home: Path | None = None
+) -> str:
+    source: Mapping[str, str] | None = None
+    if home is not None:
+        try:
+            source = cli_utils.home_env(home)
+        except Exception:  # noqa: BLE001
+            source = None
+    raw = env_first(
+        source, "CATCHAT_LAN_URL", "CLAWCHAT_LAN_URL", ""
+    ).strip().rstrip("/")
+    if raw:
+        return raw
+    return f"http://{_detect_lan_ip()}:{server_port}"
 
 
 def _find_ngrok_binary() -> str | None:
@@ -431,6 +613,25 @@ def _check_health(url: str, timeout: float = 1.0) -> bool:
             return response.status_code == 200
     except Exception:  # noqa: BLE001 - probe failure means unhealthy
         return False
+
+
+def _health_response_is_compatible(health: Any) -> bool:
+    """Reject an older unrelated v2.3 local bus that may occupy the port."""
+
+    if not isinstance(health, Mapping):
+        return False
+    if "stoppedBots" in health or "botCount" in health:
+        return True
+    return not ("ok" in health and "pid" in health)
+
+
+def _probe_runtime_health(url: str) -> bool:
+    payload = _fetch_json(url)
+    if isinstance(payload, Mapping):
+        if not _health_response_is_compatible(payload):
+            return False
+        return bool(payload.get("ok", True))
+    return _check_health(url)
 
 
 def _fetch_json(url: str, timeout: float = 1.5) -> Any | None:
@@ -758,14 +959,46 @@ def _print_gateway_summary(
     public_url: str | None = None,
     ngrok_pid: int | None = None,
 ) -> None:
-    lan_ip = _detect_lan_ip()
+    lang = _launcher_language(paths.home)
+    merged_display_env = cli_utils.home_env(paths.home)
+    lan_url = _configured_lan_url(server_port, home=paths.home)
+    raw_domain = env_first(
+        merged_display_env,
+        "CATCHAT_NGROK_DOMAIN",
+        "CLAWCHAT_NGROK_DOMAIN",
+        "",
+    ).strip()
+    for prefix in ("https://", "http://"):
+        if raw_domain.lower().startswith(prefix):
+            raw_domain = raw_domain[len(prefix) :]
+    ngrok_domain = raw_domain.strip().strip("/")
+    ngrok_url = f"https://{ngrok_domain}" if ngrok_domain else None
+    explicit_public = (
+        env_first(
+            merged_display_env,
+            "CATCHAT_PUBLIC_URL",
+            "CLAWCHAT_PUBLIC_URL",
+            "",
+        )
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    if not public_url:
+        public_url = explicit_public or ngrok_url
     print()
     print("==============================================================")
     print(" CatChat v2 网关运行摘要")
     print(f" 本机 API 地址     : http://127.0.0.1:{server_port}")
-    print(f" 局域网地址       : http://{lan_ip}:{server_port}")
+    print(f" {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}")
+    if ngrok_url:
+        print(
+            f" {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
+        )
     if public_url:
         print(f" 公网穿透地址     : {public_url}")
+    if explicit_public and explicit_public != public_url:
+        print(f" 公网地址         : {explicit_public}")
     print(f" 控制总线地址     : {control_url}")
     print(f" chat_server PID  : {server_pid}")
     print(f" agent_runtime PID: {runtime_pid}")
@@ -856,7 +1089,7 @@ def _gateway_start(
     existing_runtime = _pid_matches(paths.runtime_pid, "agent_runtime")
     existing_ngrok = _pid_matches(paths.ngrok_pid, "ngrok")
     server_healthy = _check_health(server_health)
-    runtime_healthy = _check_health(runtime_health)
+    runtime_healthy = _probe_runtime_health(runtime_health)
     public_url = _public_url()
     if (
         existing_server is not None
@@ -995,6 +1228,7 @@ def _gateway_stop(home: Path) -> int:
 def _gateway_restart(
     home: Path, config_path: str | Path | None = None
 ) -> int:
+    _purge_trash_before_start(home)
     print("[gateway] 重启 CatChat 网关...")
     _gateway_stop(home)
     return _gateway_start(home, config_path)
@@ -1021,10 +1255,36 @@ def _gateway_status(
     runtime_pid = _pid_matches(paths.runtime_pid, "agent_runtime")
     ngrok_pid = _pid_matches(paths.ngrok_pid, "ngrok")
     server_healthy = _check_health(server_health_url)
-    runtime_healthy = _check_health(runtime_health_url)
-    public_url = _public_url()
-    ngrok_domain = _ngrok_domain()
-    lan_ip = _detect_lan_ip()
+    runtime_healthy = _probe_runtime_health(runtime_health_url)
+    merged_display_env = cli_utils.home_env(home)
+    ngrok_domain = (
+        env_first(
+            merged_display_env,
+            "CATCHAT_NGROK_DOMAIN",
+            "CLAWCHAT_NGROK_DOMAIN",
+            "",
+        )
+        .strip()
+    )
+    for prefix in ("https://", "http://"):
+        if ngrok_domain.lower().startswith(prefix):
+            ngrok_domain = ngrok_domain[len(prefix) :]
+    ngrok_domain = ngrok_domain.strip().strip("/")
+    ngrok_url = f"https://{ngrok_domain}" if ngrok_domain else None
+    explicit_public = (
+        env_first(
+            merged_display_env,
+            "CATCHAT_PUBLIC_URL",
+            "CLAWCHAT_PUBLIC_URL",
+            "",
+        )
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    public_url = explicit_public or ngrok_url
+    lan_url = _configured_lan_url(server_port, home=home)
+    lang = _launcher_language(home)
 
     print("CatChat v2 网关状态：")
     print(
@@ -1054,9 +1314,17 @@ def _gateway_status(
             + (f" (PID {ngrok_pid})" if ngrok_pid else "")
         )
     print(f"  本机 API 地址 : http://127.0.0.1:{server_port}")
-    print(f"  局域网地址   : http://{lan_ip}:{server_port}")
+    print(
+        f" {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}"
+    )
+    if ngrok_url:
+        print(
+            f" {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
+        )
     if public_url:
         print(f"  公网穿透地址 : {public_url}")
+    if explicit_public and explicit_public != public_url:
+        print(f"  公网地址     : {explicit_public}")
     print(f"  控制总线     : {control_url}")
     print("  在线 Bot：")
     bots_list: list[Any] = []
@@ -1177,15 +1445,35 @@ def _gateway_bots(
 ) -> int:
     config_file, runtime_config = load_runtime_config_checked(home, config_path)
     control_url = _runtime_probe_endpoint(runtime_config)
-    online = _fetch_json(f"{control_url}/local/bots")
+    health_payload = _fetch_json(f"{control_url}/local/health")
+    incompatible = (
+        isinstance(health_payload, Mapping)
+        and not _health_response_is_compatible(health_payload)
+    )
+    online = (
+        None
+        if incompatible
+        else _fetch_json(f"{control_url}/local/bots")
+    )
     runtime_by_id: dict[str, dict[str, Any]] = {}
     if isinstance(online, dict) and isinstance(online.get("bots"), list):
         for item in online["bots"]:
             if isinstance(item, dict) and item.get("id"):
                 runtime_by_id[str(item["id"])] = item
+    stopped_ids: set[str] = set()
+    lang = _launcher_language(home)
     print(f"配置的 Bot（{config_file}）：")
+    trash_entries = list_trashed_bots(home)
     if not runtime_config.bots:
         print("  （暂无配置的 Bot）")
+        if trash_entries:
+            print(
+                cli_t(
+                    lang,
+                    "launcher.bots.trash_count",
+                    count=len(trash_entries),
+                )
+            )
         return 0
     for bot in runtime_config.bots:
         info = runtime_by_id.get(bot.id)
@@ -1199,8 +1487,18 @@ def _gateway_bots(
             suffix = (
                 f" | 运行中 epoch={epoch} cacheHitRate={rate:.4f}"
             )
+        elif not bool(getattr(bot, "enabled", True)) or bot.id in stopped_ids:
+            suffix = cli_t(lang, "launcher.bots.stopped")
         bio = bot.bio.strip() or "（无签名）"
         print(f"- {bot.display_name} ({bot.id}) - {bio}{suffix}")
+    if trash_entries:
+        print(
+            cli_t(
+                lang,
+                "launcher.bots.trash_count",
+                count=len(trash_entries),
+            )
+        )
     return 0
 
 
@@ -1794,6 +2092,7 @@ def _handle_gateway(home: Path, args: Sequence[str]) -> int:
         if help_requested:
             print(GATEWAY_HELP_TEXT)
             return 0
+        _purge_trash_before_start(home)
         return _gateway_start(home, config_path)
     if subcommand == "stop":
         _config_path, help_requested = _parse_config_only_args(
@@ -1844,8 +2143,25 @@ def main(
             return run_chat(resolved_home, None, None)
         first = args[0]
         if first in {"-h", "--help", "help"}:
-            print(HELP_TEXT)
+            print(_help_text(_launcher_language(resolved_home)))
             return 0
+        if first == "init":
+            return _handle_init(resolved_home, args[1:])
+        if first in {
+            "addbot",
+            "stopbot",
+            "startbot",
+            "delbot",
+            "revivebot",
+            "trash",
+        }:
+            return _handle_bot_lifecycle(
+                resolved_home, first, args[1:]
+            )
+        if first == "doctor":
+            return _handle_doctor(resolved_home, args[1:])
+        if first == "backup":
+            return _handle_backup(resolved_home, args[1:])
         if first == "start":
             config_path, help_requested = _parse_config_only_args(
                 args[1:], "catchat start [--config <path>]"
@@ -1853,6 +2169,7 @@ def main(
             if help_requested:
                 print(GATEWAY_HELP_TEXT)
                 return 0
+            _purge_trash_before_start(resolved_home)
             return _gateway_start(resolved_home, config_path)
         if first == "stop":
             _config_path, help_requested = _parse_config_only_args(
@@ -1885,7 +2202,7 @@ def main(
         if first == "chat":
             bot_id, config_path, help_requested = _parse_chat_args(args[1:])
             if help_requested:
-                print(HELP_TEXT)
+                print(_help_text(_launcher_language(resolved_home)))
                 return 0
             return run_chat(resolved_home, bot_id, config_path)
         if first == "bots":
@@ -1893,7 +2210,7 @@ def main(
                 args[1:], "catchat bots [--config <path>]"
             )
             if help_requested:
-                print(HELP_TEXT)
+                print(_help_text(_launcher_language(resolved_home)))
                 return 0
             return _gateway_bots(resolved_home, config_path)
         if first == "status":
@@ -1901,13 +2218,13 @@ def main(
                 args[1:], "catchat status [--config <path>]"
             )
             if help_requested:
-                print(HELP_TEXT)
+                print(_help_text(_launcher_language(resolved_home)))
                 return 0
             return _gateway_status(resolved_home, config_path)
         if first.startswith("-"):
             bot_id, config_path, help_requested = _parse_chat_args(args)
             if help_requested:
-                print(HELP_TEXT)
+                print(_help_text(_launcher_language(resolved_home)))
                 return 0
             return run_chat(resolved_home, bot_id, config_path)
         # Any non-reserved, non-flag first token is treated as the target bot id.
@@ -1915,7 +2232,7 @@ def main(
             args[1:], preset_bot=first
         )
         if help_requested:
-            print(HELP_TEXT)
+            print(_help_text(_launcher_language(resolved_home)))
             return 0
         return run_chat(resolved_home, bot_id, config_path)
     except LauncherError as exc:

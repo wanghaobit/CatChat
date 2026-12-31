@@ -13,6 +13,11 @@ __pycache__/
 bots.yaml
 /data/
 /bots/
+/backups/
+/.trash/
+.trash/
+backups/
+*.bak
 /docs/
 bots/*/session.sqlite*
 bots/*/session.lock

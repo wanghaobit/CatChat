@@ -8,6 +8,7 @@ cd "$ROOT_DIR"
 BIN_DIR="$HOME/.local/bin"
 SKIP_SYNC=0
 INSTALL_ONLY=0
+NO_INIT=0
 BUILD_APK=0
 START_GATEWAY=0
 
@@ -22,13 +23,18 @@ CatChat v2 一键部署脚本
   --bin-dir <DIR>    全局命令安装目录（默认：$HOME/.local/bin）
   --skip-sync        跳过 uv sync
   --install-only     仅同步依赖并安装全局 catchat 命令，不初始化 .env/bots.yaml/data
+  --no-init          首次安装时跳过交互式 catchat init，沿用静默默认初始化
   --build-apk        部署完成后顺带调用 ./scripts/build_apk.sh 构建并验签 APK
   --start            部署完成后立即执行 catchat start
   -h, --help         显示本帮助
 
 说明：
+  首次运行（无 .env 或 bots.yaml）且处于交互终端时，自动进入 catchat init
+  多语言部署向导；非交互环境或传入 --no-init 时保持原有静默初始化。
   唯一全局命令为 catchat。
   常用：catchat start | stop | restart | status | logs
+  生命周期：catchat init | addbot | stopbot | startbot | delbot | revivebot | trash
+  运维：catchat doctor | backup
   自更新：catchat update [--check] [--no-restart]
 
 示例：
@@ -59,6 +65,10 @@ while [[ "$#" -gt 0 ]]; do
       ;;
     --install-only)
       INSTALL_ONLY=1
+      shift
+      ;;
+    --no-init)
+      NO_INIT=1
       shift
       ;;
     --build-apk)
@@ -159,6 +169,21 @@ if [[ "$INSTALL_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
+# ---------------------------------------------------------------------------
+# 首次交互部署：进入多语言 catchat init 向导
+# ---------------------------------------------------------------------------
+INITIALIZED_BY_WIZARD=0
+if [[ "$NO_INIT" -eq 0 && -t 0 && ( ! -f "$ROOT_DIR/.env" || ! -f "$ROOT_DIR/bots.yaml" ) ]]; then
+  echo "[deploy] 首次运行：进入多语言部署向导（catchat init）..."
+  if "$CATCHAT_ENTRY" init; then
+    INITIALIZED_BY_WIZARD=1
+  else
+    echo "[deploy] catchat init 未完成，退出部署。" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$INITIALIZED_BY_WIZARD" -eq 0 ]]; then
 # ---------------------------------------------------------------------------
 # 初始化 .env 与 JWT 密钥
 # ---------------------------------------------------------------------------
@@ -370,6 +395,8 @@ if changed:
     os.replace(tmp, env_path)
 PY
 
+fi  # INITIALIZED_BY_WIZARD == 0 (legacy silent initialization)
+
 if [[ "$BUILD_APK" -eq 1 ]]; then
   echo "[deploy] 构建并验签 Debug APK..."
   bash "$ROOT_DIR/scripts/build_apk.sh"
@@ -436,6 +463,9 @@ cat <<EOF
   catchat update [--check] [--no-restart]
                                         无损自更新代码（保护 .env / bots.yaml / data / bots）
   catchat bots                          查看配置的 Bot 与运行态
+  catchat init | addbot | stopbot | startbot | delbot | revivebot | trash
+                                        多语言引导与 Bot 生命周期管理
+  catchat doctor | backup               环境自检与一致性热备份
   uv run python -m chat_server.admin_cli create-user --username <name> --display-name <昵称> --password <密码>
                                         创建登录用户
 EOF

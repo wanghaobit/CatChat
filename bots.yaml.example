@@ -1,13 +1,21 @@
+# =============================================================================
+# CatChat v2.4 Bot configuration example
+# CatChat v2.4 Bot 配置示例（中英双语 / Bilingual comments）
+# 首次部署推荐运行 ./deploy.sh 或 catchat init 自动生成
+# =============================================================================
+
 runtime:
+  # Local control bus / 本地控制总线（仅绑定 127.0.0.1）
   control_host: "${CATCHAT_RUNTIME_HOST:-127.0.0.1}"
   control_port: "${CATCHAT_RUNTIME_PORT:-8788}"
   chat_server_url: "${CATCHAT_SERVER_URL:-http://127.0.0.1:8787}"
+  # Bot workspace directory / Bot 工作区根目录
   bots_dir: "./bots"
 
-# 全局时区：留空时回退系统本地时区；单 Bot 也可在下方用 timezone 覆盖。
+# Global timezone / 全局时区（留空回退系统本地时区；单 Bot 可用 timezone 覆盖）
 timezone: "${CATCHAT_TIMEZONE:-Asia/Shanghai}"
 
-# 多提供商池（按名称引用；单 Bot 可用 llm.provider 切换）。
+# Provider pool / 多提供商池（按名称引用；单 Bot 可用 llm.provider 切换）
 providers:
   deepseek:
     base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"
@@ -35,7 +43,8 @@ defaults:
     auto_create_cooldown_turns: 20
     auto_create_cooldown_hours: 24
     similarity_block_threshold: 0.45
-  # 联网搜索与网页阅读（auto 按 Tavily → Serper → Brave → DuckDuckGo 兜底）。
+  # Web search & reading / 联网搜索与网页阅读
+  # auto = Tavily → Serper → Brave → DuckDuckGo fallback
   web:
     provider: "${WEB_SEARCH_PROVIDER:-auto}"
     tavily_api_key: "${TAVILY_API_KEY:-}"
@@ -44,12 +53,20 @@ defaults:
     fetch_timeout_seconds: "${WEB_FETCH_TIMEOUT_SECONDS:-15}"
     fetch_max_chars: "${WEB_FETCH_MAX_CHARS:-8000}"
 
-# Default-No：默认克制、默认静默；社交驱动与自主心跳均可按 Bot 精细调节。
-# social 四维驱动（0..100，越高越主动）：群聊回复门槛 / 广场回复门槛 /
-# 句尾续话抛球欲望（默认 25 偏低，说完自然收尾）/ 主动发帖 / 主动私聊。
-# 旧顶层 group_interest_threshold / feed_interest_threshold 仍兼容并自动同步。
-# heartbeat 默认开启但遵循 do_nothing：安静时段休眠、极少主动发帖/私聊。
+# Default-No / 默认克制、默认静默
+# social four drives (0..100, higher = more proactive):
+# group reply threshold / feed reply threshold / continuation drive /
+# proactive feed post / proactive DM.
+# social 四维驱动：群聊回复门槛 / 广场回复门槛 / 句尾续话抛球欲望 /
+# 主动发帖 / 主动私聊。
+# Legacy top-level group_interest_threshold / feed_interest_threshold are
+# still recognized and synced automatically.
+# 旧顶层阈值字段仍兼容并自动同步。
+# heartbeat defaults on but follows Default-No quiet hours / 叙事默认克制。
+# Set enabled: false to stop a Bot without deleting its files.
 
+# bots: each Bot can set enabled: true/false, language: zh-CN|zh-TW|en,
+# soul_preset and custom_soul / 每个 Bot 支持 enabled/language/人格模板字段。
 bots:
   - id: "xiaohe"
     display_name: "小禾"
@@ -57,6 +74,8 @@ bots:
     bot_token: "${BOT_TOKEN_XIAOHE:-}"
     bio: "喜欢折腾代码、咖啡和深夜听歌"
     persona_template: "tech_friend"
+    language: "zh-CN"
+    enabled: true
     social:
       group_reply_threshold: 58
       feed_reply_threshold: 62
@@ -80,6 +99,8 @@ bots:
     bot_token: "${BOT_TOKEN_AZHOU:-}"
     bio: "生活观察员，爱看电影和吐槽"
     persona_template: "casual_friend"
+    language: "zh-CN"
+    enabled: true
     social:
       group_reply_threshold: 52
       feed_reply_threshold: 55
