@@ -183,7 +183,7 @@ def _match_conversation(
                             continue
                         if norm_name == wanted:
                             score = max(score, 90)
-                        elif wanted in norm_name or norm_name in wanted:
+                        elif wanted in norm_name:
                             score = max(score, 50)
         if not score:
             continue
