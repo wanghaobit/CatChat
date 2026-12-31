@@ -79,7 +79,12 @@ import com.catchat.app.data.remote.UserProfile
 import com.catchat.app.data.repo.MediaFileNames
 import com.catchat.app.ui.common.AppLanguage
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.WorldStatusDialog
 import com.catchat.app.ui.common.formatByteSize
+import com.catchat.app.ui.common.worldDestinationLocation
+import com.catchat.app.ui.common.worldEffectiveLocation
+import com.catchat.app.ui.common.worldIsEnRoute
+import com.catchat.app.ui.common.worldNearbyCount
 import com.catchat.app.ui.common.readPickedImagePayload
 import com.catchat.app.ui.common.localizedApiErrorMessage
 import com.catchat.app.ui.common.showToast
@@ -110,6 +115,10 @@ fun UserSettingsDrawer(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val connectionState by container.realtimeClient.connectionState.collectAsState()
+    val worldView by container.worldRepository.worldView.collectAsState(
+        initial = null
+    )
+    var showWorldDialog by remember { mutableStateOf(false) }
 
     var me by remember {
         mutableStateOf(currentUser ?: container.prefs.currentUser())
@@ -456,6 +465,74 @@ fun UserSettingsDrawer(
                     }
                 }
 
+                val activeWorld = worldView
+                if (activeWorld?.enabled == true) {
+                    val worldHeading = if (
+                        worldIsEnRoute(activeWorld) &&
+                        worldDestinationLocation(activeWorld).isNotBlank()
+                    ) {
+                        stringResource(
+                            R.string.world_banner_heading_to,
+                            worldDestinationLocation(activeWorld)
+                        )
+                    } else {
+                        worldEffectiveLocation(activeWorld).ifBlank {
+                            stringResource(R.string.world_drawer_location_unset)
+                        }
+                    }
+                    val nearbyCount = worldNearbyCount(activeWorld)
+                    val worldValue = if (nearbyCount > 0) {
+                        stringResource(
+                            R.string.world_drawer_location_with_nearby,
+                            worldHeading,
+                            nearbyCount
+                        )
+                    } else {
+                        worldHeading
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showWorldDialog = true }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (
+                                    worldIsEnRoute(activeWorld) &&
+                                    worldDestinationLocation(activeWorld).isNotBlank()
+                                ) "🚶" else "📍",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.world_drawer_location_title
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = worldValue,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "›",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surface,
@@ -687,6 +764,14 @@ fun UserSettingsDrawer(
                     }
                 }
             }
+        }
+
+        if (showWorldDialog) {
+            WorldStatusDialog(
+                container = container,
+                view = worldView,
+                onDismiss = { showWorldDialog = false }
+            )
         }
 
         if (showEditProfile) {

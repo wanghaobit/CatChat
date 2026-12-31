@@ -1,0 +1,444 @@
+package com.catchat.app
+
+import com.catchat.app.data.remote.ApiClient
+import com.catchat.app.data.remote.AppJson
+import com.catchat.app.data.remote.RealtimeClient
+import com.catchat.app.data.remote.UpdateUserWorldRequest
+import com.catchat.app.data.remote.WorldNearbyActor
+import com.catchat.app.data.remote.WorldNearbyScene
+import com.catchat.app.data.remote.WorldSceneMember
+import com.catchat.app.data.remote.WorldSceneView
+import com.catchat.app.data.remote.WorldSelfState
+import com.catchat.app.data.remote.WorldUserView
+import com.catchat.app.data.remote.WsEvent
+import com.catchat.app.data.repo.WorldRepository
+import com.catchat.app.ui.common.shouldShowWorldBanner
+import com.catchat.app.ui.common.worldCompanionNames
+import com.catchat.app.ui.common.worldEffectiveLocation
+import com.catchat.app.ui.common.worldNearbyNames
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class WorldUiTest {
+    private lateinit var server: MockWebServer
+    private lateinit var client: ApiClient
+
+    private val fullViewJson = """
+        {
+          "enabled": true,
+          "nowMs": 1780284600000,
+          "self": {
+            "actorType": "user",
+            "actorId": "u-1",
+            "displayName": "王同学",
+            "location": "301实验室",
+            "activity": "做实验",
+            "personalLocation": "301实验室",
+            "personalActivity": "做实验",
+            "tier": "activity",
+            "confidence": "authoritative",
+            "homeLocation": "",
+            "homeActivity": "",
+            "routineSlots": [],
+            "needsHomeSetup": false,
+            "placeId": "place:301实验室",
+            "movementState": "present",
+            "destinationLocation": null,
+            "lastTransitionNote": "",
+            "updatedAt": 1780284600000,
+            "expiresAt": 1780291800000
+          },
+          "location": "",
+          "placeId": "place:301实验室",
+          "activity": "",
+          "movementState": "present",
+          "destinationPlaceId": null,
+          "destinationLocation": null,
+          "physicalScene": null,
+          "virtualScene": null,
+          "scene": null,
+          "physicalCompanions": [],
+          "virtualCompanions": [],
+          "nearbyActors": [
+            {
+              "actorType": "bot",
+              "actorId": "b-1",
+              "displayName": "苏禾",
+              "activity": "调试设备",
+              "sceneId": "ws-1",
+              "sceneActivity": "调试设备",
+              "confidence": "authoritative"
+            },
+            {
+              "actorType": "bot",
+              "actorId": "b-2",
+              "displayName": "程飒",
+              "activity": "写论文",
+              "sceneId": null,
+              "sceneActivity": null,
+              "confidence": "authoritative"
+            }
+          ],
+          "nearbyScenes": [
+            {
+              "id": "ws-1",
+              "activity": "调试设备",
+              "members": [
+                {"actorType": "bot", "actorId": "b-1", "displayName": "苏禾"},
+                {"actorType": "bot", "actorId": "b-3", "displayName": "南枝"}
+              ]
+            }
+          ],
+          "recentPlaces": ["301实验室", "楼梯间", "城西火锅店"],
+          "pendingProposals": []
+        }
+    """.trimIndent()
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        client = ApiClient(server.url("/").toString(), "token-world")
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    private fun enqueueJson(json: String, code: Int = 200) {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(code)
+                .addHeader("Content-Type", "application/json; charset=utf-8")
+                .setBody(json)
+        )
+    }
+
+    @Test
+    fun shouldShowWorldBannerHidesDisabledAndEmptyAndShowsMeaningfulStates() {
+        assertFalse(shouldShowWorldBanner(null))
+        assertFalse(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = false,
+                    self = WorldSelfState(location = "301实验室")
+                )
+            )
+        )
+        // All-empty/unknown view is completely hidden.
+        assertFalse(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(
+                        location = "unknown",
+                        activity = "unknown",
+                        movementState = "unknown"
+                    )
+                )
+            )
+        )
+        assertFalse(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    location = "",
+                    activity = "",
+                    movementState = "present",
+                    nearbyActors = listOf(WorldNearbyActor()),
+                    nearbyScenes = listOf(WorldNearbyScene())
+                )
+            )
+        )
+        // Present at an explicit location.
+        assertTrue(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(
+                        location = "301实验室",
+                        activity = "做实验",
+                        movementState = "present"
+                    )
+                )
+            )
+        )
+        // Top-level location fallback (server field compatibility).
+        assertTrue(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    location = "楼梯间",
+                    movementState = "present"
+                )
+            )
+        )
+        // Nearby people / scenes / companions are enough even without location.
+        assertTrue(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(location = "unknown"),
+                    nearbyActors = listOf(
+                        WorldNearbyActor(displayName = "程飒", activity = "写论文")
+                    )
+                )
+            )
+        )
+        assertTrue(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(location = "unknown"),
+                    nearbyScenes = listOf(
+                        WorldNearbyScene(
+                            id = "ws-1",
+                            activity = "抱在一起",
+                            members = listOf(
+                                WorldSceneMember(displayName = "南枝"),
+                                WorldSceneMember(displayName = "程飒")
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        val withCompanion = WorldUserView(
+            enabled = true,
+            self = WorldSelfState(location = "unknown"),
+            physicalCompanions = listOf(
+                WorldSceneMember(actorType = "bot", actorId = "b-1", displayName = "苏禾")
+            )
+        )
+        assertTrue(shouldShowWorldBanner(withCompanion))
+        assertEquals(listOf("苏禾"), worldCompanionNames(withCompanion))
+        // En route with a destination is shown, without destination is empty.
+        assertTrue(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(
+                        location = "unknown",
+                        movementState = "en_route",
+                        destinationLocation = "301实验室"
+                    )
+                )
+            )
+        )
+        assertFalse(
+            shouldShowWorldBanner(
+                WorldUserView(
+                    enabled = true,
+                    self = WorldSelfState(
+                        location = "unknown",
+                        movementState = "en_route",
+                        destinationLocation = null
+                    )
+                )
+            )
+        )
+    }
+
+    @Test
+    fun decodesWorldUserViewAndWsEventFromServerJson() {
+        val view = AppJson.decodeFromString<WorldUserView>(fullViewJson)
+        assertTrue(view.enabled)
+        assertEquals(1780284600000L, view.nowMs)
+        assertEquals("301实验室", view.self?.location)
+        assertEquals("place:301实验室", view.self?.placeId)
+        assertEquals("present", view.self?.movementState)
+        assertEquals("place:301实验室", view.placeId)
+        assertEquals("present", view.movementState)
+        assertEquals(2, view.nearbyActors.size)
+        assertEquals("苏禾", view.nearbyActors[0].displayName)
+        assertEquals("写论文", view.nearbyActors[1].activity)
+        assertNull(view.nearbyActors[1].sceneId)
+        assertEquals(1, view.nearbyScenes.size)
+        assertEquals("调试设备", view.nearbyScenes[0].activity)
+        assertEquals(2, view.nearbyScenes[0].members.size)
+        assertEquals("南枝", view.nearbyScenes[0].members[1].displayName)
+        assertEquals(
+            listOf("301实验室", "楼梯间", "城西火锅店"),
+            view.recentPlaces
+        )
+        assertEquals("301实验室", worldEffectiveLocation(view))
+        assertEquals(
+            listOf("苏禾", "南枝", "程飒"),
+            worldNearbyNames(view)
+        )
+        assertTrue(shouldShowWorldBanner(view))
+
+        // Disabled response only carries {"enabled": false}.
+        val disabled = AppJson.decodeFromString<WorldUserView>("""{"enabled":false}""")
+        assertFalse(disabled.enabled)
+        assertNull(disabled.self)
+        assertEquals("unknown", disabled.movementState)
+        assertTrue(disabled.nearbyActors.isEmpty())
+        assertTrue(disabled.recentPlaces.isEmpty())
+        assertFalse(shouldShowWorldBanner(disabled))
+
+        // WS world.view.updated event carries the full nested view.
+        val frame = """{"type":"world.view.updated","userIds":["u-1"],"view":$fullViewJson}"""
+        val event = AppJson.decodeFromString<WsEvent>(frame)
+        assertEquals("world.view.updated", event.type)
+        assertNotNull(event.view)
+        assertEquals("301实验室", event.view?.self?.location)
+        assertEquals(2, event.view?.nearbyActors?.size)
+        assertEquals(
+            listOf("301实验室", "楼梯间", "城西火锅店"),
+            event.view?.recentPlaces
+        )
+        // Legacy event without view still decodes safely.
+        val noView = AppJson.decodeFromString<WsEvent>("""{"type":"world.view.updated"}""")
+        assertNull(noView.view)
+    }
+
+    @Test
+    fun updateUserWorldRequestEncodesActionAndOptionalFields() {
+        val defaultRequest = UpdateUserWorldRequest()
+        assertEquals("present", defaultRequest.action)
+        assertNull(defaultRequest.location)
+        val encodedDefault = AppJson.encodeToString(defaultRequest)
+        val defaultJson = Json.parseToJsonElement(encodedDefault).jsonObject
+        assertEquals("present", defaultJson["action"]?.jsonPrimitive?.content)
+        assertFalse(defaultJson.containsKey("location"))
+        val request = UpdateUserWorldRequest(
+            action = "present",
+            location = "301实验室",
+            activity = "调试设备",
+            destination = null,
+            ttlMinutes = 120
+        )
+        val encoded = Json.parseToJsonElement(
+            AppJson.encodeToString(request)
+        ).jsonObject
+        assertEquals("present", encoded["action"]?.jsonPrimitive?.content)
+        assertEquals("301实验室", encoded["location"]?.jsonPrimitive?.content)
+        assertEquals("调试设备", encoded["activity"]?.jsonPrimitive?.content)
+        assertEquals("120", encoded["ttlMinutes"]?.jsonPrimitive?.content)
+        assertFalse(encoded.containsKey("destination"))
+    }
+
+    @Test
+    fun apiClientGetWorldMeDisabledAndEnabled() = runBlocking {
+        enqueueJson("""{"enabled":false}""")
+        val disabled = client.getWorldMe()
+        assertFalse(disabled.enabled)
+        assertTrue(disabled.nearbyActors.isEmpty())
+        val disabledRequest = server.takeRequest()
+        assertEquals("GET", disabledRequest.method)
+        assertEquals("/api/world/me", disabledRequest.path)
+        assertEquals("Bearer token-world", disabledRequest.getHeader("Authorization"))
+
+        enqueueJson(fullViewJson)
+        val enabled = client.getWorldMe()
+        assertTrue(enabled.enabled)
+        assertEquals("301实验室", enabled.self?.location)
+        assertEquals("place:301实验室", enabled.placeId)
+        assertEquals(2, enabled.nearbyActors.size)
+        assertEquals(1, enabled.nearbyScenes.size)
+        assertEquals(3, enabled.recentPlaces.size)
+        val enabledRequest = server.takeRequest()
+        assertEquals("GET", enabledRequest.method)
+        assertEquals("/api/world/me", enabledRequest.path)
+    }
+
+    @Test
+    fun apiClientUpdateWorldMeSendsBodyAndParsesUpdatedView() = runBlocking {
+        val putResponseJson = "{\"ok\":true," + fullViewJson.removePrefix("{")
+        enqueueJson(putResponseJson)
+        val updated = client.updateWorldMe(
+            UpdateUserWorldRequest(
+                action = "present",
+                location = "301实验室",
+                activity = "调试设备",
+                ttlMinutes = 120
+            )
+        )
+        assertTrue(updated.enabled)
+        assertEquals("301实验室", updated.self?.location)
+        assertEquals(2, updated.nearbyActors.size)
+        assertEquals(3, updated.recentPlaces.size)
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("/api/world/me", request.path)
+        assertEquals("Bearer token-world", request.getHeader("Authorization"))
+        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        assertEquals("present", body["action"]?.jsonPrimitive?.content)
+        assertEquals("301实验室", body["location"]?.jsonPrimitive?.content)
+        assertEquals("调试设备", body["activity"]?.jsonPrimitive?.content)
+        assertEquals("120", body["ttlMinutes"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun worldRepositoryRefreshesSilentlyUpdatesFromEventsAndClearsOnReset() = runBlocking {
+        val realtime = RealtimeClient(server.url("/").toString(), "token-world")
+        val repository = WorldRepository(
+            apiClient = client,
+            realtimeClient = realtime,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+        // Disabled/404 refresh is silent and maps to enabled=false.
+        enqueueJson(
+            """{"error":{"code":"NOT_FOUND","message":"not found","details":null}}""",
+            404
+        )
+        val refreshed = repository.refreshWorldView()
+        assertNotNull(refreshed)
+        assertFalse(refreshed!!.enabled)
+        assertFalse(repository.worldView.value?.enabled ?: true)
+        val request = server.takeRequest()
+        assertEquals("/api/world/me", request.path)
+
+        // WS event with a direct view updates state without network call.
+        val view = AppJson.decodeFromString<WorldUserView>(fullViewJson)
+        repository.handleRealtimeEvent(
+            WsEvent(type = "world.view.updated", view = view)
+        )
+        assertTrue(repository.worldView.value?.enabled == true)
+        assertEquals(
+            "301实验室",
+            repository.worldView.value?.self?.location
+        )
+        assertEquals(1, server.requestCount)
+
+        // updateMyWorldPresence PUT updates state too.
+        val putResponseJson = "{\"ok\":true," + fullViewJson.removePrefix("{")
+        enqueueJson(putResponseJson)
+        val updated = repository.updateMyWorldPresence(
+            action = "present",
+            location = "301实验室",
+            activity = "做实验"
+        )
+        assertTrue(updated.enabled)
+        assertEquals("301实验室", repository.worldView.value?.self?.location)
+        server.takeRequest()
+
+        // WS event without view triggers best-effort refresh.
+        enqueueJson(fullViewJson)
+        repository.handleRealtimeEvent(WsEvent(type = "world.view.updated"))
+        assertTrue(repository.worldView.value?.enabled == true)
+        server.takeRequest()
+
+        repository.resetInMemoryState()
+        assertNull(repository.worldView.value)
+    }
+}

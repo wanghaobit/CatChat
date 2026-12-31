@@ -18,6 +18,7 @@ class AuthRepository(
     private val database: CatChatDatabase? = null,
     private val chatRepository: ChatRepository? = null,
     private val feedRepository: FeedRepository? = null,
+    private val worldRepository: WorldRepository? = null,
     private val imageLoader: ImageLoader? = null,
     private val avatarCacheSaver: (suspend (String?) -> String?)? = null
 ) {
@@ -139,6 +140,7 @@ class AuthRepository(
         // Switching to a different user or server clears the DB in login().
         chatRepository?.resetInMemoryState()
         feedRepository?.resetInMemoryState()
+        worldRepository?.resetInMemoryState()
     }
 
     fun currentUser(): UserProfile? = prefs.currentUser()
@@ -155,6 +157,7 @@ class AuthRepository(
         runCatching { database?.clearAllTables() }
         chatRepository?.resetInMemoryState()
         feedRepository?.resetInMemoryState()
+        worldRepository?.resetInMemoryState()
         runCatching { imageLoader?.memoryCache?.clear() }
     }
 

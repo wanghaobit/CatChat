@@ -16,6 +16,8 @@ import com.catchat.app.data.repo.AuthenticatedImageLoaderFactory
 import com.catchat.app.data.repo.ChatRepository
 import com.catchat.app.data.repo.FeedRepository
 import com.catchat.app.data.repo.MediaRepository
+import com.catchat.app.data.repo.WorldRepository
+import com.catchat.app.data.remote.WorldUserView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -66,6 +68,12 @@ class AppContainer(context: Context) {
     )
     val applicationScope: CoroutineScope =
         CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val worldRepository: WorldRepository = WorldRepository(
+        apiClient = apiClient,
+        realtimeClient = realtimeClient,
+        scope = applicationScope
+    )
+    val worldView: StateFlow<WorldUserView?> = worldRepository.worldView
     val chatRepository: ChatRepository = ChatRepository(
         chatDao = chatDao,
         apiClient = apiClient,
@@ -99,6 +107,7 @@ class AppContainer(context: Context) {
         database = database,
         chatRepository = chatRepository,
         feedRepository = feedRepository,
+        worldRepository = worldRepository,
         imageLoader = imageLoader,
         avatarCacheSaver = { url ->
             if (url.isNullOrBlank()) null else mediaRepository.cacheLoginAvatar(url)
@@ -108,6 +117,7 @@ class AppContainer(context: Context) {
     init {
         chatRepository.start()
         feedRepository.start()
+        worldRepository.start()
     }
 
     fun requestOpenConversation(conversationId: String?) {

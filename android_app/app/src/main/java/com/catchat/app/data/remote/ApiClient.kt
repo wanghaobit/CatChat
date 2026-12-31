@@ -161,6 +161,19 @@ class ApiClient(
         ).user
     }
 
+    // ------------------------------------------------------------------
+    // World state (/api/world/me)
+    // ------------------------------------------------------------------
+    suspend fun getWorldMe(): WorldUserView =
+        decode(requestText("GET", "/api/world/me"))
+
+    suspend fun updateWorldMe(request: UpdateUserWorldRequest): WorldUserView {
+        val payload = AppJson.encodeToString(request)
+        return decode(
+            requestText("PUT", "/api/world/me", body = jsonBody(payload))
+        )
+    }
+
     suspend fun getUsers(): List<UserProfile> =
         decode<UsersEnvelope>(requestText("GET", "/api/users")).users
 

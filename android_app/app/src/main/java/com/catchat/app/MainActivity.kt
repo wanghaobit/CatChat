@@ -88,6 +88,7 @@ import com.catchat.app.ui.room.ChatRoomScreen
 import com.catchat.app.ui.room.ChatSearchScreen
 import com.catchat.app.ui.room.GroupManageScreen
 import com.catchat.app.ui.theme.CatChatTheme
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
 private object Routes {
@@ -232,6 +233,13 @@ private fun MainShell(
         runCatching { container.feedRepository.refreshFeed() }
         runCatching { container.feedRepository.refreshUnreadCount() }
         runCatching { container.authRepository.refreshMe() }
+        runCatching { container.worldRepository.refreshWorldView() }
+    }
+
+    LaunchedEffect(Unit) {
+        container.realtimeClient.reconnectEvents.collect {
+            runCatching { container.worldRepository.refreshWorldView() }
+        }
     }
 
     LaunchedEffect(pendingConversationId) {

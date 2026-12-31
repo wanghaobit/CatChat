@@ -698,6 +698,80 @@ data class TestLlmRequest(
 // WebSocket frames
 // ---------------------------------------------------------------------------
 @Serializable
+data class WorldNearbyActor(
+    val actorType: String = "",
+    val actorId: String = "",
+    val displayName: String = "",
+    val activity: String = "",
+    val sceneId: String? = null,
+    val sceneActivity: String? = null,
+    val confidence: String = ""
+)
+
+@Serializable
+data class WorldSceneMember(
+    val actorType: String = "",
+    val actorId: String = "",
+    val displayName: String = ""
+)
+
+@Serializable
+data class WorldNearbyScene(
+    val id: String = "",
+    val activity: String = "",
+    val members: List<WorldSceneMember> = emptyList()
+)
+
+@Serializable
+data class WorldSceneView(
+    val id: String = "",
+    val mode: String = "physical",
+    val location: String = "",
+    val activity: String = "",
+    val tier: String = "activity",
+    val companions: List<WorldSceneMember> = emptyList()
+)
+
+@Serializable
+data class WorldSelfState(
+    val location: String = "",
+    val activity: String = "",
+    val placeId: String? = null,
+    val movementState: String = "unknown",
+    val destinationLocation: String? = null
+)
+
+@Serializable
+data class WorldUserView(
+    val enabled: Boolean = false,
+    val self: WorldSelfState? = null,
+    val location: String = "",
+    val placeId: String? = null,
+    val activity: String = "",
+    val movementState: String = "unknown",
+    val destinationLocation: String? = null,
+    val physicalScene: WorldSceneView? = null,
+    val virtualScene: WorldSceneView? = null,
+    val physicalCompanions: List<WorldSceneMember> = emptyList(),
+    val virtualCompanions: List<WorldSceneMember> = emptyList(),
+    val nearbyActors: List<WorldNearbyActor> = emptyList(),
+    val nearbyScenes: List<WorldNearbyScene> = emptyList(),
+    val recentPlaces: List<String> = emptyList(),
+    val nowMs: Long = 0L,
+    val destinationPlaceId: String? = null,
+    val scene: WorldSceneView? = null
+)
+
+@Serializable
+data class UpdateUserWorldRequest(
+    val action: String = "present",
+    val location: String? = null,
+    val activity: String? = null,
+    val destination: String? = null,
+    val ttlMinutes: Int? = null
+)
+
+@Serializable
 data class WsAuthRequest(
     val type: String = "auth",
     val token: String = ""
@@ -738,7 +812,8 @@ data class WsEvent(
     val actor: ActorRef? = null,
     val notification: FeedNotification? = null,
     val unreadCount: Int? = null,
-    val statusSource: String? = null
+    val statusSource: String? = null,
+    val view: WorldUserView? = null
 )
 
 @Serializable
