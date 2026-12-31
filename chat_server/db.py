@@ -183,6 +183,89 @@ CREATE TABLE IF NOT EXISTS feed_notifications (
 );
 CREATE INDEX IF NOT EXISTS idx_feed_notif_recipient
     ON feed_notifications(recipient_user_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS world_scenes (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK (mode IN ('physical', 'virtual')) DEFAULT 'physical',
+    location TEXT NOT NULL,
+    activity TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('transient', 'activity', 'stable')) DEFAULT 'activity',
+    status TEXT NOT NULL CHECK (status IN ('active', 'ended')) DEFAULT 'active',
+    conversation_id TEXT,
+    trigger_message_id TEXT,
+    created_by_type TEXT NOT NULL CHECK (created_by_type IN ('user', 'bot', 'system')),
+    created_by_id TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_world_scenes_status_exp
+    ON world_scenes(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_world_scenes_conv
+    ON world_scenes(conversation_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS world_actors (
+    actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'bot')),
+    actor_id TEXT NOT NULL,
+    scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    personal_location TEXT NOT NULL DEFAULT 'unknown',
+    personal_activity TEXT NOT NULL DEFAULT 'unknown',
+    tier TEXT NOT NULL CHECK (tier IN ('transient', 'activity', 'stable', 'unknown')) DEFAULT 'unknown',
+    confidence TEXT NOT NULL CHECK (confidence IN ('authoritative', 'inferred', 'routine', 'unknown')) DEFAULT 'unknown',
+    home_location TEXT NOT NULL DEFAULT '',
+    home_activity TEXT NOT NULL DEFAULT '',
+    routine_json TEXT NOT NULL DEFAULT '[]',
+    prev_stable_location TEXT,
+    prev_stable_activity TEXT,
+    last_transition_note TEXT NOT NULL DEFAULT '',
+    last_source_message_id TEXT,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    PRIMARY KEY (actor_type, actor_id)
+);
+CREATE INDEX IF NOT EXISTS idx_world_actors_scene
+    ON world_actors(scene_id);
+
+CREATE TABLE IF NOT EXISTS world_proposals (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    trigger_message_id TEXT,
+    proposer_type TEXT NOT NULL CHECK (proposer_type IN ('user', 'bot')),
+    proposer_id TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('physical', 'virtual')) DEFAULT 'physical',
+    target_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    location TEXT NOT NULL,
+    activity TEXT NOT NULL,
+    ttl_minutes INTEGER NOT NULL DEFAULT 90,
+    join_policy TEXT NOT NULL CHECK (join_policy IN ('partial_ok', 'all_required')) DEFAULT 'partial_ok',
+    status TEXT NOT NULL CHECK (status IN ('proposed', 'committed', 'rejected', 'expired', 'cancelled')) DEFAULT 'proposed',
+    targets_json TEXT NOT NULL DEFAULT '[]',
+    responses_json TEXT NOT NULL DEFAULT '{}',
+    committed_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_world_proposals_status_exp
+    ON world_proposals(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_world_proposals_conv
+    ON world_proposals(conversation_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS world_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    actor_type TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    event_kind TEXT NOT NULL,
+    scene_id TEXT,
+    proposal_id TEXT,
+    summary TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_world_transitions_ts
+    ON world_transitions(ts DESC);
 """
 
 _MESSAGES_TABLE_SQL = """

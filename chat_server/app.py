@@ -20,7 +20,9 @@ from .group_coord import GroupCoordinator
 from .routes_bot import router as bot_router
 from .routes_client import router as client_router
 from .routes_feed import router as feed_router
+from .routes_world import router as world_router
 from .runtime_bridge import RuntimeBusBridge
+from .world_state import WorldStateArbitrator
 from .ws_hub import WebSocketHub
 
 logger = logging.getLogger("chat_server")
@@ -60,6 +62,7 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     db = ChatDatabase(config)
     coord = GroupCoordinator(config)
     hub = WebSocketHub(config, db, coord=coord)
+    world = WorldStateArbitrator(db, config)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -94,6 +97,7 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     app.state.db = db
     app.state.hub = hub
     app.state.coord = coord
+    app.state.world = world
 
     @app.exception_handler(ApiError)
     async def handle_api_error(
@@ -153,6 +157,7 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     app.include_router(client_router)
     app.include_router(feed_router)
     app.include_router(bot_router)
+    app.include_router(world_router)
 
     @app.websocket("/ws/client")
     async def client_websocket(websocket: WebSocket) -> None:

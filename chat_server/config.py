@@ -14,6 +14,8 @@ DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 DEFAULT_EMERGENCY_MAX_BOT_STREAK = 15
 DEFAULT_FEED_BOT_POST_HOURLY_LIMIT = 6
 DEFAULT_JWT_EXPIRE_SECONDS = 30 * 24 * 60 * 60
+DEFAULT_WORLD_PROPOSAL_TTL_MINUTES = 20
+DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS = 180
 
 
 def env_first(
@@ -105,6 +107,19 @@ def _env_int(
         raise ValueError(f"Environment variable {name} must be an integer") from exc
 
 
+def _parse_bool(value: object, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
 @dataclass
 class ServerConfig:
     """Runtime configuration for one chat_server instance.
@@ -126,6 +141,11 @@ class ServerConfig:
     jwt_expire_seconds: int = DEFAULT_JWT_EXPIRE_SECONDS
     runtime_bus_url: str = "http://127.0.0.1:8788"
     default_timezone: str = ""
+    world_state_enabled: bool = False
+    world_proposal_ttl_minutes: int = DEFAULT_WORLD_PROPOSAL_TTL_MINUTES
+    world_user_note_cooldown_seconds: int = (
+        DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS
+    )
 
     def __post_init__(self) -> None:
         self.host = str(self.host)
@@ -143,6 +163,13 @@ class ServerConfig:
             or "http://127.0.0.1:8788"
         )
         self.default_timezone = str(self.default_timezone or "").strip()
+        self.world_state_enabled = _parse_bool(self.world_state_enabled)
+        self.world_proposal_ttl_minutes = max(
+            1, min(120, int(self.world_proposal_ttl_minutes))
+        )
+        self.world_user_note_cooldown_seconds = max(
+            0, int(self.world_user_note_cooldown_seconds)
+        )
 
     @property
     def db_path(self) -> Path:
@@ -246,5 +273,25 @@ class ServerConfig:
                 "CATCHAT_TIMEZONE",
                 "",
                 legacy="CLAWCHAT_TIMEZONE",
+            ),
+            world_state_enabled=_parse_bool(
+                env_first(
+                    source,
+                    "CATCHAT_WORLD_STATE_ENABLED",
+                    "CLAWCHAT_WORLD_STATE_ENABLED",
+                    "",
+                )
+            ),
+            world_proposal_ttl_minutes=_env_int(
+                source,
+                "CATCHAT_WORLD_PROPOSAL_TTL_MINUTES",
+                DEFAULT_WORLD_PROPOSAL_TTL_MINUTES,
+                legacy="CLAWCHAT_WORLD_PROPOSAL_TTL_MINUTES",
+            ),
+            world_user_note_cooldown_seconds=_env_int(
+                source,
+                "CATCHAT_WORLD_USER_NOTE_COOLDOWN_SECONDS",
+                DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS,
+                legacy="CLAWCHAT_WORLD_USER_NOTE_COOLDOWN_SECONDS",
             ),
         )

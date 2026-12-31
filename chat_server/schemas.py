@@ -466,3 +466,52 @@ class ConversationStateResponse(CamelModel):
     latest_message_at: int | None = None
     bots_since_last_user: int = 0
     in_flight_speakers: list[InFlightSpeaker] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# World state / co-presence (Stage 1)
+# ---------------------------------------------------------------------------
+class WorldPresenceUpdateRequest(CamelModel):
+    location: str | None = None
+    activity: str | None = None
+    tier: str | None = None
+    ttl_minutes: int | None = None
+    leave_scene: bool | None = None
+    home_location: str | None = None
+    home_activity: str | None = None
+    routine_slots: list[dict[str, Any]] | None = None
+    timezone: str | None = None
+    if_not_updated_since: int | None = None
+    source: str = "tool"
+
+
+class WorldProposalCreateRequest(CamelModel):
+    conversation_id: str = ""
+    trigger_message_id: str | None = None
+    targets: list[Any] = Field(default_factory=list)
+    mode: str = "physical"
+    location: str = ""
+    activity: str = ""
+    ttl_minutes: int | None = None
+    join_policy: str = "partial_ok"
+    proposer_is_user: bool = False
+    timezone: str | None = None
+
+
+class WorldProposalRespondRequest(CamelModel):
+    decision: str = ""
+    note: str = ""
+    on_behalf_of_user: bool = False
+    user_id: str | None = None
+    timezone: str | None = None
+
+
+class WorldUserNoteRequest(CamelModel):
+    user_id: str = ""
+    conversation_id: str = ""
+    location: str = ""
+    activity: str = ""
+    ttl_minutes: int | None = None
+    source_message_id: str | None = None
+    if_not_updated_since: int | None = None
+    source: str = "tool"

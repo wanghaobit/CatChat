@@ -1,0 +1,242 @@
+# ruff: noqa: B008
+"""Stage 1 World State internal API and admin inspection routes."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from .auth import verify_bot_token
+from .config import ServerConfig
+from .db import ChatDatabase
+from .deps import (
+    get_db,
+    get_hub,
+    require_admin,
+)
+from .errors import ApiError, unauthorized
+from .schemas import (
+    WorldPresenceUpdateRequest,
+    WorldProposalCreateRequest,
+    WorldProposalRespondRequest,
+    WorldUserNoteRequest,
+)
+from .world_state import WorldStateArbitrator
+
+router = APIRouter()
+
+
+def _world(request: Request) -> WorldStateArbitrator:
+    return request.app.state.world
+
+
+def _ensure_enabled(request: Request) -> ServerConfig:
+    config: ServerConfig = request.app.state.config
+    if not config.world_state_enabled:
+        raise ApiError(
+            "WORLD_STATE_DISABLED",
+            "世界状态功能未开启",
+            404,
+        )
+    return config
+
+
+def get_world_bot(request: Request) -> dict[str, Any]:
+    """Authenticate Bot caller; supports existing headers and X-Bot-Token."""
+
+    _ensure_enabled(request)
+    db: ChatDatabase = request.app.state.db
+    account_id = str(
+        request.headers.get("x-bot-account") or ""
+    ).strip()
+    header = request.headers.get("authorization")
+    bearer: str | None = None
+    if header:
+        parts = header.split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            bearer = parts[1].strip() or None
+    bot_token_header = str(
+        request.headers.get("x-bot-token") or ""
+    ).strip() or None
+    if account_id:
+        bot = db.get_bot_by_account(account_id)
+        token = bearer or bot_token_header
+        if (
+            bot is None
+            or not bool(bot.get("enabled"))
+            or not token
+            or not verify_bot_token(token, bot.get("token_hash", ""))
+        ):
+            raise unauthorized("Bot 鉴权失败")
+        return bot
+    token = bot_token_header or bearer
+    if token:
+        for bot in db.list_bots():
+            if not bool(bot.get("enabled")):
+                continue
+            if verify_bot_token(token, bot.get("token_hash", "")):
+                return bot
+    raise unauthorized("Bot 鉴权失败")
+
+
+def require_world_admin(request: Request) -> dict[str, Any]:
+    _ensure_enabled(request)
+    return require_admin(request)
+
+
+async def _dispatch_events(
+    hub: Any, events: list[dict[str, Any]] | None
+) -> None:
+    for event in events or []:
+        if not isinstance(event, Mapping):
+            continue
+        recipients = event.get("botIds") or event.get("recipientBotIds") or []
+        if isinstance(recipients, str):
+            recipients = [recipients]
+        payload = {
+            key: value
+            for key, value in event.items()
+            if key not in {"botIds", "recipientBotIds"}
+        }
+        for bot_id in recipients:
+            bot_key = str(bot_id or "").strip()
+            if bot_key:
+                await hub.send_to_bot(bot_key, payload)
+
+
+@router.get("/internal/world/view")
+async def world_view(
+    timezone: str | None = Query(default=None),
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    view, events = await db.write_transaction(
+        world.project_view_with_events,
+        "bot",
+        str(bot["id"]),
+        None,
+        timezone,
+    )
+    await _dispatch_events(hub, events)
+    return view
+
+
+@router.put("/internal/world/me")
+async def world_update_me(
+    payload: WorldPresenceUpdateRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    result = await db.write_transaction(
+        world.update_actor_presence,
+        "bot",
+        str(bot["id"]),
+        location=payload.location,
+        activity=payload.activity,
+        tier=payload.tier,
+        ttl_minutes=payload.ttl_minutes,
+        leave_scene=payload.leave_scene,
+        home_location=payload.home_location,
+        home_activity=payload.home_activity,
+        routine_slots=payload.routine_slots,
+        timezone=payload.timezone,
+        if_not_updated_since=payload.if_not_updated_since,
+        source=payload.source,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+    return dict(result)
+
+
+@router.post("/internal/world/proposals")
+async def world_create_proposal(
+    payload: WorldProposalCreateRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    result = await db.write_transaction(
+        world.create_or_coalesce_proposal,
+        str(bot["id"]),
+        payload.conversation_id,
+        payload.trigger_message_id,
+        payload.targets,
+        mode=payload.mode,
+        location=payload.location,
+        activity=payload.activity,
+        ttl_minutes=payload.ttl_minutes,
+        join_policy=payload.join_policy,
+        proposer_is_user=payload.proposer_is_user,
+        timezone=payload.timezone,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+    return dict(result)
+
+
+@router.post("/internal/world/proposals/{proposal_id}/respond")
+async def world_respond_proposal(
+    proposal_id: str,
+    payload: WorldProposalRespondRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: Any = Depends(get_hub),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    result = await db.write_transaction(
+        world.respond_to_proposal,
+        str(bot["id"]),
+        proposal_id,
+        payload.decision,
+        note=payload.note,
+        on_behalf_of_user=payload.on_behalf_of_user,
+        user_id=payload.user_id,
+        timezone=payload.timezone,
+    )
+    if isinstance(result, Mapping):
+        await _dispatch_events(
+            hub, list(result.get("events") or [])
+        )
+    return dict(result)
+
+
+@router.post("/internal/world/user-note")
+async def world_user_note(
+    payload: WorldUserNoteRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    return await db.write_transaction(
+        world.note_user_presence,
+        str(bot["id"]),
+        user_id=payload.user_id,
+        conversation_id=payload.conversation_id,
+        location=payload.location,
+        activity=payload.activity,
+        ttl_minutes=payload.ttl_minutes,
+        source_message_id=payload.source_message_id,
+        if_not_updated_since=payload.if_not_updated_since,
+        source=payload.source,
+    )
+
+
+@router.get("/api/admin/world/inspect")
+async def admin_world_inspect(
+    admin: dict[str, Any] = Depends(require_world_admin),
+    db: ChatDatabase = Depends(get_db),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    del admin
+    return await db.write_transaction(world.inspect_world)
