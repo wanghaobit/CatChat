@@ -85,7 +85,8 @@ import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.conversationTitle
 import com.catchat.app.ui.common.formatChatTime
-import com.catchat.app.ui.common.formatDraftPreview
+import com.catchat.app.ui.common.languageTagFor
+import com.catchat.app.ui.common.localizePreviewToken
 import com.catchat.app.ui.common.formatRelativeTime
 import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.common.friendKey
@@ -578,10 +579,17 @@ private fun ConversationListItem(
     } else {
         liveBot?.online ?: liveUser?.online ?: other?.profile?.online ?: false
     }
+    val languageTag = languageTagFor(context)
     val hasDraft = conversation.draftText.isNotBlank()
     val preview = when {
-        hasDraft -> formatDraftPreview(conversation.draftText)
-        else -> conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: context.getString(R.string.chats_no_messages)
+        hasDraft -> {
+            val draftPrefix = localizePreviewToken("[草稿]", languageTag)
+            "$draftPrefix ${conversation.draftText}"
+        }
+        else -> conversation.lastMessagePreview
+            ?.takeIf { it.isNotBlank() }
+            ?.let { localizePreviewToken(it, languageTag) }
+            ?: context.getString(R.string.chats_no_messages)
     }
     val timeText = formatRelativeTime(
         maxOf(

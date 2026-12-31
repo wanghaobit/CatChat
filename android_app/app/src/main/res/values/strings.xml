@@ -560,4 +560,21 @@
     <string name="notif_preview_new">[新消息]</string>
     <string name="notif_sender_friend">好友</string>
     <string name="card_generic">卡片</string>
+    <string name="common_friend">朋友</string>
+    <string name="media_open_no_app">没有可打开该文件的应用</string>
+    <string name="media_open_failed">无法打开文件</string>
+    <string name="slash_status_title">查看状态</string>
+    <string name="slash_status_desc">查看当前会话、模型与缓存命中率</string>
+    <string name="slash_model_title">切换模型</string>
+    <string name="slash_model_desc">查看或切换当前 Bot 使用的模型</string>
+    <string name="slash_skills_title">技能列表</string>
+    <string name="slash_skills_desc">查看当前 Bot 的活跃技能</string>
+    <string name="slash_reminders_title">定时提醒</string>
+    <string name="slash_reminders_desc">查看或取消定时提醒</string>
+    <string name="slash_jobs_title">后台任务</string>
+    <string name="slash_jobs_desc">查看或取消后台任务</string>
+    <string name="slash_curate_title">整理记忆</string>
+    <string name="slash_curate_desc">手动触发一次今日记忆整理</string>
+    <string name="slash_reset_title">重置上下文</string>
+    <string name="slash_reset_desc">重置当前会话上下文（需确认）</string>
 </resources>

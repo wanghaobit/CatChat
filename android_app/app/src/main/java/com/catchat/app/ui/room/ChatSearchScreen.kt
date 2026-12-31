@@ -695,7 +695,7 @@ private fun FileHistoryTab(
                         ?.takeIf { it.isNotBlank() }
                         ?.let { File(it).takeIf { file -> file.isFile } }
                     if (localPath != null) {
-                        openFileWithSystem(context, localPath, mime)
+                        openFileWithSystem(context, localPath, mime, container.prefs)
                     } else {
                         val uploadId = attachment?.id.orEmpty()
                         if (uploadId.isBlank()) {
@@ -705,7 +705,7 @@ private fun FileHistoryTab(
                                 val file = container.mediaRepository
                                     .downloadFileToCache(uploadId, fileName)
                                 if (file != null) {
-                                    openFileWithSystem(context, file, mime)
+                                    openFileWithSystem(context, file, mime, container.prefs)
                                 } else {
                                     showToast(context, context.getString(R.string.media_file_failed))
                                 }

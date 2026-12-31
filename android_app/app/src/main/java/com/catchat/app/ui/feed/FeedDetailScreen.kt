@@ -6,6 +6,7 @@
 
 package com.catchat.app.ui.feed
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -89,6 +90,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private fun feedAuthorDisplayName(
+    context: Context,
     authorType: String,
     authorId: String,
     fallback: String,
@@ -101,7 +103,7 @@ private fun feedAuthorDisplayName(
         userMap[authorId]?.displayName
     }
     return live?.takeIf { it.isNotBlank() }
-        ?: fallback.ifBlank { "朋友" }
+        ?: fallback.ifBlank { context.getString(R.string.common_friend) }
 }
 
 @Composable
@@ -149,6 +151,7 @@ fun FeedDetailScreen(
     var viewerImage by remember { mutableStateOf<Attachment?>(null) }
     val replyTargetDisplayName = replyTarget?.let { target ->
         feedAuthorDisplayName(
+            context,
             target.authorType,
             target.authorId,
             target.authorName,
@@ -530,6 +533,7 @@ fun FeedDetailScreen(
                         val parentReply = reply.parentReplyId?.let { repliesById[it] }
                         val parentDisplayName = parentReply?.let { parent ->
                             feedAuthorDisplayName(
+                                context,
                                 parent.authorType,
                                 parent.authorId,
                                 parent.authorName,

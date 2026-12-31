@@ -88,7 +88,7 @@ fun FileMessageCard(
                 ?.takeIf { it.isNotBlank() }
                 ?.let { File(it).takeIf { file -> file.isFile } }
             if (localPath != null) {
-                openFileWithSystem(context, localPath, mimeType)
+                openFileWithSystem(context, localPath, mimeType, container.prefs)
                 return@launch
             }
             val uploadId = attachment?.id.orEmpty()
@@ -103,7 +103,7 @@ fun FileMessageCard(
             )
             downloading = false
             if (file != null) {
-                openFileWithSystem(context, file, mimeType)
+                openFileWithSystem(context, file, mimeType, container.prefs)
             } else {
                 showToast(context, context.getString(R.string.media_file_failed))
             }

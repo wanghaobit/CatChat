@@ -1,6 +1,7 @@
 package com.catchat.app.ui.common
 
 import android.content.Context
+import com.catchat.app.R
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.ConversationEntity
 import com.catchat.app.data.local.FeedReplyEntity
@@ -393,6 +394,63 @@ val BUILTIN_SLASH_COMMAND_DESCRIPTORS: List<SlashCommandDescriptor> = listOf(
     )
 )
 
+private val BUILTIN_SLASH_TEXT_RESOURCES: Map<String, Pair<Int, Int>> = mapOf(
+    "/status" to (
+        R.string.slash_status_title to R.string.slash_status_desc
+        ),
+    "/model" to (
+        R.string.slash_model_title to R.string.slash_model_desc
+        ),
+    "/skills" to (
+        R.string.slash_skills_title to R.string.slash_skills_desc
+        ),
+    "/reminders" to (
+        R.string.slash_reminders_title to R.string.slash_reminders_desc
+        ),
+    "/jobs" to (
+        R.string.slash_jobs_title to R.string.slash_jobs_desc
+        ),
+    "/curate" to (
+        R.string.slash_curate_title to R.string.slash_curate_desc
+        ),
+    "/reset" to (
+        R.string.slash_reset_title to R.string.slash_reset_desc
+        )
+)
+
+private fun localizeBuiltinSlashDescriptor(
+    context: Context,
+    descriptor: SlashCommandDescriptor
+): SlashCommandDescriptor {
+    val resources = BUILTIN_SLASH_TEXT_RESOURCES[
+        descriptor.command.trim().lowercase()
+    ] ?: return descriptor
+    return descriptor.copy(
+        title = context.getString(resources.first),
+        description = context.getString(resources.second)
+    )
+}
+
+/**
+ * Localized built-in slash command list for the current UI language.
+ * Existing [BUILTIN_SLASH_COMMAND_DESCRIPTORS] remains unchanged for
+ * compatibility with older tests/callers.
+ */
+fun localizedBuiltinSlashCommands(
+    context: Context,
+    isAdmin: Boolean
+): List<SlashCommandDescriptor> =
+    BUILTIN_SLASH_COMMAND_DESCRIPTORS
+        .filter { isAdmin || !it.adminOnly }
+        .map { localizeBuiltinSlashDescriptor(context, it) }
+
+/** Re-localize server-returned built-ins by command name; skills stay intact. */
+fun localizeSlashCommands(
+    context: Context,
+    commands: List<SlashCommandDescriptor>
+): List<SlashCommandDescriptor> =
+    commands.map { localizeBuiltinSlashDescriptor(context, it) }
+
 fun filterSlashCommands(
     commands: List<SlashCommandDescriptor>,
     input: String
@@ -528,6 +586,81 @@ fun messagePreviewText(message: MessageEntity?): String {
         else -> "[消息]"
     }
 }
+
+private val PREVIEW_TOKEN_TRANSLATIONS: Map<String, Triple<String, String, String>> =
+    mapOf(
+        "[图片]" to Triple("[图片]", "[圖片]", "[Image]"),
+        "[语音]" to Triple("[语音]", "[語音]", "[Voice]"),
+        "[文件]" to Triple("[文件]", "[檔案]", "[File]"),
+        "[卡片]" to Triple("[卡片]", "[卡片]", "[Card]"),
+        "[消息已撤回]" to Triple("[消息已撤回]", "[訊息已收回]", "[Message recalled]"),
+        "[草稿]" to Triple("[草稿]", "[草稿]", "[Draft]"),
+        "[消息]" to Triple("[消息]", "[訊息]", "[Message]")
+    )
+
+/**
+ * Localize only known generic placeholder preview tokens. Normal user/Bot
+ * message text is returned byte-for-byte untouched.
+ */
+fun localizePreviewToken(
+    rawPreview: String,
+    languageTag: String
+): String {
+    val translations = PREVIEW_TOKEN_TRANSLATIONS[rawPreview]
+    if (translations != null) {
+        return when (AppLanguage.fromTag(languageTag)) {
+            AppLanguage.ZH_TW -> translations.second
+            AppLanguage.EN -> translations.third
+            AppLanguage.ZH_CN -> translations.first
+        }
+    }
+    if (rawPreview.startsWith("[草稿] ")) {
+        val localizedDraft = localizePreviewToken("[草稿]", languageTag)
+        return "$localizedDraft ${rawPreview.removePrefix("[草稿] ")}"
+    }
+    return rawPreview
+}
+
+fun localizePreviewToken(
+    context: Context,
+    rawPreview: String
+): String = localizePreviewToken(rawPreview, languageTagFor(context))
+
+/**
+ * Localized quoted-message preview. Normal text content is never rewritten;
+ * only missing/deleted/token previews are localized.
+ */
+fun localizedMessagePreviewText(
+    message: MessageEntity?,
+    languageTag: String
+): String {
+    val language = AppLanguage.fromTag(languageTag)
+    if (message == null) {
+        return when (language) {
+            AppLanguage.ZH_TW -> "引用訊息"
+            AppLanguage.EN -> "Quoted message"
+            AppLanguage.ZH_CN -> "引用消息"
+        }
+    }
+    if (message.deletedOnServer) {
+        return localizePreviewToken("[消息已撤回]", languageTag)
+    }
+    val text = message.text?.trim().orEmpty()
+    if (text.isNotEmpty()) return text
+    val token = when (message.messageType) {
+        "image" -> "[图片]"
+        "audio" -> "[语音]"
+        "file" -> "[文件]"
+        "card" -> "[卡片]"
+        else -> "[消息]"
+    }
+    return localizePreviewToken(token, languageTag)
+}
+
+fun localizedMessagePreviewText(
+    context: Context,
+    message: MessageEntity?
+): String = localizedMessagePreviewText(message, languageTagFor(context))
 
 fun extractHashtags(text: String): List<String> =
     HASHTAG_REGEX.findAll(text)

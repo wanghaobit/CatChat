@@ -1,5 +1,8 @@
 package com.catchat.app.data.repo
 
+import com.catchat.app.ui.common.localizedContext
+import com.catchat.app.ui.common.languageTagFor
+import com.catchat.app.R
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Context
@@ -358,6 +361,20 @@ class MediaRepository(
 }
 
 fun openFileWithSystem(context: Context, file: File, mimeType: String) {
+    openFileWithSystem(context, file, mimeType, null)
+}
+
+fun openFileWithSystem(
+    context: Context,
+    file: File,
+    mimeType: String,
+    prefs: SessionPrefs?
+) {
+    val localized = if (prefs != null) {
+        localizedContext(context, prefs.appLanguage)
+    } else {
+        localizedContext(context, languageTagFor(context))
+    }
     try {
         val uri = FileProvider.getUriForFile(
             context,
@@ -373,13 +390,13 @@ fun openFileWithSystem(context: Context, file: File, mimeType: String) {
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(
             context.applicationContext,
-            "没有可打开该文件的应用",
+            localized.getString(R.string.media_open_no_app),
             Toast.LENGTH_SHORT
         ).show()
     } catch (_: Exception) {
         Toast.makeText(
             context.applicationContext,
-            "无法打开文件",
+            localized.getString(R.string.media_open_failed),
             Toast.LENGTH_SHORT
         ).show()
     }

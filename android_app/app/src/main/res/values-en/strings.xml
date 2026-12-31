@@ -560,4 +560,21 @@
     <string name="notif_preview_new">[New message]</string>
     <string name="notif_sender_friend">Friend</string>
     <string name="card_generic">Card</string>
+    <string name="common_friend">Friend</string>
+    <string name="media_open_no_app">No app available to open this file</string>
+    <string name="media_open_failed">Unable to open file</string>
+    <string name="slash_status_title">View status</string>
+    <string name="slash_status_desc">Show current session, model, and cache hit rate</string>
+    <string name="slash_model_title">Switch model</string>
+    <string name="slash_model_desc">View or switch the model used by this Bot</string>
+    <string name="slash_skills_title">Skills</string>
+    <string name="slash_skills_desc">List active skills for this Bot</string>
+    <string name="slash_reminders_title">Reminders</string>
+    <string name="slash_reminders_desc">View or cancel scheduled reminders</string>
+    <string name="slash_jobs_title">Background jobs</string>
+    <string name="slash_jobs_desc">View or cancel background jobs</string>
+    <string name="slash_curate_title">Curate memory</string>
+    <string name="slash_curate_desc">Manually trigger a memory curation for today</string>
+    <string name="slash_reset_title">Reset context</string>
+    <string name="slash_reset_desc">Reset the current session context (confirmation required)</string>
 </resources>

@@ -162,6 +162,7 @@ fun LoginScreen(
 
     val cachedAvatarPath = container.prefs.lastLoginAvatarPath
         ?.takeIf { it.isNotBlank() && File(it).isFile }
+    val avatarFile = cachedAvatarPath?.let(::File)
 
     Box(
         modifier = Modifier
@@ -199,11 +200,16 @@ fun LoginScreen(
                     .clip(CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                if (cachedAvatarPath != null) {
+                if (cachedAvatarPath != null && avatarFile != null) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(File(cachedAvatarPath))
+                            .data(avatarFile)
                             .crossfade(true)
+                            .memoryCacheKey(
+                                "$cachedAvatarPath:${avatarFile.lastModified()}:${avatarFile.length()}"
+                            )
+                            .diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                            .error(R.drawable.default_admin_avatar)
                             .build(),
                         imageLoader = container.imageLoader,
                         contentDescription = stringResource(

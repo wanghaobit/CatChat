@@ -4,6 +4,7 @@ import com.catchat.app.data.remote.ApiException
 import com.catchat.app.ui.common.AppLanguage
 import com.catchat.app.ui.common.formatChatTime
 import com.catchat.app.ui.common.formatRelativeTime
+import com.catchat.app.ui.common.localizePreviewToken
 import com.catchat.app.ui.common.localizedApiErrorMessage
 import com.catchat.app.ui.common.resolveDefaultLanguage
 import java.io.File
@@ -73,6 +74,44 @@ class I18nCompletenessTest {
         assertEquals("Mention", en["mention_label"])
         assertFalse(zh.getValue("mention_label").contains("@"))
         assertFalse(zh.getValue("mention_label").contains("Bot"))
+    }
+
+    @Test
+    fun previewTokensLocalizeForAllThreeLanguagesWithoutTouchingNormalText() {
+        val expected = mapOf(
+            "[图片]" to Triple("[图片]", "[圖片]", "[Image]"),
+            "[语音]" to Triple("[语音]", "[語音]", "[Voice]"),
+            "[文件]" to Triple("[文件]", "[檔案]", "[File]"),
+            "[卡片]" to Triple("[卡片]", "[卡片]", "[Card]"),
+            "[消息已撤回]" to Triple(
+                "[消息已撤回]",
+                "[訊息已收回]",
+                "[Message recalled]"
+            ),
+            "[草稿]" to Triple("[草稿]", "[草稿]", "[Draft]")
+        )
+        for ((token, labels) in expected) {
+            assertEquals(labels.first, localizePreviewToken(token, "zh-CN"))
+            assertEquals(labels.second, localizePreviewToken(token, "zh-TW"))
+            assertEquals(labels.third, localizePreviewToken(token, "en"))
+        }
+        assertEquals("你好，世界", localizePreviewToken("你好，世界", "en"))
+        assertEquals(
+            "我们发了一张[图片]哦",
+            localizePreviewToken("我们发了一张[图片]哦", "en")
+        )
+        assertEquals(
+            "[Image]",
+            localizePreviewToken("[图片]", "en-US")
+        )
+        assertEquals(
+            "[Draft] 还没写完",
+            localizePreviewToken("[草稿] 还没写完", "en")
+        )
+        assertEquals(
+            "[草稿] 还没写完",
+            localizePreviewToken("[草稿] 还没写完", "zh-TW")
+        )
     }
 
     @Test

@@ -99,7 +99,6 @@ import com.catchat.app.data.remote.SlashCommandReceipt
 import com.catchat.app.data.repo.ChatRepository
 import com.catchat.app.data.repo.OutboxState
 import com.catchat.app.ui.common.AuthImage
-import com.catchat.app.ui.common.BUILTIN_SLASH_COMMAND_DESCRIPTORS
 import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FriendItem
@@ -116,7 +115,11 @@ import com.catchat.app.ui.common.filterSlashCommands
 import com.catchat.app.ui.common.formatBotStatusLabel
 import com.catchat.app.ui.common.formatChatTime
 import com.catchat.app.ui.common.isOwnMessage
-import com.catchat.app.ui.common.messagePreviewText
+import com.catchat.app.ui.common.languageTagFor
+import com.catchat.app.ui.common.localizePreviewToken
+import com.catchat.app.ui.common.localizeSlashCommands
+import com.catchat.app.ui.common.localizedBuiltinSlashCommands
+import com.catchat.app.ui.common.localizedMessagePreviewText
 import com.catchat.app.ui.common.otherDirectMember
 import com.catchat.app.ui.common.parseCardPayload
 import com.catchat.app.ui.common.parseMembers
@@ -272,11 +275,9 @@ fun ChatRoomScreen(
     var draftRestored by remember(conversationId) { mutableStateOf(false) }
     var loadingOlder by remember(conversationId) { mutableStateOf(false) }
     var hasMoreOlder by remember(conversationId) { mutableStateOf(true) }
-    var slashCommands by remember(conversationId) {
+    var slashCommands by remember(conversationId, isAdmin) {
         mutableStateOf<List<SlashCommandDescriptor>>(
-            BUILTIN_SLASH_COMMAND_DESCRIPTORS.filter {
-                isAdmin || !it.adminOnly
-            }
+            localizedBuiltinSlashCommands(context, isAdmin)
         )
     }
     var unreadJumpState by remember(conversationId) {
@@ -1240,6 +1241,7 @@ private fun ChatMessageItem(
     onCardAction: (MessageEntity, CardActionRequest) -> Unit
 ) {
     val context = LocalContext.current
+    val languageTag = languageTagFor(context)
     if (message.deletedOnServer) {
         Box(
             modifier = Modifier
@@ -1262,6 +1264,11 @@ private fun ChatMessageItem(
         return
     }
 
+    val quotePreview = if (quotedMessage?.deletedOnServer == true) {
+        localizePreviewToken("[消息已撤回]", languageTag)
+    } else {
+        localizedMessagePreviewText(quotedMessage, languageTag)
+    }
     val attachment = parseSingleAttachment(message.attachmentJson)
     val localFile = message.localMediaPath
         ?.takeIf { it.isNotBlank() }
@@ -1373,7 +1380,7 @@ private fun ChatMessageItem(
                             text = "${
                                 quotedMessage?.senderName
                                     ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
-                            }: ${messagePreviewText(quotedMessage)}",
+                            }: $quotePreview",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
@@ -1474,7 +1481,7 @@ private fun ChatMessageItem(
                                         text = "${
                                             quotedMessage?.senderName
                                                 ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
-                                        }: ${messagePreviewText(quotedMessage)}",
+                                        }: $quotePreview",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = quoteText,
                                         maxLines = 2,
@@ -1823,6 +1830,8 @@ private fun ChatInputBar(
     onSendRecording: () -> Unit,
     onSend: () -> Unit
 ) {
+    val context = LocalContext.current
+    val languageTag = languageTagFor(context)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1832,7 +1841,8 @@ private fun ChatInputBar(
     ) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         if (slashSuggestionsVisible) {
-            val filtered = filterSlashCommands(slashCommands, inputText)
+            val localizedCommands = localizeSlashCommands(context, slashCommands)
+            val filtered = filterSlashCommands(localizedCommands, inputText)
             if (filtered.isNotEmpty()) {
                 val builtin = builtinSlashCommands(filtered)
                 val skills = skillSlashCommands(filtered)
@@ -1952,7 +1962,7 @@ private fun ChatInputBar(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = messagePreviewText(replyTarget),
+                        text = localizedMessagePreviewText(replyTarget, languageTag),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
