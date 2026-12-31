@@ -1,11 +1,36 @@
 #!/usr/bin/env bash
-# CatChat v2 本机原生构建：JDK 21 + Android SDK，运行单测、打包 Debug APK 并验签
+# CatChat v2 本机原生构建：JDK 21 + Android SDK，运行单测、打包 APK 并验签
+# 用法：
+#   ./scripts/build_apk.sh                          本地 Debug（默认地址自动读取 .env 公网地址）
+#   ./scripts/build_apk.sh --offline                透传 Gradle 参数（如 --offline / -Pcatchat.appIdSuffix=.mac）
+#   ./scripts/build_apk.sh --generic                纯净通用包：跳过 .env，强制默认服务器地址留空
+#   ./scripts/build_apk.sh --generic --release      纯净通用 Release 包（需配置签名环境变量）
 set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT_DIR"
+
+# ---------------------------------------------------------------------------
+# 0. 解析脚本参数（--generic / --release 由脚本消费，其余透传给 Gradle）
+# ---------------------------------------------------------------------------
+GENERIC_BUILD=0
+RELEASE_BUILD=0
+GRADLE_USER_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --generic)
+      GENERIC_BUILD=1
+      ;;
+    --release)
+      RELEASE_BUILD=1
+      ;;
+    *)
+      GRADLE_USER_ARGS+=("$arg")
+      ;;
+  esac
+done
 
 # ---------------------------------------------------------------------------
 # 1. 自动探测 JDK 21
@@ -92,46 +117,76 @@ export ANDROID_SDK_ROOT="$SDK_DIR"
 echo "[build_apk] ANDROID_HOME=$ANDROID_HOME"
 
 # ---------------------------------------------------------------------------
-# 3. 读取默认服务器地址（若 .env 或环境配置了公网穿透地址）并构建 Debug APK
+# 3. 读取默认服务器地址（仅本地便捷模式）并构建 APK
 # ---------------------------------------------------------------------------
-DEFAULT_SERVER_URL="${CATCHAT_PUBLIC_URL:-${CLAWCHAT_PUBLIC_URL:-}}"
-if [[ -z "$DEFAULT_SERVER_URL" && -f "$ROOT_DIR/.env" ]]; then
-  env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-  if [[ -z "$env_public_url" ]]; then
-    env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-  fi
-  env_public_url="$(printf '%s' "$env_public_url" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
-  if [[ -n "$env_public_url" ]]; then
-    DEFAULT_SERVER_URL="$env_public_url"
-  else
-    env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
-    if [[ -z "$env_ngrok_domain" ]]; then
-      env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+DEFAULT_SERVER_URL=""
+GRADLE_EXTRA_ARGS=()
+if [[ "$GENERIC_BUILD" -eq 1 ]]; then
+  # 纯净通用模式：完全不读取 .env / 公网地址环境变量，强制默认地址为空，
+  # 并清除透传参数中可能覆盖默认地址的 -P 属性。
+  FILTERED_USER_ARGS=()
+  for arg in "${GRADLE_USER_ARGS[@]+"${GRADLE_USER_ARGS[@]}"}"; do
+    case "$arg" in
+      -Pcatchat.defaultServerUrl=*|-Pclawchat.defaultServerUrl=*)
+        ;;
+      *)
+        FILTERED_USER_ARGS+=("$arg")
+        ;;
+    esac
+  done
+  GRADLE_USER_ARGS=("${FILTERED_USER_ARGS[@]+"${FILTERED_USER_ARGS[@]}"}")
+  GRADLE_EXTRA_ARGS+=("-Pcatchat.defaultServerUrl=")
+  echo "[build_apk] 纯净通用模式：默认服务器地址留空（已跳过 .env 读取）"
+else
+  DEFAULT_SERVER_URL="${CATCHAT_PUBLIC_URL:-${CLAWCHAT_PUBLIC_URL:-}}"
+  if [[ -z "$DEFAULT_SERVER_URL" && -f "$ROOT_DIR/.env" ]]; then
+    env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+    if [[ -z "$env_public_url" ]]; then
+      env_public_url="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_PUBLIC_URL=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
     fi
-    env_ngrok_domain="$(printf '%s' "$env_ngrok_domain" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
-    if [[ -n "$env_ngrok_domain" ]]; then
-      if [[ "$env_ngrok_domain" == http://* || "$env_ngrok_domain" == https://* ]]; then
-        DEFAULT_SERVER_URL="$env_ngrok_domain"
-      else
-        DEFAULT_SERVER_URL="https://$env_ngrok_domain"
+    env_public_url="$(printf '%s' "$env_public_url" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+    if [[ -n "$env_public_url" ]]; then
+      DEFAULT_SERVER_URL="$env_public_url"
+    else
+      env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CATCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+      if [[ -z "$env_ngrok_domain" ]]; then
+        env_ngrok_domain="$(grep -E '^[[:space:]]*(export[[:space:]]+)?CLAWCHAT_NGROK_DOMAIN=' "$ROOT_DIR/.env" | tail -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+      fi
+      env_ngrok_domain="$(printf '%s' "$env_ngrok_domain" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+      if [[ -n "$env_ngrok_domain" ]]; then
+        if [[ "$env_ngrok_domain" == http://* || "$env_ngrok_domain" == https://* ]]; then
+          DEFAULT_SERVER_URL="$env_ngrok_domain"
+        else
+          DEFAULT_SERVER_URL="https://$env_ngrok_domain"
+        fi
       fi
     fi
   fi
+
+  if [[ -n "$DEFAULT_SERVER_URL" ]]; then
+    echo "[build_apk] 预置默认服务器地址：$DEFAULT_SERVER_URL"
+    GRADLE_EXTRA_ARGS+=("-Pcatchat.defaultServerUrl=$DEFAULT_SERVER_URL")
+  fi
 fi
 
-GRADLE_EXTRA_ARGS=()
-if [[ -n "$DEFAULT_SERVER_URL" ]]; then
-  echo "[build_apk] 预置默认服务器地址：$DEFAULT_SERVER_URL"
-  GRADLE_EXTRA_ARGS+=("-Pcatchat.defaultServerUrl=$DEFAULT_SERVER_URL")
+GRADLE_TASKS=("testDebugUnitTest" "assembleDebug")
+if [[ "$RELEASE_BUILD" -eq 1 ]]; then
+  GRADLE_TASKS=("testDebugUnitTest" "assembleRelease")
 fi
 
-echo "[build_apk] 运行 ./gradlew testDebugUnitTest assembleDebug --console=plain ${GRADLE_EXTRA_ARGS[*]} $*"
+echo "[build_apk] 运行 ./gradlew ${GRADLE_TASKS[*]} --console=plain ${GRADLE_EXTRA_ARGS[*]+${GRADLE_EXTRA_ARGS[*]}} ${GRADLE_USER_ARGS[*]+${GRADLE_USER_ARGS[*]}}"
 (
   cd "$ROOT_DIR/android_app"
-  ./gradlew testDebugUnitTest assembleDebug --console=plain "${GRADLE_EXTRA_ARGS[@]}" "$@"
+  ./gradlew "${GRADLE_TASKS[@]}" --console=plain \
+    "${GRADLE_EXTRA_ARGS[@]+"${GRADLE_EXTRA_ARGS[@]}"}" \
+    "${GRADLE_USER_ARGS[@]+"${GRADLE_USER_ARGS[@]}"}"
 )
 
-APK_PATH="$ROOT_DIR/android_app/app/build/outputs/apk/debug/app-debug.apk"
+if [[ "$RELEASE_BUILD" -eq 1 ]]; then
+  APK_PATH="$ROOT_DIR/android_app/app/build/outputs/apk/release/app-release.apk"
+else
+  APK_PATH="$ROOT_DIR/android_app/app/build/outputs/apk/debug/app-debug.apk"
+fi
 if [[ ! -f "$APK_PATH" ]]; then
   echo "错误：构建完成但未找到 APK：$APK_PATH" >&2
   exit 1
@@ -179,6 +234,16 @@ fi
 
 echo ""
 echo "[build_apk] 构建与验签完成"
+if [[ "$GENERIC_BUILD" -eq 1 ]]; then
+  echo "构建模式     : 纯净通用包（默认服务器地址留空）"
+else
+  echo "构建模式     : 本地便捷包"
+fi
+if [[ "$RELEASE_BUILD" -eq 1 ]]; then
+  echo "构建类型     : Release"
+else
+  echo "构建类型     : Debug"
+fi
 echo "APK 绝对路径 : $APK_PATH"
 echo "文件大小     : ${APK_SIZE_BYTES} 字节 (${APK_SIZE_HUMAN})"
 echo "SHA-256      : ${APK_SHA256}"
