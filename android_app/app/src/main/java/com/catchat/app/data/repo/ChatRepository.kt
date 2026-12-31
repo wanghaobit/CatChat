@@ -107,12 +107,25 @@ class ChatRepository(
     private val activeConversations = mutableSetOf<String>()
     private val slashCommandCache = mutableMapOf<String, List<SlashCommandDescriptor>>()
     private val fetchNewMessagesLocks = mutableMapOf<String, Mutex>()
+    private val exhaustedOlderConversations = mutableSetOf<String>()
+    private val knownEmptyConversationUpdatedAt = mutableMapOf<String, Long>()
     private var started = false
 
     private fun fetchLock(conversationId: String): Mutex =
         synchronized(fetchNewMessagesLocks) {
             fetchNewMessagesLocks.getOrPut(conversationId) { Mutex() }
         }
+
+    fun hasExhaustedOlderHistory(conversationId: String): Boolean =
+        synchronized(exhaustedOlderConversations) {
+            conversationId in exhaustedOlderConversations
+        }
+
+    private fun markOlderHistoryExhausted(conversationId: String) {
+        synchronized(exhaustedOlderConversations) {
+            exhaustedOlderConversations.add(conversationId)
+        }
+    }
 
     fun observeConversation(conversationId: String): Flow<ConversationEntity?> =
         chatDao.observeConversation(conversationId)
@@ -162,6 +175,12 @@ class ChatRepository(
     fun resetInMemoryState() {
         activeConversations.clear()
         slashCommandCache.clear()
+        synchronized(exhaustedOlderConversations) {
+            exhaustedOlderConversations.clear()
+        }
+        synchronized(knownEmptyConversationUpdatedAt) {
+            knownEmptyConversationUpdatedAt.clear()
+        }
         _typingActors.value = emptyMap()
     }
 
@@ -517,7 +536,8 @@ class ChatRepository(
 
     suspend fun mergeIncomingMessage(
         message: Message,
-        incrementUnreadIfNew: Boolean = true
+        incrementUnreadIfNew: Boolean = true,
+        updateConversationPreview: Boolean = true
     ) {
         val incoming = messageToEntity(message)
         val existingByNonce = message.clientNonce?.let { chatDao.findByClientNonce(it) }
@@ -568,11 +588,16 @@ class ChatRepository(
             ) {
                 chatDao.incrementUnread(merged.conversationId, 1)
             }
-            chatDao.updateConversationPreview(
-                merged.conversationId,
-                previewTextForMessage(merged) ?: "",
-                merged.createdAt
-            )
+            if (
+                updateConversationPreview &&
+                merged.createdAt >= (conversation.lastMessageAt ?: 0L)
+            ) {
+                chatDao.updateConversationPreview(
+                    merged.conversationId,
+                    previewTextForMessage(merged) ?: "",
+                    merged.createdAt
+                )
+            }
         }
         if (existing == null && incrementUnreadIfNew && !merged.deletedOnServer) {
             val me = currentUser()
@@ -622,11 +647,12 @@ class ChatRepository(
     // ------------------------------------------------------------------
     // Sync / reconnect catch-up
     // ------------------------------------------------------------------
-    suspend fun refreshConversations() {
+    suspend fun refreshConversations(): List<Conversation> {
         val list = apiClient.getConversations()
         for (conversation in list) {
             upsertConversationDto(conversation)
         }
+        return list
     }
 
     suspend fun setConversationPinned(conversationId: String, pinned: Boolean) {
@@ -714,6 +740,8 @@ class ChatRepository(
             val effectiveIncrementUnread =
                 incrementUnreadIfNew && hadExistingCursor
             var pages = 0
+            var latestFetched: Message? = null
+            var receivedAny = false
             while (pages < MAX_MESSAGE_FETCH_PAGES) {
                 val response = apiClient.getMessages(
                     conversationId = conversationId,
@@ -722,15 +750,33 @@ class ChatRepository(
                     limit = limit
                 )
                 val messages = response.messages
-                if (messages.isEmpty()) break
+                if (messages.isEmpty()) {
+                    if (!hadExistingCursor && pages == 0) {
+                        markOlderHistoryExhausted(conversationId)
+                    }
+                    break
+                }
+                receivedAny = true
                 for (message in messages) {
                     mergeIncomingMessage(
-                        message,
-                        effectiveIncrementUnread
+                        message = message,
+                        incrementUnreadIfNew = effectiveIncrementUnread,
+                        updateConversationPreview = false
                     )
+                    if (
+                        latestFetched == null ||
+                        message.createdAt >= latestFetched.createdAt
+                    ) {
+                        latestFetched = message
+                    }
                 }
                 pages += 1
-                if (!response.hasMore) break
+                if (!response.hasMore) {
+                    if (!hadExistingCursor && pages == 1) {
+                        markOlderHistoryExhausted(conversationId)
+                    }
+                    break
+                }
                 val last = messages.lastOrNull() ?: break
                 val nextCursor = MessageCursor(
                     createdAt = last.createdAt,
@@ -744,6 +790,30 @@ class ChatRepository(
                     break
                 }
                 cursor = nextCursor
+            }
+            if (latestFetched != null) {
+                synchronized(knownEmptyConversationUpdatedAt) {
+                    knownEmptyConversationUpdatedAt.remove(conversationId)
+                }
+                val conversation = chatDao.getConversation(conversationId)
+                if (
+                    conversation != null &&
+                    latestFetched.createdAt >= (conversation.lastMessageAt ?: 0L)
+                ) {
+                    chatDao.updateConversationPreview(
+                        conversationId,
+                        previewMessage(latestFetched),
+                        latestFetched.createdAt
+                    )
+                }
+            } else if (!receivedAny && !hadExistingCursor) {
+                val conv = chatDao.getConversation(conversationId)
+                if (conv != null) {
+                    synchronized(knownEmptyConversationUpdatedAt) {
+                        knownEmptyConversationUpdatedAt[conversationId] =
+                            conv.updatedAt
+                    }
+                }
             }
         }
     }
@@ -760,7 +830,10 @@ class ChatRepository(
         conversationId: String,
         limit: Int = 100
     ): Boolean {
-        val cursor = chatDao.getMinMessageCursor(conversationId) ?: return false
+        val cursor = chatDao.getMinMessageCursor(conversationId) ?: run {
+            markOlderHistoryExhausted(conversationId)
+            return false
+        }
         val response = apiClient.getMessages(
             conversationId = conversationId,
             before = cursor.createdAt,
@@ -768,15 +841,70 @@ class ChatRepository(
             limit = limit
         )
         for (message in response.messages) {
-            mergeIncomingMessage(message, incrementUnreadIfNew = false)
+            mergeIncomingMessage(
+                message = message,
+                incrementUnreadIfNew = false,
+                updateConversationPreview = false
+            )
+        }
+        if (!response.hasMore) {
+            markOlderHistoryExhausted(conversationId)
         }
         return response.hasMore
     }
 
+    private suspend fun shouldFetchNewMessages(
+        serverConversation: Conversation
+    ): Boolean {
+        val localMax = chatDao.getMaxMessageCursor(serverConversation.id)
+        val serverLast = serverConversation.lastMessage
+        if (serverLast != null) {
+            if (localMax == null) return true
+            val hasLatest = chatDao.findByServerId(serverLast.id) != null
+            if (hasLatest && localMax.createdAt >= serverLast.createdAt) {
+                return false
+            }
+            return true
+        }
+        if (localMax != null && localMax.createdAt >= serverConversation.updatedAt) {
+            return false
+        }
+        val knownEmptyUpdatedAt = synchronized(knownEmptyConversationUpdatedAt) {
+            knownEmptyConversationUpdatedAt[serverConversation.id]
+        }
+        if (
+            localMax == null &&
+            knownEmptyUpdatedAt != null &&
+            knownEmptyUpdatedAt >= serverConversation.updatedAt
+        ) {
+            return false
+        }
+        return true
+    }
+
+    suspend fun needsRoomCatchUp(conversationId: String): Boolean {
+        if (
+            realtimeClient.connectionState.value !=
+            com.catchat.app.data.remote.ConnectionState.CONNECTED
+        ) {
+            return true
+        }
+        val conversation = chatDao.getConversation(conversationId) ?: return true
+        val serverLastAt = conversation.lastMessageAt ?: return false
+        val localMax = chatDao.getMaxMessageCursor(conversationId) ?: return true
+        return localMax.createdAt < serverLastAt
+    }
+
     suspend fun syncAll() {
-        runCatching { refreshConversations() }
+        val serverConversations = runCatching { refreshConversations() }
+            .getOrDefault(emptyList())
         runCatching { refreshBotsAndUsers() }
+        val serverById = serverConversations.associateBy { it.id }
         for (conversation in chatDao.getAllConversations()) {
+            val serverDto = serverById[conversation.id]
+            if (serverDto != null && !shouldFetchNewMessages(serverDto)) {
+                continue
+            }
             runCatching {
                 fetchNewMessages(conversation.id, incrementUnreadIfNew = false)
             }
@@ -784,8 +912,14 @@ class ChatRepository(
     }
 
     suspend fun syncOnReconnect() {
-        runCatching { refreshConversations() }
+        val serverConversations = runCatching { refreshConversations() }
+            .getOrDefault(emptyList())
+        val serverById = serverConversations.associateBy { it.id }
         for (conversation in chatDao.getAllConversations()) {
+            val serverDto = serverById[conversation.id]
+            if (serverDto != null && !shouldFetchNewMessages(serverDto)) {
+                continue
+            }
             runCatching {
                 fetchNewMessages(
                     conversation.id,

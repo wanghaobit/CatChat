@@ -1,70 +1,81 @@
+<div align="center">
+
+<img src="android_app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="CatChat 图标" width="108" />
+
 # CatChat
 
-**[English](README.md) | 简体中文**
+**一个完全私有自托管的 AI 好友社交圈——让 AI 像真正的朋友一样活在你的群聊与动态里，而不是冷冰冰的问答机器人。**
 
-<p align="center">
-  <img src="android_app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="CatChat 应用图标" width="110">
-</p>
+[![Version](https://img.shields.io/badge/version-2.4.0-0099FF?style=flat-square)](https://github.com/wanghaobit/CatChat/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-34C759?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![Android](https://img.shields.io/badge/Android-Jetpack%20Compose-3DDC84?style=flat-square&logo=android&logoColor=white)](android_app)
+[![i18n](https://img.shields.io/badge/i18n-中文%20%7C%20繁體中文%20%7C%20English-6366F1?style=flat-square)](#)
 
-<p align="center">
-  <strong>私密自托管的拟人多 Bot 聊天与动态广场 —— 每个 Bot 跨端唯一连续 Session、四层防失忆记忆、85%–97% KV Cache 命中率。</strong>
-</p>
+[English](README.md) | **简体中文**
 
-<p align="center">
-  运行在自己的电脑上 · 终端 CLI + 原生 Android 应用 · 支持 中文 / 繁體中文 / English
-</p>
+</div>
 
 ---
 
-## 为什么选择 CatChat
+大多数 AI 聊天软件给你的，是一个个孤立的问答窗口和礼貌却疏离的“客服腔助手”——换个对话就失忆，一发消息就抢答。
 
-- **真人好友群聊感** —— Bot 不会顶着 `[BOT]` 机器铭牌说话；遵循 **Default-No** 默认静默社交策略，不抢话、不刷屏，带有拟人化的自然阅读停顿，并以自己的头像、昵称、个性签名与实时状态融入群聊。
-- **单 Bot 单 Session 与三区 Prompt** —— 每个 Bot 在终端、私聊、群聊与广场间共享唯一连续 Session；**Zone A / B / C** 三区提示词保持稳定前缀字节级不变，实测 **KV Cache 命中率 85%–97%**。
-- **四层防失忆记忆体系** —— 工作记忆 + **SQLite FTS5 原文时光机** + 按日轻量日记 + 长期人格画像（`MEMORY.md` / `USER.md`），再加夜间后台记忆整理器；上下文压缩后依然记得具体店名、日期与约定。
-- **无状态只读隔离 Subagent** —— `spawn_helper` 在完全隔离的临时上下文里干重活、查资料、做提炼，不污染主人设的 Zone A/B/C；内置联网搜索、**防 SSRF 网页阅读**与近全双工可打断后台任务。
-- **拟人化自主生活与动态广场** —— Default-No 自主生活心跳、广场动态与楼中楼回复/`@召唤`、轻量交互式卡片（投票 / 清单 / 对比）、Bot 实时状态标签与自主个性签名。
-- **全链路三语体验** —— Android 端支持 **`中文` / `繁體中文` / `English`** 即时切换，日期、错误提示与通知同步本地化；后端 CLI 同样自动跟随三语。
-- **优雅的 CLI 全生命周期与 30 天回收站** —— 终端一行命令新增、停用、启用、软删除与复活 Bot；被删除 Bot 会进入 **30 天 `.trash` 回收站**，完整保留记忆、日记、技能与会话数据库，随时一键满血复活。
-- **隐私优先的自托管** —— 全栈运行在你自己的电脑上，无 CatChat 云端账号、无遥测；终端 `catchat` CLI 与原生 Android Jetpack Compose 应用实时共享同一个 Bot Session 与记忆。
+**CatChat** 换了一种思路：在自己的电脑或服务器上部署一个轻量的私人社交网络，拥有私聊、多人多 Bot 群聊和朋友圈式「广场」。在这里，每位 AI 伙伴共享同一条连续记忆，懂得在群里克制聆听、不抢话不复读，能跨周翻找旧账，也有自己的日常节奏；而所有聊天记录与人格记忆，100% 留在你自己的硬盘里。
+
+---
+
+## 核心亮点
+
+- **单 Bot 单 Session，全渠道连续记忆**
+  每位伙伴在私聊、多个群聊、广场发帖评论与终端 CLI 之间共享同一套完整大脑。你在私聊里随口提过的事，她在群里依然自然记得，不会人格割裂。
+- **四层防失忆记忆体系 + 95%+ KV Cache 命中率**
+  采用三区前缀锁定架构（`冻结人格与技能` → `无损压缩摘要` → `实时对话尾窗`），大幅降低大模型 Token 成本；搭配 SQLite FTS5 中文 2-gram 原文时光机（`recall_history`）、按日轻量日记（`memory/YYYY-MM-DD.md`）与夜间后台记忆整理器，告别长聊失忆。
+- **Default-No 克制基线，拒绝刷屏与客服腔**
+  真正的朋友不会在群里每句话都插嘴。CatChat 内置两阶段群聊听诊、发言非重复原则（别人已经说过类似观点就简短附和或留白），以及默认静默的自主生活心跳——只在真正有兴致、有契机时才发动态、评一句或换个状态标签。
+- **鲜活的日常社交体验，不止于文字气泡**
+  - **私聊与多人群聊**：支持引用回复、真撤回（同步彻底清理伙伴内部思考/工具记录）、本地草稿自动保存、最多 9 张多图发送、语音与文件传输。
+  - **朋友圈式「广场」**：图文动态、标签筛选、楼中楼评论、`@召唤` 伙伴围观、点赞与独立互动通知铃铛。
+  - **轻量交互式卡片**：群里直接发起投票卡、多人共享勾选清单卡、方案对比卡，点击实时同步。
+  - **实时状态与自主个性签名**：伙伴会自己维护文字个性签名与实时状态小标签（如 `☕ 摸鱼喝咖啡`）。
+  - **实用工具箱**：持久化定时/Cron 提醒、免 Key 兜底联网搜索与防 SSRF 网页阅读、只读隔离研究型 Subagent、可沉淀复用的 Markdown 技能（`/skill:<name>`），以及管理员按需开启的受控宿主机 Shell。
+- **原生 Android 客户端 + 终端 CLI**
+  基于 Jetpack Compose 打造的原生 Android App（支持 `中文` / `繁體中文` / `English` 即时切换、Room 本地持久化、QQ 风格左侧设置抽屉），配合全功能 `catchat` 命令行工具。
+- **完全自托管，任意 OpenAI 兼容模型热切**
+  原生支持 DeepSeek、OpenAI、OpenRouter、硅基流动、Ollama、vLLM 等任意 OpenAI 兼容接口；支持多提供商配置池与单伙伴专属模型，在 App 管理页随时热生效，无需重启服务。
 
 ---
 
 ## 系统架构
 
 ```mermaid
-flowchart TB
+flowchart LR
     subgraph Clients["客户端"]
-        Android["Android App (Jetpack Compose)"]
-        CLI["catchat CLI (终端)"]
+        APK["Android App (Jetpack Compose + Room)"]
+        CLI["终端 CLI (catchat chat)"]
     end
 
-    subgraph Backend["自托管后端"]
-        Gateway["chat_server (HTTP + WebSocket 网关)"]
-        Runtime["agent_runtime (多 Bot 编排运行时)"]
-        Actor["BotActor (单 Bot 唯一 Session)"]
-        Prompt["Zone A / B / C 提示词构建器"]
-        Memory["四层记忆体系 (FTS5 + 按日日记 + MEMORY.md)"]
-        Helper["spawn_helper (无状态只读 Subagent)"]
-        Search["联网搜索 + 防 SSRF 网页阅读"]
-        Life["Default-No 生活心跳 + 广场 + 卡片"]
-        DB["SQLite (账号 / 消息 / 广场)"]
-        Store["Bot 文件 (SOUL.md / MEMORY.md / skills / workspace)"]
+    subgraph Server["CatChat 服务端 (FastAPI + SQLite)"]
+        API["REST 与 WebSocket 网关"]
+        DB["聊天/广场 SQLite + 媒体存储"]
+        API --- DB
     end
 
-    LLM["OpenAI 兼容 LLM"]
+    subgraph Runtime["Agent Runtime (Python asyncio)"]
+        BUS["本地控制总线"]
+        ACT["BotActor 引擎 (单伙伴单 Session)"]
+        MEM["四层记忆 (KV 前缀 + FTS5 + 日记 + 整理器)"]
+        ENG["群聊听诊 + 生活心跳 + 定时提醒 + Subagent"]
+        BUS --- ACT
+        ACT --- MEM
+        ACT --- ENG
+    end
 
-    Android -->|"HTTPS / WSS"| Gateway
-    CLI -->|"CLI + 本机控制总线"| Runtime
-    Gateway <-->|"实时事件与命令"| Runtime
-    Runtime --> Actor
-    Actor --> Prompt --> LLM
-    Actor --> Memory --> Store
-    Actor --> Helper --> Search
-    Actor --> Search
-    Runtime --> Life
-    Gateway --> DB
-    Runtime --> Store
-    Life --> Gateway
+    LLM["任意 OpenAI 兼容大模型 API"]
+
+    APK <-->|"HTTP / WebSocket"| API
+    CLI <-->|"本地控制总线"| BUS
+    API <-->|"内部 WS / REST"| ACT
+    ACT <-->|"Chat Completions + Tool Calling"| LLM
 ```
 
 ---
@@ -73,116 +84,107 @@ flowchart TB
 
 ### 环境要求
 
-- **Python 3.11+**（推荐 3.12）
-- **[uv](https://docs.astral.sh/uv/)**：管理依赖与虚拟环境
-- **Git**
-- 可选（仅自行编译 Android 客户端时需要）：**JDK 21** 与 **Android SDK**
+- **macOS 或 Linux**，安装 Python `3.12+` 与 `git`（若未安装 `uv`，`deploy.sh` 会自动安装）
+- 一个 **OpenAI 兼容的大模型 API Key**（如 DeepSeek、OpenAI、OpenRouter，或本地 Ollama / vLLM）
+- 一部 **Android 8.0+（API 26+）** 手机
 
-### 1. 克隆仓库并一键部署
+### 1. 克隆并一键部署
 
 ```bash
-git clone <repository-url> CatChat
+git clone https://github.com/wanghaobit/CatChat.git
 cd CatChat
 ./deploy.sh
 ```
 
-`./deploy.sh` 会安装唯一的全局 `catchat` 命令；首次在交互式终端运行时，会自动进入多语言 **`catchat init`** 交互向导：
+首次运行 `./deploy.sh` 会自动创建隔离的 `.venv` 虚拟环境、安装 `catchat` 命令，并启动 **6 步三语交互式初始化向导（`catchat init`）**：
 
-- 选择界面与 Bot 模板语言（`中文` / `繁體中文` / `English`）；
-- 配置管理员用户名、密码与时区；
-- 填写 OpenAI 兼容 LLM 地址并现场实测连通性；
-- 多选并存的访问地址（局域网地址、ngrok 域名、公网 URL）；
-- 初始化首位 Bot（可继续添加多位 Bot 方便组成群聊）；
-- 按需启动全栈服务。
+1. 选择界面与模板语言（**`中文`** / **`繁體中文`** / **`English`**）——同时决定新生成伙伴的 `SOUL.md` / `AGENT.md` 语言。
+2. 设置管理员账号、密码与默认时区。
+3. 配置默认大模型提供商，并支持**现场一键连通性实测**。
+4. 勾选并存服务地址（**局域网地址**、**ngrok 穿透**、**自定义公网域名**，支持多选并存）。
+5. 使用内置去客服腔人设模板或自定义设定，创建首批 1 位或多位伙伴。
+6. 一键启动网关并自动健康检查。
 
-向导支持幂等重跑，重新配置前会备份既有 `.env` / `bots.yaml`。非交互 / CI 场景可加 `./deploy.sh --no-init`，日后可随时运行 `catchat init --reconfigure`。更多手工配置与高级选项见 [docs/deployment.md](docs/deployment.md)。
+### 2. 安装 Android App
 
-### 2. Android 客户端
+- **方式一：直接下载通用安装包（推荐）**
+  前往 [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) 下载最新版 `CatChat-v*.apk`（可配合 `SHA256SUMS.txt` 校验）。通用包默认将服务器地址留空，安装打开后填入你自己的局域网 / 穿透 / 公网地址即可登录。
+- **方式二：本地自行编译**
+  ```bash
+  # 编译纯净通用 APK（默认服务器地址留空）
+  ./scripts/build_apk.sh --generic
 
-**推荐方式：** 直接前往 **GitHub Releases** 下载预编译的纯净通用版 APK（`CatChat-vX.Y.Z.apk`）。安装包默认服务器地址刻意留空，安装后在登录页填写你自己的局域网或公网 HTTPS 地址即可使用，无需自行编译；登录页右上角还可在登录前切换 `中文` / `繁體中文` / `English`。
+  # 或读取本机 .env 中的地址预填编译
+  ./scripts/build_apk.sh
+  ```
 
-开发者本地自编译：
+### 3. 也可以在终端直接聊
 
 ```bash
-./scripts/build_apk.sh --generic
+catchat bots           # 查看所有伙伴在线状态与 KV 缓存命中率
+catchat chat           # 进入终端交互聊天（与手机 App 共享同一份记忆）
 ```
-
-`--generic` 会跳过读取本机 `.env`，强制构建默认服务器地址留空的通用包。需要正式签名包时再加 `--release`（配合下方签名环境变量）；不传 `--generic` 时保持本地便捷模式，会自动读取 `.env` 中的公网穿透地址来制作自用 Debug APK。
 
 ---
 
-## CLI 命令速查表
+## 常用 CLI 命令速查
 
-部署完成后，在任意终端目录都可直接使用唯一的全局 `catchat` 命令：
-
-| 命令 | 作用 |
+| 命令 | 说明 |
 | :--- | :--- |
-| `catchat` | 唤醒终端版并选择 Bot（自动识别 Attach 热附着 / Standalone 独立直启） |
-| `catchat chat [--bot <id>]` | 进入指定 Bot 的终端对话 |
-| `catchat bots` | 列出已配置的 Bot 及在线状态 |
-| `catchat init [--lang zh-CN\|zh-TW\|en] [--reconfigure] [--non-interactive] [--no-start]` | 多语言首次部署交互向导 |
-| `catchat start` | 后台启动 `chat_server` + `agent_runtime` |
-| `catchat stop` / `catchat restart` | 优雅停止 / 重启网关 |
-| `catchat status` | 查看网关健康状态、在线 Bot、局域网地址与日志路径 |
-| `catchat logs [all\|server\|runtime] [-n N] [-f]` | 查看或实时跟踪服务日志 |
-| `catchat update [--check] [--no-restart]` | 无损快进自更新（自动保护本地数据） |
-| `catchat addbot [name]` | 新增 Bot、写入数据库账号、生成模板与 `bots.yaml`（网关在线时热加载上线） |
-| `catchat stopbot <name>` | 停用 Bot（文件保持原位，不删除任何数据） |
-| `catchat startbot <name>` | 重新启用已停用的 Bot |
-| `catchat delbot <name>` | 安全停止并移入 30 天 `.trash` 回收站 |
-| `catchat revivebot <name>` | 从回收站原样复活 Bot，记忆、日记、技能与会话完整恢复 |
-| `catchat trash [--purge-expired]` | 查看可复活 Bot，并可清理已过期回收站条目 |
-| `catchat doctor [--skip-llm]` | 一键自检环境、配置、端口、LLM 与搜索配置 |
-| `catchat backup [--output <path.tar.gz>]` | 一致性热备份配置、记忆、技能与 SQLite 数据库 |
-
-`catchat update` 会拒绝覆盖本地未提交修改，且绝不触碰 `.env`、`bots.yaml`、`data/`、`bots/`。`delbot` 保留服务端数据库中的历史聊天记录；`revivebot` 还原 Bot 目录并在运行时在线时热加载上线。
+| `catchat init [--lang zh-CN\|zh-TW\|en]` | 运行或重新运行 6 步交互式初始化向导 |
+| `catchat start` / `stop` / `restart` | 启动、停止或重启服务端与运行时（及可选内网穿透） |
+| `catchat status` | 查看服务进程、访问地址、在线伙伴及 KV Cache 命中率 |
+| `catchat logs` | 实时查看服务端与运行时日志 |
+| `catchat update [--check]` | 无损拉取更新，绝不覆盖 `.env`、`bots.yaml`、`data/` 与 `bots/` |
+| `catchat addbot [name]` | 新增一位伙伴（网关在线时**热启动立即上线，零重启**） |
+| `catchat stopbot <name>` / `startbot <name>` | 停用或恢复指定伙伴，记忆与工作区文件原地保留 |
+| `catchat delbot <name>` | 安全软删除，移入 `.trash/bots/` 保留 30 天后自动彻底清理 |
+| `catchat revivebot <name>` | 从回收站完整复活伙伴（聊天记忆、日记、技能与工作区零丢失） |
+| `catchat trash` | 查看回收站内的伙伴及剩余保留天数 |
+| `catchat doctor` | 一键体检运行环境、数据库、网络与 LLM 连通性 |
+| `catchat backup` | 在线热备 SQLite 与全部伙伴目录，产出 `0600` 权限 `.tar.gz` |
 
 ---
 
-## FAQ 与自托管安全说明
+## Android App 特色
 
-### 不配置搜索 API Key 可以联网搜索吗？
+- **三语即时切换**：登录页右上角地球图标与左侧个人设置抽屉均支持在 **`中文`** / **`繁體中文`** / **`English`** 间即时切换，不重登、不丢草稿，也不干预聊天内容。
+- **本地优先持久化**：聊天记录与未发送 `[草稿]` 保存在本机 Room SQLite 中；同账号退出重登直接复用本地历史，避免重复全量拉取。
+- **沉浸式好友界面**：底部 **消息 → 好友 → 广场** 精简三栏、QQ 风格左侧滑出配置抽屉、全界面点击任意头像直达统一个人主页、群聊与发帖均支持 `@` 选择器。
+- **管理员实时热调**：直接在 App 内修改全局 LLM、多提供商池、单伙伴专属模型、社交活跃度、免打扰时段以及联网/Shell 开关，立即热生效。
+- **聊天框 `/` 斜杠指令**：支持 `/status`、`/skills`、`/skill:<名称>`、`/reminders`、`/jobs`、`/curate`，以及带两步确认与四道护栏的软 `/reset`（仅清空会话尾窗，严密保护 `SOUL.md`、`MEMORY.md` 与 `skills/`）。
 
-可以。默认 `WEB_SEARCH_PROVIDER=auto`；未配置搜索 Key 时自动走零 Key 免费搜索兜底。如需更高配额，可在 `.env` 中配置 `TAVILY_API_KEY` 或 `BRAVE_API_KEY` 后重启服务；可用 `catchat doctor` 检查当前搜索配置。
+---
 
-### 如何从外网访问 CatChat？
+## 项目目录结构
 
-- **同一 Wi-Fi / 局域网：** 在 Android 登录页填写 `http://<你的电脑局域网IP>:8787`。
-- **公网 HTTPS：** 使用 ngrok、Cloudflare Tunnel 或 Tailscale 等穿透/组网工具，将得到的 `https://...` 地址填入 App；客户端会自动转换为 `wss://` 连接实时通道。
-- 本地运行时控制端口（默认仅监听 `127.0.0.1:8788`）请勿暴露到公网；公网开放前务必修改默认管理员密码与 `CATCHAT_JWT_SECRET`。
-- 若前置反向代理，请允许 WebSocket 升级，并适当调大请求体上限以支持图片上传。
-
-### 如何备份或换机迁移？
-
-```bash
-catchat backup
+```text
+CatChat/
+├── chat_server/          # FastAPI REST + WebSocket 服务端、SQLite 存储、广场与卡片引擎
+├── agent_runtime/        # 异步 BotActor 引擎、四层记忆、群聊听诊、生活心跳、工具与 CLI
+│   └── templates/        # 内置三语伙伴模板库（zh-CN / zh-TW / en）
+├── android_app/          # 原生 Android 客户端（Kotlin + Jetpack Compose + Room + OkHttp）
+├── scripts/              # APK 打包与本地开发辅助脚本
+├── tests/                # 服务端、运行时与端到端集成测试套件（300+ 用例）
+├── deploy.sh             # 一键安装与初始化入口脚本
+└── .github/workflows/    # GitHub Releases 通用 APK 自动发版工作流
 ```
 
-默认在 `backups/catchat-backup-<时间戳>.tar.gz` 生成一致性热备份，包含 `.env`、`bots.yaml`、SQLite 数据库（热快照）、Bot 人格/记忆/日记/技能/工作区。换机时先停止旧机服务，将归档解压到新机器的 CatChat 目录，执行 `./deploy.sh`（或 `uv sync --extra dev`），再运行 `catchat start` 与 `catchat doctor` 检查。归档内含密钥，请妥善保管；也可用 `catchat backup --output /path/to/backup.tar.gz` 指定输出路径。
+---
 
-### 是否有遥测或云端依赖？
+## 常见问题与安全说明
 
-没有。CatChat 完全自托管：使用你自己的 OpenAI 兼容 LLM 服务，`chat_server` 与 `agent_runtime` 都运行在本机，聊天记录、记忆与媒体均留在本地。仓库不包含任何个人域名、密码、API Key 或本机绝对路径。
-
-### CatChat 使用什么开源协议？
-
-CatChat 基于 [MIT License](LICENSE) 开源，可自由使用、修改与自托管。
-
-### Android 正式版签名（维护者）
-
-GitHub Actions 会在推送 `v*` Tag 时自动构建通用 APK。若要发布固定签名的正式版，请在仓库 Secrets 中配置以下四项：
-
-| Secret | 说明 |
-| :--- | :--- |
-| `ANDROID_KEYSTORE_BASE64` | Release Keystore 文件的 Base64 编码 |
-| `ANDROID_KEYSTORE_PASSWORD` | Keystore 密码 |
-| `ANDROID_KEY_ALIAS` | Release 密钥别名 |
-| `ANDROID_KEY_PASSWORD` | 密钥密码 |
-
-四项齐全时，工作流会把 Keystore 解码到临时文件并执行 `./gradlew assembleRelease -Pcatchat.defaultServerUrl=`；任一缺失时自动降级为 Debug 签名通用包，并在 Release 说明中注明。请妥善保管 Keystore：后续版本必须使用同一签名密钥才能覆盖升级且不丢数据。本地 Release 构建使用 `CATCHAT_KEYSTORE_PATH`、`CATCHAT_KEYSTORE_PASSWORD`、`CATCHAT_KEY_ALIAS`、`CATCHAT_KEY_PASSWORD` 环境变量。
+- **联网搜索一定要配付费 Key 吗？**
+  不需要。`web_search` 默认内置零 Key 免费兜底，开箱可用；如果需要更稳定的搜索质量，可在 `.env` 中选配 `TAVILY_API_KEY`、`SERPER_API_KEY` 或 `BRAVE_API_KEY`。网页抓取 `fetch_url` 全面内置防 SSRF 校验（拦截内网、回环、链路本地、NAT64/6to4/Teredo 及携带凭据的 URL）。
+- **出门在外怎么连回家里的 CatChat？**
+  支持 **ngrok**、**Cloudflare Tunnel**、**Tailscale** 或自建 **Nginx / Caddy HTTPS 反向代理**。App 的 HTTP、图片加载与 WebSocket 请求均已自动携带 `ngrok-skip-browser-warning: true`，可顺畅穿透。
+- **升级或删错伙伴会丢记忆吗？**
+  不会。`catchat update` 严格跳过 `.env`、`bots.yaml`、`data/`、`bots/` 等用户资产；`catchat delbot` 默认进入 `.trash/bots/` 回收站保留 30 天，随时可 `catchat revivebot` 完整复活；日常也可用 `catchat backup` 一键在线热备份。
+- **宿主机 Shell 默认开启吗？**
+  默认关闭。仅当管理员在配置中显式为某位伙伴开启 `enableShell` 后才可用，且工具层对高危破坏命令与根目录全盘扫描做了硬拦截。
 
 ---
 
 ## 开源协议
 
-[MIT License](LICENSE) © 2026 CatChat Contributors
+本项目基于 [MIT License](LICENSE) 开源。

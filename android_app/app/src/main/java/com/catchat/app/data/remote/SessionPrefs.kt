@@ -89,6 +89,16 @@ interface SessionStore {
         get() = null
         set(_) {}
 
+    /** Last server URL whose local Room database is currently cached on disk. */
+    var lastSyncedServerUrl: String?
+        get() = null
+        set(_) {}
+
+    /** Last user ID whose local Room database is currently cached on disk. */
+    var lastSyncedUserId: String?
+        get() = null
+        set(_) {}
+
     fun clearLastLoginAvatarCache() {}
 }
 
@@ -198,6 +208,8 @@ class SessionPrefs(context: Context) : SessionStore {
     override fun saveLogin(serverUrl: String, accessToken: String, user: UserProfile) {
         this.serverUrl = serverUrl
         this.accessToken = accessToken
+        this.lastSyncedServerUrl = ServerUrls.normalize(serverUrl)
+        this.lastSyncedUserId = user.id
         saveUser(user)
     }
 
@@ -254,6 +266,28 @@ class SessionPrefs(context: Context) : SessionStore {
             }
         }
 
+    override var lastSyncedServerUrl: String?
+        get() = prefs.getString(KEY_LAST_SYNCED_SERVER_URL, null)
+            ?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_SYNCED_SERVER_URL).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_SYNCED_SERVER_URL, value).apply()
+            }
+        }
+
+    override var lastSyncedUserId: String?
+        get() = prefs.getString(KEY_LAST_SYNCED_USER_ID, null)
+            ?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_SYNCED_USER_ID).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_SYNCED_USER_ID, value).apply()
+            }
+        }
+
     fun lastLoginAvatarFile(): File = File(
         appContext.filesDir,
         LAST_LOGIN_AVATAR_FILENAME
@@ -284,6 +318,8 @@ class SessionPrefs(context: Context) : SessionStore {
         const val KEY_APP_LANGUAGE = "app_language"
         const val KEY_LAST_LOGIN_AVATAR_PATH = "last_login_avatar_path"
         const val KEY_LAST_LOGIN_AVATAR_URL = "last_login_avatar_url"
+        const val KEY_LAST_SYNCED_SERVER_URL = "last_synced_server_url"
+        const val KEY_LAST_SYNCED_USER_ID = "last_synced_user_id"
         const val LAST_LOGIN_AVATAR_FILENAME = "last_login_avatar.img"
 
         fun shouldMigrateLegacySession(

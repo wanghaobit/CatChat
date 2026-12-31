@@ -37,8 +37,8 @@ class AuthRepository(
         // The persisted server URL is only updated after a successful login.
         val response = ApiClient(normalized, null).login(username, password)
 
-        val previousServerUrl = prefs.serverUrl
-        val previousUserId = prefs.currentUser()?.id
+        val previousServerUrl = prefs.lastSyncedServerUrl ?: prefs.serverUrl
+        val previousUserId = prefs.lastSyncedUserId ?: prefs.currentUser()?.id
         val identityChanged = shouldResetLocalAccountData(
             previousServerUrl = previousServerUrl,
             previousUserId = previousUserId,
@@ -126,11 +126,19 @@ class AuthRepository(
     }
 
     suspend fun logout() {
+        val currentServer = prefs.serverUrl
+        val currentUid = prefs.currentUser()?.id
+        if (currentServer.isNotBlank() && !currentUid.isNullOrBlank()) {
+            prefs.lastSyncedServerUrl = currentServer
+            prefs.lastSyncedUserId = currentUid
+        }
         realtimeClient.disconnect()
         prefs.clearToken()
-        withContext(Dispatchers.IO) {
-            clearLocalAccountDataBlocking()
-        }
+        // Keep local Room database on disk so re-logging into the same account
+        // on the same server reuses cached history without re-downloading.
+        // Switching to a different user or server clears the DB in login().
+        chatRepository?.resetInMemoryState()
+        feedRepository?.resetInMemoryState()
     }
 
     fun currentUser(): UserProfile? = prefs.currentUser()

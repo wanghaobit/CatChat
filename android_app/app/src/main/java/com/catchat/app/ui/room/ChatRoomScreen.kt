@@ -274,7 +274,11 @@ fun ChatRoomScreen(
     var showTargetBotPicker by remember { mutableStateOf(false) }
     var draftRestored by remember(conversationId) { mutableStateOf(false) }
     var loadingOlder by remember(conversationId) { mutableStateOf(false) }
-    var hasMoreOlder by remember(conversationId) { mutableStateOf(true) }
+    var hasMoreOlder by remember(conversationId) {
+        mutableStateOf(
+            !container.chatRepository.hasExhaustedOlderHistory(conversationId)
+        )
+    }
     var slashCommands by remember(conversationId, isAdmin) {
         mutableStateOf<List<SlashCommandDescriptor>>(
             localizedBuiltinSlashCommands(context, isAdmin)
@@ -358,14 +362,21 @@ fun ChatRoomScreen(
         container.chatRepository.markConversationOpen(conversationId)
         CatChatNotificationHelper.cancelForConversation(context, conversationId)
         runCatching {
-            container.chatRepository.fetchNewMessages(conversationId)
+            if (container.chatRepository.needsRoomCatchUp(conversationId)) {
+                container.chatRepository.fetchNewMessages(conversationId)
+            }
             if (
+                !container.chatRepository.hasExhaustedOlderHistory(conversationId) &&
                 container.chatRepository.countSyncedMessages(conversationId) <
                 ChatRepository.AUTO_HISTORY_MIN_SYNCED
             ) {
                 hasMoreOlder = container.chatRepository.fetchOlderMessages(
                     conversationId
                 )
+            } else if (
+                container.chatRepository.hasExhaustedOlderHistory(conversationId)
+            ) {
+                hasMoreOlder = false
             }
         }
         runCatching {

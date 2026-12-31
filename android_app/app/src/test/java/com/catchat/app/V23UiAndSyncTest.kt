@@ -1394,4 +1394,97 @@ class V23UiAndSyncTest {
             request.getHeader("ngrok-skip-browser-warning")
         )
     }
+
+    @Test
+    fun syncAllSkipsMessageFetchWhenLocalDbAlreadyHasLatestMessage() = runBlocking {
+        val dao = InMemoryChatDao()
+        val repo = repository(dao)
+        dao.upsertConversation(
+            ConversationEntity(
+                id = "c-synced",
+                type = "direct",
+                title = "苏禾",
+                lastMessagePreview = "最新一条",
+                lastMessageAt = 5000L,
+                updatedAt = 5000L
+            )
+        )
+        dao.upsertMessage(
+            MessageEntity(
+                id = "m-latest",
+                serverId = "m-latest",
+                conversationId = "c-synced",
+                senderType = "bot",
+                senderId = "b-1",
+                senderName = "苏禾",
+                text = "最新一条",
+                sendStatus = "SENT",
+                createdAt = 5000L
+            )
+        )
+        enqueueJson(
+            """
+            {
+              "conversations": [{
+                "id": "c-synced",
+                "type": "direct",
+                "title": "苏禾",
+                "updatedAt": 5000,
+                "members": [],
+                "lastMessage": ${messageJson("m-latest", 5000, conversationId = "c-synced", senderType = "bot", senderId = "b-1")}
+              }]
+            }
+            """.trimIndent()
+        )
+        enqueueJson("""{"bots":[]}""")
+        enqueueJson("""{"users":[]}""")
+
+        repo.syncAll()
+
+        // Only /api/conversations, /api/bots, /api/users — ZERO /messages fetches!
+        assertEquals(3, server.requestCount)
+        assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/conversations"))
+        assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/bots"))
+        assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/users"))
+    }
+
+    @Test
+    fun fetchOlderMessagesDoesNotOverwriteLatestConversationPreview() = runBlocking {
+        val dao = InMemoryChatDao()
+        val repo = repository(dao)
+        dao.upsertConversation(
+            ConversationEntity(
+                id = "c-hist",
+                type = "direct",
+                title = "苏禾",
+                lastMessagePreview = "最新消息",
+                lastMessageAt = 9000L,
+                updatedAt = 9000L
+            )
+        )
+        dao.upsertMessage(
+            MessageEntity(
+                id = "m-new",
+                serverId = "m-new",
+                conversationId = "c-hist",
+                senderType = "bot",
+                senderId = "b-1",
+                senderName = "苏禾",
+                text = "最新消息",
+                sendStatus = "SENT",
+                createdAt = 9000L
+            )
+        )
+        enqueueJson(
+            """{"messages":[${messageJson("m-old", 1000, conversationId = "c-hist", senderType = "bot", senderId = "b-1")}],"hasMore":false}"""
+        )
+
+        val hasMore = repo.fetchOlderMessages("c-hist", limit = 100)
+        assertFalse(hasMore)
+        assertTrue(repo.hasExhaustedOlderHistory("c-hist"))
+        assertNotNull(dao.findByServerId("m-old"))
+        val conv = dao.getConversation("c-hist")
+        assertEquals("最新消息", conv?.lastMessagePreview)
+        assertEquals(9000L, conv?.lastMessageAt)
+    }
 }
