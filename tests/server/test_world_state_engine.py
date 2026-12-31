@@ -818,9 +818,10 @@ def test_three_bots_same_trigger_coalesce_into_one_scene_without_overwrite(
             {"actorType": "bot", "actorId": "coal-a"},
             {"actorType": "bot", "actorId": "coal-b"},
         ],
-        # Deliberately different text: existing scene text must stay locked.
-        location="城北烧烤摊",
-        activity="吃烧烤",
+        # Compatible activity/location still joins the existing scene while
+        # the scene's original wording remains locked.
+        location="城东",
+        activity="吃火锅",
         trigger="same-trigger",
         ttl=90,
     )
@@ -843,6 +844,7 @@ def test_three_bots_same_trigger_coalesce_into_one_scene_without_overwrite(
 
 def test_rejected_proposal_never_blocks_immediate_new_activity_and_groups_isolated(
     world_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     env = world_env
     user = _make_user(env, "owner", "群主")
@@ -915,18 +917,30 @@ def test_rejected_proposal_never_blocks_immediate_new_activity_and_groups_isolat
     assert p1["proposal"]["id"] != p2["proposal"]["id"]
     accepted1 = _respond(env, bot_a, p1["proposal"]["id"], "accept")
     scene1_id = accepted1["scene"]["id"]
+    captured_sends: list[tuple[str, dict[str, Any]]] = []
+    original_send = env.app.state.hub.send_to_bot
+
+    async def _spy_send(bot_id: str, payload: dict[str, Any]) -> None:
+        captured_sends.append((str(bot_id), dict(payload)))
+        await original_send(bot_id, payload)
+
+    monkeypatch.setattr(
+        env.app.state.hub, "send_to_bot", _spy_send
+    )
     # Accepting group 2 causes A to gracefully leave group 1 with silent notice.
     with _ws_bot(env.client, bot_b) as ws_b:
         _ws_auth(ws_b, bot_b)
+        captured_sends.clear()
         accepted2 = _respond(env, bot_a, p2["proposal"]["id"], "accept")
+        assert "events" not in accepted2
         leave_events = [
-            event
-            for event in accepted2["events"]
-            if event.get("type") == "world.scene.updated"
-            and event.get("actorId") == bot_a["id"]
+            payload
+            for recipient, payload in captured_sends
+            if recipient == bot_b["id"]
+            and payload.get("type") == "world.scene.updated"
+            and payload.get("actorId") == bot_a["id"]
         ]
         assert leave_events
-        assert bot_b["id"] in leave_events[0]["botIds"]
         assert "同一家店" in leave_events[0]["message"]
         ws_event = _recv_type(ws_b, "world.scene.updated")
         assert "先离开" in ws_event["message"]
@@ -1019,8 +1033,8 @@ def test_bot_invites_user_then_commits_on_behalf_of_user(
     pid = proposed["proposal"]["id"]
     view = _view(env, bot_a)
     pending = view["pendingProposals"]
-    assert pending and pending[0]["id"] == pid
-    assert pending[0]["targets"] == [f"user:{user['id']}"]
+    # A proposer must never see their own initiated proposal as a pending invite.
+    assert pending == []
     assert "current" not in json.dumps(pending)
     accepted = _respond(
         env,
@@ -1316,3 +1330,982 @@ def test_x_bot_token_header_and_routine_validation(
         },
     )
     assert too_many.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 deep-correction round 1: dual scenes, transient layer, ordering,
+# coalescing precision, late invitees, user-note ordering, and REST boundary.
+# ---------------------------------------------------------------------------
+def test_dual_physical_virtual_scenes_coexist_and_virtual_fog(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "dual-a", "苏禾")
+    bot_b = _make_bot(env, "dual-b", "南枝")
+    bot_c = _make_bot(env, "dual-c", "程飒")
+    conv_id = _group(
+        env,
+        "双场景群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    _update(
+        env,
+        bot_c,
+        location="程飒的家",
+        activity="整理房间",
+        tier="stable",
+        ttlMinutes=240,
+        homeLocation="程飒的家",
+        homeActivity="整理房间",
+    )
+
+    cafe = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "dual-b"}],
+        location="街角咖啡馆",
+        activity="喝咖啡",
+        trigger="cafe-1",
+    )
+    cafe_accept = _respond(env, bot_b, cafe["proposal"]["id"], "accept")
+    cafe_scene_id = cafe_accept["scene"]["id"]
+    virtual = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[
+            {"actorType": "bot", "actorId": "dual-b"},
+            {"actorType": "bot", "actorId": "dual-c"},
+        ],
+        location="线上语音房",
+        activity="连麦开黑",
+        mode="virtual",
+        trigger="virtual-1",
+    )
+    virtual_b_accept = _respond(
+        env, bot_b, virtual["proposal"]["id"], "accept"
+    )
+    virtual_scene_id = virtual_b_accept["scene"]["id"]
+    # C was not at the physical café; C sees the still-pending virtual invite.
+    view_c_pending = _view(env, bot_c)
+    assert view_c_pending["pendingProposals"]
+    assert view_c_pending["pendingProposals"][0]["id"] == (
+        virtual["proposal"]["id"]
+    )
+    _respond(env, bot_c, virtual["proposal"]["id"], "accept")
+
+    view_a = _view(env, bot_a)
+    assert view_a["physicalScene"] is not None
+    assert view_a["physicalScene"]["id"] == cafe_scene_id
+    assert view_a["physicalScene"]["location"] == "街角咖啡馆"
+    assert view_a["physicalScene"]["activity"] == "喝咖啡"
+    assert view_a["virtualScene"] is not None
+    assert view_a["virtualScene"]["id"] == virtual_scene_id
+    assert view_a["virtualScene"]["location"] == "线上语音房"
+    assert view_a["virtualScene"]["activity"] == "连麦开黑"
+    assert view_a["scene"]["id"] == view_a["physicalScene"]["id"]
+    assert {
+        item["actorId"] for item in view_a["physicalScene"]["companions"]
+    } == {bot_b["id"]}
+    assert {
+        item["actorId"] for item in view_a["virtualScene"]["companions"]
+    } == {bot_b["id"], bot_c["id"]}
+    assert view_a["self"]["location"] == "街角咖啡馆"
+
+    view_c = _view(env, bot_c)
+    assert view_c["physicalScene"] is None
+    assert view_c["virtualScene"] is not None
+    assert view_c["virtualScene"]["id"] == virtual_scene_id
+    assert view_c["scene"]["id"] == view_c["virtualScene"]["id"]
+    assert {
+        item["actorId"] for item in view_c["virtualScene"]["companions"]
+    } == {bot_a["id"], bot_b["id"]}
+    assert view_c["self"]["location"] == "程飒的家"
+    assert view_c["self"]["personalLocation"] == "程飒的家"
+    fog_text = json.dumps(view_c, ensure_ascii=False)
+    assert "街角咖啡馆" not in fog_text
+    assert "喝咖啡" not in fog_text
+
+    # Hanging up the virtual link touches only virtual_scene_id; the offline
+    # café co-presence stays intact.
+    left = _update(
+        env,
+        bot_a,
+        leave_scene=True,
+        leave_mode="virtual",
+    )
+    assert left.get("ignored") is False
+    assert left["virtualScene"] is None
+    assert left["physicalScene"] is not None
+    assert left["physicalScene"]["location"] == "街角咖啡馆"
+    assert left["scene"]["id"] == cafe_scene_id
+    assert left["leftVirtualSceneId"] == virtual_scene_id
+    assert left["leftPhysicalSceneId"] is None
+    view_b = _view(env, bot_b)
+    assert view_b["physicalScene"]["id"] == cafe_scene_id
+    assert view_b["virtualScene"]["id"] == virtual_scene_id
+    assert {
+        item["actorId"] for item in view_b["virtualScene"]["companions"]
+    } == {bot_c["id"]}
+    view_c_after = _view(env, bot_c)
+    assert view_c_after["physicalScene"] is None
+    assert view_c_after["virtualScene"] is not None
+    assert "街角咖啡馆" not in json.dumps(view_c_after, ensure_ascii=False)
+
+    inspect = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_a = next(
+        actor
+        for actor in inspect["actors"]
+        if actor["actorId"] == bot_a["id"]
+    )
+    actor_b = next(
+        actor
+        for actor in inspect["actors"]
+        if actor["actorId"] == bot_b["id"]
+    )
+    assert actor_a["physicalSceneId"] == cafe_scene_id
+    assert actor_a["virtualSceneId"] is None
+    assert actor_b["physicalSceneId"] == cafe_scene_id
+    assert actor_b["virtualSceneId"] == virtual_scene_id
+
+
+def test_transient_layer_does_not_mutate_lower_state_or_revive_expired_dinner(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "trans-a", "苏禾")
+    bot_b = _make_bot(env, "trans-b", "南枝")
+    conv_id = _group(
+        env,
+        "火锅群",
+        bot_ids=[bot_a["id"], bot_b["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    base = env.clock["now"]
+    _update(
+        env,
+        bot_a,
+        location="公司工位",
+        activity="写代码",
+        tier="activity",
+        ttlMinutes=60,
+        homeLocation="城南老小区单间",
+        homeActivity="宅家休息",
+    )
+    dinner = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "trans-b"}],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="hotpot-1",
+        ttl=90,
+    )
+    dinner_accept = _respond(
+        env, bot_b, dinner["proposal"]["id"], "accept"
+    )
+    scene_id = dinner_accept["scene"]["id"]
+
+    # Transient action on top of the active physical dinner scene.
+    transient = _update(
+        env,
+        bot_a,
+        location="走廊",
+        activity="接电话",
+        tier="transient",
+        ttlMinutes=15,
+    )
+    assert transient["self"]["location"] == "走廊"
+    assert transient["self"]["activity"] == "接电话"
+    assert transient["self"]["tier"] == "transient"
+    assert transient["self"]["personalLocation"] == "公司工位"
+    assert transient["self"]["personalActivity"] == "写代码"
+    assert transient["physicalScene"]["id"] == scene_id
+    assert transient["physicalScene"]["location"] == "城西火锅店"
+    assert transient["scene"]["id"] == scene_id
+
+    inspect_during = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_a = next(
+        actor
+        for actor in inspect_during["actors"]
+        if actor["actorId"] == bot_a["id"]
+    )
+    assert actor_a["personalLocation"] == "公司工位"
+    assert actor_a["personalActivity"] == "写代码"
+    assert actor_a["tier"] == "activity"
+    assert actor_a["confidence"] == "authoritative"
+    assert actor_a["expiresAt"] == base + 60 * 60 * 1000
+    assert actor_a["transientLocation"] == "走廊"
+    assert actor_a["transientActivity"] == "接电话"
+    assert actor_a["transientExpiresAt"] == base + 15 * 60 * 1000
+
+    # Transient expires while dinner is still active -> dinner naturally resumes.
+    env.clock["now"] = base + 20 * 60 * 1000
+    resumed = _view(env, bot_a)
+    assert resumed["self"]["location"] == "城西火锅店"
+    assert resumed["self"]["activity"] == "吃火锅"
+    assert resumed["self"]["tier"] == "activity"
+    assert resumed["self"]["personalLocation"] == "公司工位"
+    assert resumed["physicalScene"]["id"] == scene_id
+    assert resumed["scene"]["id"] == scene_id
+
+    # Near dinner expiry start a second transient; both dinner (90m) and
+    # transient expire together -> fall back to routine/home, never revive dinner.
+    env.clock["now"] = base + 80 * 60 * 1000
+    _update(
+        env,
+        bot_a,
+        location="门口",
+        activity="接电话",
+        tier="transient",
+        ttlMinutes=20,
+    )
+    view_both = _view(env, bot_a)
+    assert view_both["self"]["location"] == "门口"
+    assert view_both["physicalScene"]["id"] == scene_id
+
+    env.clock["now"] = base + 105 * 60 * 1000
+    fallen = _view(env, bot_a)
+    assert fallen["physicalScene"] is None
+    assert fallen["virtualScene"] is None
+    assert fallen["scene"] is None
+    assert fallen["self"]["location"] == "城南老小区单间"
+    assert fallen["self"]["activity"] == "宅家休息"
+    assert fallen["self"]["tier"] != "transient"
+    inspect_after = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_after = next(
+        actor
+        for actor in inspect_after["actors"]
+        if actor["actorId"] == bot_a["id"]
+    )
+    assert actor_after["physicalSceneId"] is None
+    assert actor_after["transientLocation"] is None
+    assert actor_after["transientActivity"] is None
+    assert actor_after["transientExpiresAt"] is None
+
+
+def test_old_invite_late_accept_never_pulls_proposer_from_new_scene(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "old-a", "苏禾")
+    bot_b = _make_bot(env, "old-b", "南枝")
+    bot_c = _make_bot(env, "old-c", "程飒")
+    conv_id = _group(
+        env,
+        "约饭群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    env.clock["now"] = _ms(2026, 1, 1, 18, 0)
+    dinner = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "old-b"}],
+        location="老饭馆",
+        activity="吃晚饭",
+        trigger="dinner-old",
+        ttl=90,
+    )
+    dinner_id = dinner["proposal"]["id"]
+
+    env.clock["now"] = _ms(2026, 1, 1, 18, 5)
+    movie = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "old-c"}],
+        location="电影院",
+        activity="看电影",
+        trigger="movie-new",
+        ttl=90,
+    )
+    assert movie["proposal"]["status"] == "proposed"
+    movie_accept = _respond(
+        env, bot_c, movie["proposal"]["id"], "accept"
+    )
+    movie_scene_id = movie_accept["scene"]["id"]
+    assert movie_accept["scene"]["location"] == "电影院"
+
+    inspect_old = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    old_proposal = next(
+        p for p in inspect_old["proposals"] if p["id"] == dinner_id
+    )
+    assert old_proposal["status"] == "cancelled"
+    assert all(
+        scene.get("location") != "老饭馆"
+        for scene in inspect_old["scenes"]
+    )
+
+    env.clock["now"] = _ms(2026, 1, 1, 18, 10)
+    late = _respond(env, bot_b, dinner_id, "accept")
+    assert late["ok"] is True
+    assert late.get("ignored") is True
+    assert late.get("reason") == "proposal_cancelled"
+    assert late["scene"] is None
+    view_a = _view(env, bot_a)
+    assert view_a["physicalScene"]["id"] == movie_scene_id
+    assert view_a["physicalScene"]["location"] == "电影院"
+    assert view_a["self"]["location"] == "电影院"
+
+    # Force the old proposal back to proposed (simulating stale legacy data)
+    # and verify the _commit_proposal_tx stale-proposer safeguard as well.
+    with env.app.state.db._db_lock:
+        conn = env.app.state.db.conn
+        with conn:
+            conn.execute(
+                "UPDATE world_proposals SET status = 'proposed', "
+                "resolved_at = NULL WHERE id = ?",
+                (dinner_id,),
+            )
+    env.clock["now"] = _ms(2026, 1, 1, 18, 11)
+    safeguarded = _respond(env, bot_b, dinner_id, "accept")
+    assert safeguarded["ok"] is True
+    assert safeguarded["scene"] is None
+    assert safeguarded["proposal"]["status"] in {"cancelled", "expired"}
+    view_a = _view(env, bot_a)
+    assert view_a["physicalScene"]["id"] == movie_scene_id
+    assert view_a["physicalScene"]["location"] == "电影院"
+    view_b = _view(env, bot_b)
+    assert view_b["physicalScene"] is None
+
+    # Submitting a new same-mode activity withdraws old accept records from
+    # other yet-uncommitted proposals of that mode.
+    env.clock["now"] = _ms(2026, 1, 1, 18, 15)
+    badminton = _propose(
+        env,
+        bot_c,
+        conv_id,
+        targets=[
+            {"actorType": "bot", "actorId": "old-a"},
+            {"actorType": "bot", "actorId": "old-b"},
+        ],
+        location="体育馆",
+        activity="打羽毛球",
+        trigger="badminton-all",
+        join_policy="all_required",
+    )
+    badminton_id = badminton["proposal"]["id"]
+    _respond(env, bot_a, badminton_id, "accept")
+    inspect_before = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    before_row = next(
+        p for p in inspect_before["proposals"] if p["id"] == badminton_id
+    )
+    assert before_row["responses"].get(f"bot:{bot_a['id']}", {}).get(
+        "decision"
+    ) == "accept"
+    env.clock["now"] = _ms(2026, 1, 1, 18, 16)
+    _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "old-b"}],
+        location="咖啡馆",
+        activity="喝咖啡",
+        trigger="coffee-new",
+        ttl=90,
+    )
+    inspect_after = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    after_row = next(
+        p for p in inspect_after["proposals"] if p["id"] == badminton_id
+    )
+    assert f"bot:{bot_a['id']}" not in after_row["responses"]
+    assert after_row["status"] == "proposed"
+
+
+def test_committed_partial_proposal_visible_to_unresponded_late_invitee(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "late-a", "甲")
+    bot_b = _make_bot(env, "late-b", "乙")
+    bot_c = _make_bot(env, "late-c", "丙")
+    conv_id = _group(
+        env,
+        "晚到群",
+        bot_ids=[bot_a["id"], bot_b["id"], bot_c["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    proposed = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[
+            {"actorType": "bot", "actorId": "late-b"},
+            {"actorType": "bot", "actorId": "late-c"},
+        ],
+        location="城市公园",
+        activity="散步",
+        trigger="park-late",
+        join_policy="partial_ok",
+    )
+    pid = proposed["proposal"]["id"]
+    accepted = _respond(env, bot_b, pid, "accept")
+    assert accepted["proposal"]["status"] == "committed"
+    scene_id = accepted["scene"]["id"]
+
+    # Proposer never appears in their own "awaiting my response" list.
+    view_a = _view(env, bot_a)
+    assert all(item["id"] != pid for item in view_a["pendingProposals"])
+
+    # C is an unresponded target; committed+active proposal still shows pending.
+    view_c = _view(env, bot_c)
+    pending_c = [
+        item for item in view_c["pendingProposals"] if item["id"] == pid
+    ]
+    assert len(pending_c) == 1
+    assert pending_c[0]["myStatus"] == "pending"
+    assert pending_c[0]["status"] == "committed"
+    assert "甲" in pending_c[0]["acceptedNames"]
+    assert "乙" in pending_c[0]["acceptedNames"]
+    assert view_c["physicalScene"] is None
+
+    late = _respond(env, bot_c, pid, "accept")
+    assert late["scene"]["id"] == scene_id
+    view_c_after = _view(env, bot_c)
+    assert view_c_after["physicalScene"]["id"] == scene_id
+    assert {
+        item["actorId"]
+        for item in view_c_after["physicalScene"]["companions"]
+    } == {bot_a["id"], bot_b["id"]}
+    assert all(item["id"] != pid for item in view_c_after["pendingProposals"])
+
+
+def test_coalescing_requires_consistent_activity_and_location(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bots = [
+        _make_bot(env, f"merge-{idx}", name)
+        for idx, name in enumerate(["甲", "乙", "丙", "丁"])
+    ]
+    conv_id = _group(
+        env,
+        "归并防误并群",
+        bot_ids=[b["id"] for b in bots],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    bot_a, bot_b, bot_c, bot_d = bots
+
+    # Same trigger alternatives: coffee vs hotpot must not merge.
+    p1 = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-1"}],
+        location="咖啡店",
+        activity="喝咖啡",
+        trigger="same-trigger-alt",
+    )
+    p2 = _propose(
+        env,
+        bot_b,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-0"}],
+        location="咖啡店",
+        activity="吃火锅",
+        trigger="same-trigger-alt",
+    )
+    assert p1["coalesced"] is False
+    assert p2["coalesced"] is False
+    assert p1["proposal"]["id"] != p2["proposal"]["id"]
+
+    # Same location, different activity (movie vs shoe shopping) no merge.
+    p3 = _propose(
+        env,
+        bot_c,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-3"}],
+        location="商场",
+        activity="看电影",
+        trigger="mall-movie",
+    )
+    p4 = _propose(
+        env,
+        bot_d,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-2"}],
+        location="商场",
+        activity="买鞋",
+        trigger="mall-shoes",
+    )
+    assert p3["coalesced"] is False
+    assert p4["coalesced"] is False
+    assert p3["proposal"]["id"] != p4["proposal"]["id"]
+
+    # Same activity, conflicting districts (west vs east hotpot) no merge.
+    west = _propose(
+        env,
+        bot_a,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-1"}],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="hotpot-west",
+    )
+    east = _propose(
+        env,
+        bot_b,
+        conv_id,
+        targets=[{"actorType": "bot", "actorId": "merge-0"}],
+        location="城东火锅店",
+        activity="吃火锅",
+        trigger="hotpot-east",
+    )
+    assert west["coalesced"] is False
+    assert east["coalesced"] is False
+    assert west["proposal"]["id"] != east["proposal"]["id"]
+
+    # Three bots responding with the same explicit activity/location still
+    # coalesce cleanly into one proposal and one scene.
+    positive_conv = _group(
+        env,
+        "归并正向群",
+        bot_ids=[b["id"] for b in bots],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    first = _propose(
+        env,
+        bot_a,
+        positive_conv,
+        targets=[
+            {"actorType": "bot", "actorId": "merge-1"},
+            {"actorType": "bot", "actorId": "merge-2"},
+        ],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="hotpot-positive",
+        ttl=90,
+    )
+    assert first["coalesced"] is False
+    second = _propose(
+        env,
+        bot_b,
+        positive_conv,
+        targets=[
+            {"actorType": "bot", "actorId": "merge-0"},
+            {"actorType": "bot", "actorId": "merge-2"},
+        ],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="hotpot-positive",
+        ttl=90,
+    )
+    assert second["coalesced"] is True
+    assert second["proposal"]["id"] == first["proposal"]["id"]
+    assert second["scene"] is not None
+    third = _propose(
+        env,
+        bot_c,
+        positive_conv,
+        targets=[
+            {"actorType": "bot", "actorId": "merge-0"},
+            {"actorType": "bot", "actorId": "merge-1"},
+        ],
+        location="城西火锅店",
+        activity="吃火锅",
+        trigger="hotpot-positive",
+        ttl=90,
+    )
+    assert third["coalesced"] is True
+    assert third["joinedExistingScene"] is True
+    assert third["scene"]["id"] == second["scene"]["id"]
+    assert third["scene"]["location"] == "城西火锅店"
+    assert third["scene"]["activity"] == "吃火锅"
+    snapshot = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    matching_scenes = [
+        scene
+        for scene in snapshot["scenes"]
+        if scene["location"] == "城西火锅店"
+        and scene["activity"] == "吃火锅"
+    ]
+    assert len(matching_scenes) == 1
+    assert len(matching_scenes[0]["members"]) == 3
+
+
+def test_user_note_ordering_and_fast_change_bypasses_cooldown(
+    world_env: Any,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot = _make_bot(env, "note-order", "小禾")
+    conv_id = _group(
+        env,
+        "近况排序群",
+        bot_ids=[bot["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    msg1 = env.client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers=user["headers"],
+        json={
+            "type": "text",
+            "text": "我在公司加班",
+            "clientNonce": "note-order-a",
+        },
+    )
+    assert msg1.status_code == 201, msg1.text
+    msg2 = env.client.post(
+        f"/api/conversations/{conv_id}/messages",
+        headers=user["headers"],
+        json={
+            "type": "text",
+            "text": "我刚下楼出门了",
+            "clientNonce": "note-order-b",
+        },
+    )
+    assert msg2.status_code == 201, msg2.text
+    msg_a_id = str(msg1.json()["message"]["id"])
+    msg_b_id = str(msg2.json()["message"]["id"])
+    with env.app.state.db._db_lock:
+        conn = env.app.state.db.conn
+        with conn:
+            conn.execute(
+                "UPDATE messages SET created_at = ? WHERE id = ?",
+                (5000, msg_a_id),
+            )
+            conn.execute(
+                "UPDATE messages SET created_at = ? WHERE id = ?",
+                (6000, msg_b_id),
+            )
+
+    def note(source_id: str, location: str, activity: str) -> dict[str, Any]:
+        response = env.client.post(
+            "/internal/world/user-note",
+            headers=bot["headers"],
+            json={
+                "userId": user["id"],
+                "conversationId": conv_id,
+                "location": location,
+                "activity": activity,
+                "ttlMinutes": 120,
+                "sourceMessageId": source_id,
+                "timezone": TZ,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = note(msg_a_id, "公司", "加班写方案")
+    assert first["deduplicated"] is False
+    # Newer message B arrives within the 180s cooldown window: must update now.
+    second = note(msg_b_id, "楼下", "刚下楼出门了")
+    assert second["deduplicated"] is False
+    inspect = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_before = next(
+        actor
+        for actor in inspect["actors"]
+        if actor["actorType"] == "user"
+        and actor["actorId"] == user["id"]
+    )
+    assert actor_before["personalLocation"] == "楼下"
+    assert actor_before["personalActivity"] == "刚下楼出门了"
+    assert actor_before["sourceConversationId"] == conv_id
+    assert actor_before["lastSourceMessageTs"] == 6000
+    assert actor_before["lastSourceMessageId"] == msg_b_id
+
+    # Late older message A (5000 < 6000) is ignored and never rolls state back.
+    late = note(msg_a_id, "公司", "加班写方案")
+    assert late == {
+        "ok": True,
+        "deduplicated": True,
+        "reason": "older_source_message",
+    }
+    inspect_after = env.client.get(
+        "/api/admin/world/inspect", headers=env.admin_headers
+    ).json()
+    actor_after = next(
+        actor
+        for actor in inspect_after["actors"]
+        if actor["actorType"] == "user"
+        and actor["actorId"] == user["id"]
+    )
+    assert actor_after["personalLocation"] == "楼下"
+    assert actor_after["personalActivity"] == "刚下楼出门了"
+    assert actor_after["lastSourceMessageId"] == msg_b_id
+    assert actor_after["lastSourceMessageTs"] == 6000
+
+    # Optional explicit sourceMessageTs works when messageId is not in messages.
+    explicit = env.client.post(
+        "/internal/world/user-note",
+        headers=bot["headers"],
+        json={
+            "userId": user["id"],
+            "conversationId": conv_id,
+            "location": "咖啡馆",
+            "activity": "见朋友",
+            "sourceMessageId": "external-msg-c",
+            "sourceMessageTs": 7000,
+            "timezone": TZ,
+        },
+    )
+    assert explicit.status_code == 200, explicit.text
+    assert explicit.json()["deduplicated"] is False
+    older_explicit = env.client.post(
+        "/internal/world/user-note",
+        headers=bot["headers"],
+        json={
+            "userId": user["id"],
+            "conversationId": conv_id,
+            "location": "旧地点",
+            "activity": "旧动作",
+            "sourceMessageId": "external-msg-b",
+            "sourceMessageTs": 6500,
+            "timezone": TZ,
+        },
+    )
+    assert older_explicit.status_code == 200
+    assert older_explicit.json()["reason"] == "older_source_message"
+
+
+def test_rest_responses_strip_events_and_dispatch_ws_via_hub(
+    world_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = world_env
+    user = _make_user(env, "owner", "群主")
+    bot_a = _make_bot(env, "rest-a", "苏禾")
+    bot_b = _make_bot(env, "rest-b", "南枝")
+    conv_id = _group(
+        env,
+        "REST边界群",
+        bot_ids=[bot_a["id"], bot_b["id"]],
+        user_ids=[user["id"]],
+        owner_headers=user["headers"],
+    )
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    async def _spy_send(bot_id: str, payload: dict[str, Any]) -> None:
+        captured.append((str(bot_id), dict(payload)))
+
+    monkeypatch.setattr(env.app.state.hub, "send_to_bot", _spy_send)
+
+    proposal_response = env.client.post(
+        "/internal/world/proposals",
+        headers=bot_a["headers"],
+        json={
+            "conversationId": conv_id,
+            "triggerMessageId": "rest-msg-1",
+            "targets": [{"actorType": "bot", "actorId": "rest-b"}],
+            "mode": "physical",
+            "location": "街边小店",
+            "activity": "喝咖啡",
+            "ttlMinutes": 90,
+            "joinPolicy": "partial_ok",
+            "timezone": TZ,
+        },
+    )
+    assert proposal_response.status_code == 200, proposal_response.text
+    proposal_body = proposal_response.json()
+    assert "events" not in proposal_body
+    pid = proposal_body["proposal"]["id"]
+    received = [
+        (recipient, payload)
+        for recipient, payload in captured
+        if recipient == bot_b["id"]
+        and payload.get("type") == "world.proposal.received"
+    ]
+    assert received
+    assert "botIds" not in received[0][1]
+    assert received[0][1]["proposalId"] == pid
+
+    captured.clear()
+    respond_response = env.client.post(
+        f"/internal/world/proposals/{pid}/respond",
+        headers=bot_b["headers"],
+        json={"decision": "accept", "timezone": TZ},
+    )
+    assert respond_response.status_code == 200, respond_response.text
+    respond_body = respond_response.json()
+    assert "events" not in respond_body
+    assert respond_body["scene"] is not None
+    scene_id = respond_body["scene"]["id"]
+    scene_events = [
+        (recipient, payload)
+        for recipient, payload in captured
+        if payload.get("type") == "world.scene.updated"
+        and payload.get("sceneId") == scene_id
+    ]
+    assert {recipient for recipient, _ in scene_events} == {
+        bot_a["id"],
+        bot_b["id"],
+    }
+    assert all("botIds" not in payload for _, payload in scene_events)
+
+    captured.clear()
+    leave_response = env.client.put(
+        "/internal/world/me",
+        headers=bot_a["headers"],
+        json={
+            "location": "回家",
+            "activity": "休息",
+            "tier": "stable",
+            "ttlMinutes": 120,
+            "timezone": TZ,
+        },
+    )
+    assert leave_response.status_code == 200, leave_response.text
+    leave_body = leave_response.json()
+    assert "events" not in leave_body
+    assert leave_body["leftSceneId"] == scene_id
+    leave_events = [
+        (recipient, payload)
+        for recipient, payload in captured
+        if payload.get("type") == "world.scene.updated"
+        and payload.get("sceneId") == scene_id
+        and payload.get("actorId") == bot_a["id"]
+    ]
+    assert leave_events
+    assert leave_events[0][0] == bot_b["id"]
+    assert "先离开" in leave_events[0][1]["message"]
+
+
+def test_world_actor_schema_migration_backfills_dual_pointers(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from chat_server.db import ChatDatabase
+
+    data_dir = tmp_path / "legacy-world-data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    db_path = data_dir / "chat.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE world_scenes (
+                id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'physical',
+                location TEXT NOT NULL,
+                activity TEXT NOT NULL,
+                tier TEXT NOT NULL DEFAULT 'activity',
+                status TEXT NOT NULL DEFAULT 'active',
+                conversation_id TEXT,
+                trigger_message_id TEXT,
+                created_by_type TEXT NOT NULL DEFAULT 'system',
+                created_by_id TEXT NOT NULL DEFAULT 'system',
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER
+            );
+            CREATE TABLE world_actors (
+                actor_type TEXT NOT NULL,
+                actor_id TEXT NOT NULL,
+                scene_id TEXT,
+                personal_location TEXT NOT NULL DEFAULT 'unknown',
+                personal_activity TEXT NOT NULL DEFAULT 'unknown',
+                tier TEXT NOT NULL DEFAULT 'unknown',
+                confidence TEXT NOT NULL DEFAULT 'unknown',
+                home_location TEXT NOT NULL DEFAULT '',
+                home_activity TEXT NOT NULL DEFAULT '',
+                routine_json TEXT NOT NULL DEFAULT '[]',
+                prev_stable_location TEXT,
+                prev_stable_activity TEXT,
+                last_transition_note TEXT NOT NULL DEFAULT '',
+                last_source_message_id TEXT,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                PRIMARY KEY (actor_type, actor_id)
+            );
+            INSERT INTO world_scenes(
+                id, mode, location, activity, tier, status,
+                created_by_type, created_by_id, created_at, updated_at
+            ) VALUES
+                ('scene-physical', 'physical', '咖啡馆', '喝咖啡',
+                 'activity', 'active', 'bot', 'b1', 1, 1),
+                ('scene-virtual', 'virtual', '线上语音房', '开黑',
+                 'activity', 'active', 'bot', 'b2', 1, 1);
+            INSERT INTO world_actors(
+                actor_type, actor_id, scene_id, personal_location,
+                personal_activity, tier, confidence, updated_at
+            ) VALUES
+                ('bot', 'b1', 'scene-physical', '未知旧位置',
+                 '未知旧动作', 'activity', 'authoritative', 1),
+                ('bot', 'b2', 'scene-virtual', '自己的家',
+                 '休息', 'stable', 'authoritative', 1);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    config = ServerConfig(
+        data_dir=data_dir,
+        jwt_secret="migration-test-secret-key-at-least-32-chars",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+    )
+    db = ChatDatabase(config)
+    try:
+        columns = {
+            str(row["name"])
+            for row in db.conn.execute(
+                "PRAGMA table_info(world_actors)"
+            ).fetchall()
+        }
+        for column in (
+            "physical_scene_id",
+            "virtual_scene_id",
+            "transient_location",
+            "transient_activity",
+            "transient_expires_at",
+            "source_conversation_id",
+            "last_source_message_ts",
+        ):
+            assert column in columns
+        indexes = {
+            str(row["name"])
+            for row in db.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        assert "idx_world_actors_physical_scene" in indexes
+        assert "idx_world_actors_virtual_scene" in indexes
+        rows = {
+            str(row["actor_id"]): dict(row)
+            for row in db.conn.execute(
+                "SELECT * FROM world_actors"
+            ).fetchall()
+        }
+        assert rows["b1"]["physical_scene_id"] == "scene-physical"
+        assert rows["b1"]["virtual_scene_id"] is None
+        assert rows["b1"]["scene_id"] == "scene-physical"
+        assert rows["b2"]["virtual_scene_id"] == "scene-virtual"
+        assert rows["b2"]["physical_scene_id"] is None
+        assert rows["b2"]["scene_id"] == "scene-virtual"
+    finally:
+        db.close()

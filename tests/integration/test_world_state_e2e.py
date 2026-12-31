@@ -804,27 +804,26 @@ async def test_world_state_stage3_full_e2e(
                 params={"timezone": "Asia/Shanghai"},
             )
         ).json()
-        assert view_b_virtual["scene"]["mode"] == "virtual"
-        assert view_b_virtual["scene"]["location"] == "线上语音房"
-        assert view_b_virtual["scene"]["activity"] == "连麦打游戏"
-        assert view_c_virtual["scene"]["mode"] == "virtual"
+        assert view_b_virtual["virtualScene"]["mode"] == "virtual"
+        assert view_b_virtual["virtualScene"]["location"] == "线上语音房"
+        assert view_b_virtual["virtualScene"]["activity"] == "连麦打游戏"
+        # Physical dinner pointer is orthogonal and stays intact for B.
+        assert view_b_virtual["physicalScene"] is not None
+        assert view_c_virtual["virtualScene"]["mode"] == "virtual"
+        assert view_c_virtual["physicalScene"] is None
         assert view_c_virtual["self"]["location"] == "家里书桌"
         assert view_c_virtual["self"]["personalLocation"] == "家里书桌"
-        assert (
-            view_b_virtual["self"]["location"]
-            == view_b_virtual["self"]["personalLocation"]
-        )
         assert (
             view_b_virtual["self"]["personalLocation"]
             != view_c_virtual["self"]["personalLocation"]
         )
         b_companions = {
             item["actorId"]
-            for item in view_b_virtual["scene"]["companions"]
+            for item in view_b_virtual["virtualScene"]["companions"]
         }
         c_companions = {
             item["actorId"]
-            for item in view_c_virtual["scene"]["companions"]
+            for item in view_c_virtual["virtualScene"]["companions"]
         }
         assert chengsha["id"] in b_companions
         assert nanzhi["id"] in c_companions
@@ -916,9 +915,11 @@ async def test_world_state_stage3_full_e2e(
                 params={"timezone": "Asia/Shanghai"},
             )
         ).json()
-        assert view_c_after_shower["self"]["personalLocation"] == "家里浴室"
-        assert view_c_after_shower["self"]["personalActivity"] == "洗澡"
         assert view_c_after_shower["self"]["location"] == "家里浴室"
+        assert view_c_after_shower["self"]["personalLocation"] == "家里书桌"
+        assert view_c_after_shower["self"]["personalActivity"] == "看书"
+        assert view_c_after_shower["self"]["tier"] == "transient"
+        assert view_c_after_shower["virtualScene"] is not None
 
         # ------------------------------------------------------------------
         # 6) Admin HTTP inspect + permission matrix + CLI inspect.
@@ -948,10 +949,13 @@ async def test_world_state_stage3_full_e2e(
             if actor["actorType"] == "bot"
             and actor["actorId"] == chengsha["id"]
         )
-        assert c_actor_row["personalLocation"] == "家里浴室"
-        assert c_actor_row["personalActivity"] == "洗澡"
-        assert c_actor_row["tier"] == "transient"
-        assert c_actor_row["confidence"] == "inferred"
+        assert c_actor_row["personalLocation"] == "家里书桌"
+        assert c_actor_row["personalActivity"] == "看书"
+        assert c_actor_row["tier"] == "stable"
+        assert c_actor_row["confidence"] == "authoritative"
+        assert c_actor_row["transientLocation"] == "家里浴室"
+        assert c_actor_row["transientActivity"] == "洗澡"
+        assert c_actor_row["transientExpiresAt"] is not None
 
         normal_user_inspect = await http.get(
             "/api/admin/world/inspect",

@@ -142,6 +142,7 @@ async def world_update_me(
         tier=payload.tier,
         ttl_minutes=payload.ttl_minutes,
         leave_scene=payload.leave_scene,
+        leave_mode=payload.leave_mode,
         home_location=payload.home_location,
         home_activity=payload.home_activity,
         routine_slots=payload.routine_slots,
@@ -153,6 +154,9 @@ async def world_update_me(
         await _dispatch_events(
             hub, list(result.get("events") or [])
         )
+        response = dict(result)
+        response.pop("events", None)
+        return response
     return dict(result)
 
 
@@ -182,6 +186,9 @@ async def world_create_proposal(
         await _dispatch_events(
             hub, list(result.get("events") or [])
         )
+        response = dict(result)
+        response.pop("events", None)
+        return response
     return dict(result)
 
 
@@ -208,6 +215,9 @@ async def world_respond_proposal(
         await _dispatch_events(
             hub, list(result.get("events") or [])
         )
+        response = dict(result)
+        response.pop("events", None)
+        return response
     return dict(result)
 
 
@@ -227,6 +237,7 @@ async def world_user_note(
         activity=payload.activity,
         ttl_minutes=payload.ttl_minutes,
         source_message_id=payload.source_message_id,
+        source_message_ts=payload.source_message_ts,
         if_not_updated_since=payload.if_not_updated_since,
         source=payload.source,
     )

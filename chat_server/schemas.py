@@ -477,6 +477,7 @@ class WorldPresenceUpdateRequest(CamelModel):
     tier: str | None = None
     ttl_minutes: int | None = None
     leave_scene: bool | None = None
+    leave_mode: Literal["physical", "virtual", "all"] | None = None
     home_location: str | None = None
     home_activity: str | None = None
     routine_slots: list[dict[str, Any]] | None = None
@@ -513,5 +514,6 @@ class WorldUserNoteRequest(CamelModel):
     activity: str = ""
     ttl_minutes: int | None = None
     source_message_id: str | None = None
+    source_message_ts: int | None = None
     if_not_updated_since: int | None = None
     source: str = "tool"

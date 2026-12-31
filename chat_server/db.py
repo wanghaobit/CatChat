@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS world_actors (
     actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'bot')),
     actor_id TEXT NOT NULL,
     scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    physical_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
+    virtual_scene_id TEXT REFERENCES world_scenes(id) ON DELETE SET NULL,
     personal_location TEXT NOT NULL DEFAULT 'unknown',
     personal_activity TEXT NOT NULL DEFAULT 'unknown',
     tier TEXT NOT NULL CHECK (tier IN ('transient', 'activity', 'stable', 'unknown')) DEFAULT 'unknown',
@@ -220,12 +222,21 @@ CREATE TABLE IF NOT EXISTS world_actors (
     prev_stable_activity TEXT,
     last_transition_note TEXT NOT NULL DEFAULT '',
     last_source_message_id TEXT,
+    source_conversation_id TEXT,
+    last_source_message_ts INTEGER,
+    transient_location TEXT,
+    transient_activity TEXT,
+    transient_expires_at INTEGER,
     updated_at INTEGER NOT NULL,
     expires_at INTEGER,
     PRIMARY KEY (actor_type, actor_id)
 );
 CREATE INDEX IF NOT EXISTS idx_world_actors_scene
     ON world_actors(scene_id);
+CREATE INDEX IF NOT EXISTS idx_world_actors_physical_scene
+    ON world_actors(physical_scene_id);
+CREATE INDEX IF NOT EXISTS idx_world_actors_virtual_scene
+    ON world_actors(virtual_scene_id);
 
 CREATE TABLE IF NOT EXISTS world_proposals (
     id TEXT PRIMARY KEY,
@@ -378,6 +389,7 @@ class ChatDatabase:
             self.conn.execute("PRAGMA journal_mode = WAL")
             self.conn.execute("PRAGMA busy_timeout = 5000")
             self._migrate_messages_table_for_card_support()
+            self._migrate_world_actor_columns_before_schema()
             self.conn.executescript(SCHEMA_SQL)
             self._migrate_schema()
             self.conn.commit()
@@ -386,6 +398,37 @@ class ChatDatabase:
     def _table_columns(self, table: str) -> set[str]:
         rows = self.conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {str(row["name"]) for row in rows}
+
+    def _migrate_world_actor_columns_before_schema(self) -> None:
+        """Add new world_actors columns before SCHEMA_SQL creates indexes."""
+
+        exists = self.conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'world_actors'"
+        ).fetchone()
+        if exists is None:
+            return
+        columns = self._table_columns("world_actors")
+        for column, definition in (
+            (
+                "physical_scene_id",
+                "TEXT REFERENCES world_scenes(id) ON DELETE SET NULL",
+            ),
+            (
+                "virtual_scene_id",
+                "TEXT REFERENCES world_scenes(id) ON DELETE SET NULL",
+            ),
+            ("transient_location", "TEXT"),
+            ("transient_activity", "TEXT"),
+            ("transient_expires_at", "INTEGER"),
+            ("source_conversation_id", "TEXT"),
+            ("last_source_message_ts", "INTEGER"),
+        ):
+            if column not in columns:
+                self.conn.execute(
+                    f"ALTER TABLE world_actors ADD COLUMN "
+                    f"{column} {definition}"
+                )
 
     def _migrate_messages_table_for_card_support(self) -> None:
         """Rebuild old messages tables whose CHECK excludes ``type='card'``."""
@@ -524,6 +567,60 @@ class ChatDatabase:
         """Additive, backwards-compatible column migrations for old databases."""
 
         self._migrate_card_actions_table_for_shared_support()
+        world_actor_columns = self._table_columns("world_actors")
+        if world_actor_columns:
+            for column, definition in (
+                (
+                    "physical_scene_id",
+                    "TEXT REFERENCES world_scenes(id) ON DELETE SET NULL",
+                ),
+                (
+                    "virtual_scene_id",
+                    "TEXT REFERENCES world_scenes(id) ON DELETE SET NULL",
+                ),
+                ("transient_location", "TEXT"),
+                ("transient_activity", "TEXT"),
+                ("transient_expires_at", "INTEGER"),
+                ("source_conversation_id", "TEXT"),
+                ("last_source_message_ts", "INTEGER"),
+            ):
+                if column not in world_actor_columns:
+                    self.conn.execute(
+                        f"ALTER TABLE world_actors ADD COLUMN "
+                        f"{column} {definition}"
+                    )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_actors_physical_scene "
+                "ON world_actors(physical_scene_id)"
+            )
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_world_actors_virtual_scene "
+                "ON world_actors(virtual_scene_id)"
+            )
+            # Backfill dual pointers from legacy single pointer by scene mode.
+            self.conn.execute(
+                """
+                UPDATE world_actors
+                SET physical_scene_id = (
+                        SELECT s.id FROM world_scenes s
+                        WHERE s.id = world_actors.scene_id
+                          AND s.mode = 'physical'
+                    ),
+                    virtual_scene_id = (
+                        SELECT s.id FROM world_scenes s
+                        WHERE s.id = world_actors.scene_id
+                          AND s.mode = 'virtual'
+                    )
+                WHERE physical_scene_id IS NULL
+                  AND virtual_scene_id IS NULL
+                  AND scene_id IS NOT NULL
+                """
+            )
+            # Keep legacy scene_id synchronized as physical OR virtual.
+            self.conn.execute(
+                "UPDATE world_actors "
+                "SET scene_id = COALESCE(physical_scene_id, virtual_scene_id)"
+            )
         user_columns = self._table_columns("users")
         if "timezone" not in user_columns:
             self.conn.execute(
