@@ -10,6 +10,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from .channels.base import (
@@ -40,6 +41,7 @@ from .prompt_builder import (
 )
 from .reminder_scheduler import ReminderScheduler
 from .think_scrubber import scrub_outbound_text
+from .timezone_utils import is_in_quiet_hours, resolve_timezone
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
 from .tools.world_tools import WorldTools
@@ -101,6 +103,21 @@ def _is_heartbeat_event(event: Any) -> bool:
     if meta.get("heartbeat_action"):
         return True
     return _event_type_from_meta(meta).startswith("heartbeat.")
+
+
+def _is_world_encounter_event(event: Any) -> bool:
+    meta = _event_meta(event)
+    if meta.get("world_encounter_greet"):
+        return True
+    trigger = str(meta.get("trigger") or "").strip()
+    if trigger == "world.encounter.greet":
+        return True
+    event_type = str(
+        _event_type_from_meta(meta)
+        or _event_attr(event, "event_type", "")
+        or ""
+    ).strip()
+    return event_type == "world.encounter.greet"
 
 
 def _heartbeat_event_ids(events: list[Any]) -> list[str]:
@@ -515,6 +532,7 @@ class BotActor:
         self.current_turn_context: TurnContext | None = None
 
         self.wake_event = asyncio.Event()
+        self._ephemeral_encounters: list[InboundEnvelope] = []
         self._loop_task: asyncio.Task[Any] | None = None
         self._stopping = False
         self._started = False
@@ -818,8 +836,24 @@ class BotActor:
             envelope = InboundEnvelope.model_validate(envelope)
         raw_meta = dict(envelope.meta or {})
         event_name = str(
-            raw_meta.get("event") or raw_meta.get("event_type") or ""
+            raw_meta.get("event")
+            or raw_meta.get("event_type")
+            or envelope.event_type
+            or ""
         )
+        if (
+            event_name == "world.encounter.greet"
+            or raw_meta.get("world_encounter_greet")
+            or str(raw_meta.get("trigger") or "")
+            == "world.encounter.greet"
+        ):
+            # Ephemeral lightweight opportunity: processed by the actor loop
+            # without ever becoming a user message in conversation history.
+            if len(self._ephemeral_encounters) < 20:
+                self._ephemeral_encounters.append(envelope)
+            self._ingest_counter += 1
+            self.wake_event.set()
+            return (0, True)
         external_id = str(envelope.external_msg_id or "")
         if (
             event_name == "message.deleted"
@@ -934,11 +968,37 @@ class BotActor:
     # ------------------------------------------------------------------
     # Main catch-up processor
     # ------------------------------------------------------------------
+    async def _process_ephemeral_encounters(self) -> int:
+        total = 0
+        while self._ephemeral_encounters:
+            pending = list(self._ephemeral_encounters)
+            self._ephemeral_encounters.clear()
+            groups = self._group_events(pending)
+            ordered_keys = sorted(
+                groups.keys(),
+                key=lambda key: self._group_priority(key, groups[key]),
+            )
+            for key in ordered_keys:
+                batch = groups[key]
+                try:
+                    await self._handle_group(key, batch, set(), set())
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error(
+                        "actor_encounter",
+                        exc,
+                        channel_type=key[0],
+                        channel_id=key[1],
+                    )
+                total += len(batch)
+        return total
+
     async def _process_pending_batches(self) -> int:
         processed_seqs: set[int] = set()
         waited_channels: set[tuple[str, str]] = set()
         jittered_channels: set[tuple[str, str]] = set()
-        total_processed = 0
+        total_processed = await self._process_ephemeral_encounters()
         while True:
             wm = int(self.store.get_last_processed_seq())
             raw_events = [
@@ -1006,6 +1066,7 @@ class BotActor:
                     self._record_audit_error("compaction", exc)
             if restart:
                 continue
+        total_processed += await self._process_ephemeral_encounters()
         return total_processed
 
     process_pending_batches = _process_pending_batches
@@ -1264,6 +1325,11 @@ class BotActor:
             "status",
             "exit_code",
             "output_tail",
+            "world_encounter_greet",
+            "trigger",
+            "place_name",
+            "nearby_names",
+            "user_id",
         ):
             if key in latest_meta:
                 context[key] = latest_meta[key]
@@ -1319,6 +1385,134 @@ class BotActor:
         return _check
 
     # ------------------------------------------------------------------
+    # World encounter opportunities (Default-No, lightweight direct DM)
+    # ------------------------------------------------------------------
+    def _world_encounter_quiet_now(self, now_ms: int | None = None) -> bool:
+        heartbeat = getattr(self.bot_config, "heartbeat", None)
+        if heartbeat is None:
+            return False
+        start = str(
+            getattr(heartbeat, "quiet_hours_start", "23:30") or "23:30"
+        )
+        end = str(
+            getattr(heartbeat, "quiet_hours_end", "08:00") or "08:00"
+        )
+        if start == end:
+            return False
+        current = _now_ms() if now_ms is None else int(now_ms)
+        tz_name = self.effective_timezone() or str(
+            getattr(self.bot_config, "timezone", "") or ""
+        )
+        try:
+            local_dt = datetime.fromtimestamp(
+                current / 1000.0, tz=resolve_timezone(tz_name or None)
+            )
+        except (OverflowError, OSError, TypeError, ValueError):
+            return False
+        return is_in_quiet_hours(local_dt, start, end)
+
+    def _recent_direct_chat_within(
+        self,
+        channel_id: str,
+        now_ms: int,
+        window_ms: int = 10 * 60 * 1000,
+    ) -> bool:
+        cutoff = int(now_ms) - int(window_ms)
+        rows: list[Any] = []
+        conn = getattr(self.store, "_conn", None)
+        lock = getattr(self.store, "_lock", None)
+        if conn is not None:
+            try:
+                if lock is not None:
+                    with lock:
+                        rows = conn.execute(
+                            "SELECT ts, sender_type, role, visibility, "
+                            "meta_json FROM session_events "
+                            "WHERE channel_id = ? "
+                            "ORDER BY ts DESC, seq DESC LIMIT 80",
+                            (str(channel_id or ""),),
+                        ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT ts, sender_type, role, visibility, "
+                        "meta_json FROM session_events "
+                        "WHERE channel_id = ? "
+                        "ORDER BY ts DESC, seq DESC LIMIT 80",
+                        (str(channel_id or ""),),
+                    ).fetchall()
+            except Exception:  # noqa: BLE001
+                rows = []
+        if not rows:
+            fetcher = getattr(self.store, "fetch_unprocessed", None)
+            if callable(fetcher):
+                try:
+                    wm = int(self.store.get_last_processed_seq())
+                    raw_recent = fetcher(wm)
+                    rows = list(raw_recent)[-80:]
+                except Exception:  # noqa: BLE001
+                    rows = []
+        for row in rows:
+            try:
+                if isinstance(row, Mapping):
+                    raw_ts = row.get("ts")
+                    sender = str(row.get("sender_type") or "").lower()
+                    role = str(row.get("role") or "").lower()
+                    visibility = str(row.get("visibility") or "")
+                    raw_meta = row.get("meta_json")
+                else:
+                    raw_ts = row["ts"]
+                    sender = str(row["sender_type"] or "").lower()
+                    role = str(row["role"] or "").lower()
+                    visibility = str(row["visibility"] or "")
+                    raw_meta = row["meta_json"]
+                ts = int(raw_ts or 0)
+            except (TypeError, ValueError, KeyError, IndexError):
+                continue
+            if ts < cutoff:
+                continue
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, Mapping):
+                meta = dict(raw_meta)
+            elif isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, Mapping):
+                        meta = dict(parsed)
+                except (TypeError, ValueError):
+                    meta = {}
+            if (
+                meta.get("world_encounter_greet")
+                or meta.get("trigger") == "world.encounter.greet"
+                or meta.get("event_type") == "world.encounter.greet"
+                or visibility == "internal_tool"
+            ):
+                continue
+            if sender in {"system", ""}:
+                continue
+            if sender in {"user", "self", "bot"} and role in {
+                "user",
+                "assistant",
+            }:
+                return True
+        return False
+
+    def _world_encounter_skip_reason(
+        self,
+        channel_type: str,
+        channel_id: str,
+        latest_meta: Mapping[str, Any],
+    ) -> str | None:
+        del latest_meta
+        if not is_direct_channel(channel_type):
+            return "non_direct_channel"
+        now_ms = _now_ms()
+        if self._world_encounter_quiet_now(now_ms):
+            return "quiet_hours"
+        if self._recent_direct_chat_within(channel_id, now_ms):
+            return "recent_chat"
+        return None
+
+    # ------------------------------------------------------------------
     # Group / batch handler
     # ------------------------------------------------------------------
     async def _handle_group(
@@ -1347,6 +1541,17 @@ class BotActor:
             batch = non_heartbeat_events
         else:
             batch = raw_batch
+        encounter_events = [
+            event for event in batch if _is_world_encounter_event(event)
+        ]
+        non_encounter_events = [
+            event for event in batch if not _is_world_encounter_event(event)
+        ]
+        world_encounter_only = bool(encounter_events) and not non_encounter_events
+        if encounter_events and non_encounter_events:
+            batch = non_encounter_events
+        elif world_encounter_only:
+            batch = encounter_events
         channel_label = str(
             _event_attr(batch[-1], "channel_label", "")
             or _event_attr(batch[-1], "channel_id", channel_id)
@@ -1360,6 +1565,31 @@ class BotActor:
                 latest_trigger_msg_id = str(external_id)
         latest_meta = _event_meta(batch[-1]) if batch else {}
         latest_event_type = _event_type_from_meta(latest_meta)
+        if world_encounter_only:
+            skip_reason = self._world_encounter_skip_reason(
+                channel_type, channel_id, latest_meta
+            )
+            if skip_reason is not None:
+                try:
+                    self.store.record_audit(
+                        "world_encounter",
+                        channel_type=channel_type,
+                        channel_id=channel_id,
+                        detail={
+                            "decision": "silent",
+                            "reason": skip_reason,
+                            "place_name": latest_meta.get("place_name"),
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._record_audit_error(
+                        "world_encounter_audit", exc
+                    )
+                return {
+                    "status": "silent",
+                    "reply": "",
+                    "usage": LLMUsage(),
+                }
         heartbeat_action = None
         if heartbeat_batch_only:
             heartbeat_action = latest_meta.get("heartbeat_action")
@@ -1395,14 +1625,17 @@ class BotActor:
                 for event in batch
             )
         )
-        if reminder_present or job_event_type is not None:
+        if world_encounter_only:
+            mandatory_reply = False
+        elif reminder_present or job_event_type is not None:
             mandatory_reply = True
         elif heartbeat_action is not None:
             mandatory_reply = False
         else:
             mandatory_reply = base_mandatory
         bypass_triage = bool(
-            reminder_present
+            world_encounter_only
+            or reminder_present
             or job_event_type is not None
             or heartbeat_action is not None
             or feed_mentioned
@@ -1472,7 +1705,9 @@ class BotActor:
             state = {}
 
         decision: Any = None
-        if reminder_present:
+        if world_encounter_only:
+            trigger = "world.encounter.greet"
+        elif reminder_present:
             trigger = "reminder"
         elif job_event_type is not None:
             trigger = job_event_type
@@ -1937,6 +2172,23 @@ class BotActor:
             if special_metas is not None
             else [latest_meta]
         )
+        if (
+            latest_meta.get("world_encounter_greet")
+            or str(latest_meta.get("trigger") or "")
+            == "world.encounter.greet"
+            or event_type == "world.encounter.greet"
+        ):
+            place_name = str(
+                latest_meta.get("place_name")
+                or latest_meta.get("placeName")
+                or "附近"
+            ).strip() or "附近"
+            rendered += (
+                f"\n[同地偶遇] 你刚好在「{place_name}」碰见了用户，"
+                "可以自然顺嘴在私聊打声招呼，如果正在忙或没必要也可以"
+                "调用 stay_silent(reason) 不打扰。这是偶遇机会，不是对方"
+                "发来的私聊消息；不要假装对方先开口，也不要发到无关群聊。"
+            )
         reminder_meta = next(
             (meta for meta in directive_metas if _is_reminder_meta(meta)),
             None,
@@ -2327,6 +2579,11 @@ class BotActor:
                     )
                 if ctx.declined:
                     break
+                if (
+                    trigger == "world.encounter.greet"
+                    and ctx.sent_count > 0
+                ):
+                    break
 
             # turn_sent_guard:
             reply_text = ""
@@ -2337,6 +2594,18 @@ class BotActor:
             elif ctx.mandatory_reply:
                 if str(final_text or "").strip():
                     fallback = await self.chat_tools.send_reply(final_text, ctx)
+                    if isinstance(fallback, Mapping) and fallback.get("ok"):
+                        reply_text = ctx.last_sent_text or ""
+                    else:
+                        reply_text = ""
+                else:
+                    reply_text = ""
+            elif trigger == "world.encounter.greet":
+                stripped_final = str(final_text or "").strip()
+                if stripped_final:
+                    fallback = await self.chat_tools.send_reply(
+                        stripped_final, ctx
+                    )
                     if isinstance(fallback, Mapping) and fallback.get("ok"):
                         reply_text = ctx.last_sent_text or ""
                     else:

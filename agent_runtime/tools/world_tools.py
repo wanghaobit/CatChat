@@ -703,6 +703,10 @@ class WorldTools:
         ttl_minutes: int | None = None,
         leave_scene: bool | None = None,
         leave_mode: str | None = None,
+        scene_action: str | None = None,
+        visibility: str | None = None,
+        movement_state: str | None = None,
+        destination: str | None = None,
         home_location: str | None = None,
         home_activity: str | None = None,
         routine_slots: list[dict[str, Any]] | None = None,
@@ -727,6 +731,15 @@ class WorldTools:
             leave_mode = payload.get(
                 "leaveMode", payload.get("leave_mode", leave_mode)
             )
+            scene_action = payload.get(
+                "sceneAction", payload.get("scene_action", scene_action)
+            )
+            visibility = payload.get("visibility", visibility)
+            movement_state = payload.get(
+                "movementState",
+                payload.get("movement_state", movement_state),
+            )
+            destination = payload.get("destination", destination)
             home_location = payload.get(
                 "homeLocation", payload.get("home_location", home_location)
             )
@@ -751,6 +764,18 @@ class WorldTools:
             leave_mode = kwargs.get("leaveMode")
             if leave_mode is None:
                 leave_mode = kwargs.get("leave_mode")
+        if scene_action is None:
+            scene_action = kwargs.get("sceneAction")
+            if scene_action is None:
+                scene_action = kwargs.get("scene_action")
+        if visibility is None:
+            visibility = kwargs.get("visibility")
+        if movement_state is None:
+            movement_state = kwargs.get("movementState")
+            if movement_state is None:
+                movement_state = kwargs.get("movement_state")
+        if destination is None:
+            destination = kwargs.get("destination")
         if home_location is None:
             home_location = kwargs.get("homeLocation")
         if home_activity is None:
@@ -768,6 +793,10 @@ class WorldTools:
             ("ttlMinutes", ttl_minutes),
             ("leaveScene", leave_scene),
             ("leaveMode", leave_mode),
+            ("sceneAction", scene_action),
+            ("visibility", visibility),
+            ("movementState", movement_state),
+            ("destination", destination),
             ("homeLocation", home_location),
             ("homeActivity", home_activity),
             ("routineSlots", routine_slots),
@@ -791,6 +820,10 @@ class WorldTools:
                 "ttlMinutes": ttl_minutes,
                 "leaveScene": leave_scene,
                 "leaveMode": leave_mode,
+                "sceneAction": scene_action,
+                "visibility": visibility,
+                "movementState": movement_state,
+                "destination": destination,
                 "homeLocation": home_location,
                 "homeActivity": home_activity,
                 "source": source,
@@ -1021,6 +1054,8 @@ class WorldTools:
         location: str = "",
         activity: str = "",
         ttl_minutes: int | None = None,
+        presence_action: str = "present",
+        destination: str | None = None,
         ctx: Any = None,
         *,
         user_id: str | None = None,
@@ -1040,8 +1075,24 @@ class WorldTools:
             ttl_minutes = payload.get(
                 "ttlMinutes", payload.get("ttl_minutes", ttl_minutes)
             )
+            presence_action = str(
+                payload.get(
+                    "presenceAction",
+                    payload.get("presence_action", presence_action),
+                )
+                or presence_action
+            )
+            destination = payload.get("destination", destination)
         if ttl_minutes is None:
             ttl_minutes = kwargs.get("ttlMinutes")
+        if not presence_action or presence_action == "present":
+            presence_action = str(
+                kwargs.get("presenceAction")
+                or kwargs.get("presence_action")
+                or "present"
+            )
+        if destination is None:
+            destination = kwargs.get("destination")
         if user_id is None:
             user_id = kwargs.get("userId") or kwargs.get("user_id")
         if conversation_id is None:
@@ -1087,7 +1138,10 @@ class WorldTools:
             "conversationId": conv_id,
             "location": str(location or ""),
             "activity": str(activity or ""),
+            "presenceAction": str(presence_action or "present"),
         }
+        if destination is not None:
+            fields["destination"] = str(destination)
         if ttl_minutes is not None:
             fields["ttlMinutes"] = int(ttl_minutes)
         if source_msg:
@@ -1114,6 +1168,8 @@ class WorldTools:
                 "location": fields["location"],
                 "activity": fields["activity"],
                 "ttlMinutes": ttl_minutes,
+                "presenceAction": fields["presenceAction"],
+                "destination": destination,
                 "source": source,
                 "deduplicated": (
                     result.get("deduplicated")

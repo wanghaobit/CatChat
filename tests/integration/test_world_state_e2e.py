@@ -25,7 +25,7 @@ from agent_runtime.config import (
     RuntimeDefaults,
     SkillsPolicyConfig,
 )
-from agent_runtime.llm_client import LLMResponse, LLMUsage
+from agent_runtime.llm_client import LLMResponse, LLMToolCall, LLMUsage
 from agent_runtime.main import AgentRuntimeManager
 from agent_runtime.tool_registry import TurnContext
 from chat_server.app import create_app
@@ -1927,3 +1927,758 @@ async def test_world_state_continuous_day_storyline_e2e(
         await _stop_uvicorn(server, server_task)
         os.environ.clear()
         os.environ.update(env_snapshot)
+
+class _XiaoyingDepartLLM:
+    """Small real actor LLM that turns the user's DM into a depart note."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        json_mode: bool = False,
+        model_override: str | None = None,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "messages": messages,
+                "tools": tools,
+                "json_mode": json_mode,
+                "model_override": model_override,
+                "max_tokens": max_tokens,
+            }
+        )
+        if json_mode:
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "interest_score": 0,
+                        "relevance_score": 0,
+                        "social_fit": "irrelevant",
+                        "action": "silent",
+                        "reason": "e2e",
+                    },
+                    ensure_ascii=False,
+                ),
+                usage=LLMUsage(),
+            )
+        last = messages[-1] if messages else {}
+        if last.get("role") == "tool":
+            return LLMResponse(
+                content="路上小心，到了跟我说一声。",
+                usage=LLMUsage(),
+            )
+        if tools is not None:
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="call-note-depart",
+                        name="note_user_presence",
+                        arguments_json=json.dumps(
+                            {
+                                "presenceAction": "depart",
+                                "destination": "301实验室",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                ],
+                usage=LLMUsage(),
+            )
+        return LLMResponse(content="路上小心。", usage=LLMUsage())
+
+
+async def test_world_state_step_a2_stairs_lab_encounter_e2e(
+    tmp_path: Path,
+) -> None:
+    env_snapshot = dict(os.environ)
+    home = tmp_path / "home"
+    data_dir = home / "data"
+    home.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    server_port = _free_port()
+    server_config = ServerConfig(
+        host="127.0.0.1",
+        port=server_port,
+        data_dir=data_dir,
+        jwt_secret="world-step-a2-e2e-secret-key-at-least-32-chars",
+        admin_username="admin",
+        admin_password="admin-pass",
+        default_timezone="Asia/Shanghai",
+        world_state_enabled=True,
+        world_proposal_ttl_minutes=20,
+        world_user_note_cooldown_seconds=180,
+    )
+    chat_app = create_app(server_config)
+    base_ms = int(
+        datetime(2026, 6, 1, 11, 30, tzinfo=TZ).timestamp() * 1000
+    )
+    clock_state = {"now": base_ms}
+    chat_app.state.world.clock = lambda: clock_state["now"]
+    server, server_task = await _start_uvicorn(chat_app, server_port)
+    base_url = f"http://127.0.0.1:{server_port}"
+    http = httpx.AsyncClient(
+        base_url=base_url, timeout=20.0, trust_env=False
+    )
+    manager: AgentRuntimeManager | None = None
+    try:
+        login = await http.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-pass"},
+        )
+        assert login.status_code == 200, login.text
+        admin_headers = {
+            "Authorization": f"Bearer {login.json()['accessToken']}"
+        }
+        user_resp = await http.post(
+            "/api/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "wangh",
+                "displayName": "王同学",
+                "password": "user-pass",
+            },
+        )
+        assert user_resp.status_code == 201, user_resp.text
+        user_id = user_resp.json()["user"]["id"]
+        user_login = await http.post(
+            "/api/auth/login",
+            json={"username": "wangh", "password": "user-pass"},
+        )
+        assert user_login.status_code == 200, user_login.text
+        user_headers = {
+            "Authorization": f"Bearer {user_login.json()['accessToken']}"
+        }
+        bot_specs = (
+            ("xiaohe", "苏禾", "温柔细心"),
+            ("nanzhi", "南枝", "安静爱听歌"),
+            ("chengsha", "程飒", "爱连麦打游戏"),
+            ("xiaoying", "小颖", "在家看剧"),
+        )
+        bots: dict[str, dict[str, Any]] = {}
+        for account_id, display_name, bio in bot_specs:
+            resp = await http.post(
+                "/api/admin/bots",
+                headers=admin_headers,
+                json={
+                    "accountId": account_id,
+                    "displayName": display_name,
+                    "bio": bio,
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            payload = resp.json()
+            bots[account_id] = {
+                "id": payload["bot"]["id"],
+                "token": payload["token"],
+                "displayName": display_name,
+                "accountId": account_id,
+                "headers": _bot_headers(account_id, payload["token"]),
+            }
+        xiaohe = bots["xiaohe"]
+        nanzhi = bots["nanzhi"]
+        chengsha = bots["chengsha"]
+        xiaoying = bots["xiaoying"]
+        group_resp = await http.post(
+            "/api/conversations",
+            headers=user_headers,
+            json={
+                "type": "group",
+                "title": "A2 同地偶遇群",
+                "botIds": [
+                    xiaohe["id"],
+                    nanzhi["id"],
+                    chengsha["id"],
+                    xiaoying["id"],
+                ],
+            },
+        )
+        assert group_resp.status_code == 201, group_resp.text
+        group_id = group_resp.json()["conversation"]["id"]
+        direct_ids: dict[str, str] = {}
+        for account_id, bot in bots.items():
+            direct_resp = await http.post(
+                "/api/conversations",
+                headers=user_headers,
+                json={"type": "direct", "botIds": [bot["id"]]},
+            )
+            assert direct_resp.status_code in (200, 201), direct_resp.text
+            direct_ids[account_id] = direct_resp.json()["conversation"]["id"]
+
+        runtime_config = RuntimeConfig(
+            control_host="127.0.0.1",
+            control_port=_free_port(),
+            chat_server_url=base_url,
+            bots_dir=tmp_path / "bots",
+            timezone="Asia/Shanghai",
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+            defaults=RuntimeDefaults(
+                llm=LlmConfig(
+                    base_url=f"{base_url}/v1",
+                    api_key="",
+                    model="e2e-mock",
+                    triage_model="e2e-triage",
+                ),
+                skills=SkillsPolicyConfig(),
+            ),
+            bots=[
+                BotConfig(
+                    id=account_id,
+                    display_name=display_name,
+                    account_id=account_id,
+                    bot_token=bots[account_id]["token"],
+                    bio=bot_specs[index][2],
+                    timezone="Asia/Shanghai",
+                    heartbeat={
+                        "enabled": False,
+                        "quiet_hours_start": "00:00",
+                        "quiet_hours_end": "00:00",
+                    },
+                    memory_curator={"enabled": False},
+                )
+                for index, (account_id, display_name, _bio) in enumerate(
+                    bot_specs
+                )
+            ],
+        )
+        llms: dict[str, Any] = {
+            bot.id: _MainLLM(bot.id)
+            for bot in runtime_config.bots
+            if bot.id != "xiaoying"
+        }
+        llms["xiaoying"] = _XiaoyingDepartLLM()
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            llms[account_id].reply_text = "嗨，好巧，在301实验室碰到你～"
+        manager = AgentRuntimeManager(
+            runtime_config,
+            llm_factory=lambda bot, _cfg: llms[bot.id],
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+            feed_read_delay_range=(0.0, 0.0),
+            start_control_bus=False,
+        )
+        await manager.start()
+        actors: dict[str, BotActor] = manager.actors
+
+        async def _all_online() -> bool:
+            resp = await http.get("/api/bots", headers=user_headers)
+            if resp.status_code != 200:
+                return False
+            online = {
+                bot["accountId"]: bool(bot.get("online"))
+                for bot in resp.json().get("bots", [])
+            }
+            return all(
+                online.get(name)
+                for name in ("xiaohe", "nanzhi", "chengsha", "xiaoying")
+            )
+
+        await _wait_until(_all_online, timeout=10.0, label="4 bots online")
+
+        async def _view(bot: dict[str, Any]) -> dict[str, Any]:
+            resp = await http.get(
+                "/internal/world/view",
+                headers=bot["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        async def _inspect() -> dict[str, Any]:
+            resp = await http.get(
+                "/api/admin/world/inspect", headers=admin_headers
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        async def _direct_messages(account_id: str) -> list[dict[str, Any]]:
+            resp = await http.get(
+                f"/api/conversations/{direct_ids[account_id]}/messages",
+                headers=user_headers,
+            )
+            assert resp.status_code == 200, resp.text
+            return list(resp.json().get("messages") or [])
+
+        ctx_group = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「A2 同地偶遇群」",
+            user_id=user_id,
+        )
+
+        # ------------------------------------------------------------------
+        # 1) 楼梯间撞见：南枝、程飒抱在一起，苏禾不加入场景地走进来。
+        # ------------------------------------------------------------------
+        stairs_prop = await actors["nanzhi"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": chengsha["id"]}],
+            mode="physical",
+            location="楼梯间",
+            activity="抱在一起",
+            ttl_minutes=120,
+            ctx=ctx_group,
+        )
+        assert stairs_prop.get("ok") is True
+        stairs_id = str(stairs_prop["proposal"]["id"])
+        stairs_accept = await actors[
+            "chengsha"
+        ].world_tools.respond_proposal(
+            proposal_id=stairs_id,
+            decision="accept",
+            ctx=ctx_group,
+        )
+        assert stairs_accept.get("ok") is True
+        stairs_scene_id = str(stairs_accept["scene"]["id"])
+        # 苏禾 enters the stairwell without joining their scene.
+        stair_arrive = await actors[
+            "xiaohe"
+        ].world_tools.update_my_presence(
+            location="楼梯间",
+            activity="路过",
+            tier="activity",
+            ttl_minutes=60,
+            ctx=ctx_group,
+        )
+        assert stair_arrive.get("ok") is True
+        view_suhe_stairs = await _view(xiaohe)
+        assert view_suhe_stairs["physicalScene"] is None
+        assert view_suhe_stairs["placeId"] == "place:楼梯间"
+        nearby_scenes = view_suhe_stairs.get("nearbyScenes") or []
+        assert any(
+            scene["id"] == stairs_scene_id
+            and scene["activity"] == "抱在一起"
+            and {m["actorId"] for m in scene["members"]}
+            == {nanzhi["id"], chengsha["id"]}
+            for scene in nearby_scenes
+        )
+        view_nanzhi_stairs = await _view(nanzhi)
+        view_chengsha_stairs = await _view(chengsha)
+        assert any(
+            actor["actorId"] == xiaohe["id"]
+            for actor in view_nanzhi_stairs["nearbyActors"]
+        )
+        assert any(
+            actor["actorId"] == xiaohe["id"]
+            for actor in view_chengsha_stairs["nearbyActors"]
+        )
+        # Both co-present bots receive the passive arrival notice.
+        await _wait_until(
+            lambda: any(
+                "苏禾" in str(item) and "楼梯间" in str(item)
+                for item in manager.adapters[
+                    "nanzhi"
+                ].recent_world_notices
+            ),
+            timeout=8.0,
+            label="nanzhi stairs arrival notice",
+        )
+        await _wait_until(
+            lambda: any(
+                "苏禾" in str(item) and "楼梯间" in str(item)
+                for item in manager.adapters[
+                    "chengsha"
+                ].recent_world_notices
+            ),
+            timeout=8.0,
+            label="chengsha stairs arrival notice",
+        )
+        # Capture 苏禾's real Zone C prompt through a group mention (not DM,
+        # so later lab private encounter cooldown is unaffected).
+        llms["xiaohe"].reply_text = "我在楼梯间路过呢。"
+        before_stairs_prompt = len(llms["xiaohe"].calls)
+        mention_resp = await http.post(
+            f"/api/conversations/{group_id}/messages",
+            headers=user_headers,
+            json={
+                "type": "text",
+                "text": "@苏禾 你在楼梯间看到什么了？",
+                "mentionedBotIds": [xiaohe["id"]],
+                "clientNonce": "a2-stairs-prompt",
+            },
+        )
+        assert mention_resp.status_code == 201, mention_resp.text
+        await _wait_until(
+            lambda: len(llms["xiaohe"].calls) > before_stairs_prompt,
+            timeout=8.0,
+            label="苏禾 stairs prompt",
+        )
+        stairs_prompt_raw = llms["xiaohe"].calls[-1]["messages"]
+        stairs_prompt = json.dumps(stairs_prompt_raw, ensure_ascii=False)
+        assert "附近看到 南枝、程飒 正在这里「抱在一起」。" in stairs_prompt
+        assert "楼梯间" in stairs_prompt
+        # Restore all lab bots' greeting text for the later encounter.
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            llms[account_id].reply_text = "嗨，好巧，在301实验室碰到你～"
+        await asyncio.sleep(0.35)
+
+        # ------------------------------------------------------------------
+        # 2) Move everyone into 301实验室:
+        #    苏禾 & 南枝 form a debug scene; 程飒 writes alone; 小颖 at home.
+        # ------------------------------------------------------------------
+        await actors["nanzhi"].world_tools.update_my_presence(
+            scene_action="end_activity", ctx=ctx_group
+        )
+        lab_setup = (
+            ("xiaohe", "调试设备"),
+            ("nanzhi", "调试设备"),
+            ("chengsha", "写论文"),
+        )
+        for account_id, activity in lab_setup:
+            resp = await actors[
+                account_id
+            ].world_tools.update_my_presence(
+                location="301实验室",
+                activity=activity,
+                tier="stable",
+                ttl_minutes=120,
+                ctx=ctx_group,
+            )
+            assert resp.get("ok") is True
+        await actors["xiaoying"].world_tools.update_my_presence(
+            location="自己家",
+            activity="看剧",
+            tier="stable",
+            ttl_minutes=120,
+            ctx=ctx_group,
+        )
+        debug_prop = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": nanzhi["id"]}],
+            mode="physical",
+            location="301实验室",
+            activity="调试设备",
+            ttl_minutes=120,
+            ctx=ctx_group,
+        )
+        assert debug_prop.get("ok") is True
+        debug_accept = await actors[
+            "nanzhi"
+        ].world_tools.respond_proposal(
+            proposal_id=str(debug_prop["proposal"]["id"]),
+            decision="accept",
+            ctx=ctx_group,
+        )
+        assert debug_accept.get("ok") is True
+        debug_scene_id = str(debug_accept["scene"]["id"])
+        view_chengsha_lab = await _view(chengsha)
+        assert any(
+            scene["id"] == debug_scene_id
+            and scene["activity"] == "调试设备"
+            for scene in view_chengsha_lab.get("nearbyScenes") or []
+        )
+        await asyncio.sleep(0.3)
+
+        # ------------------------------------------------------------------
+        # 3) User tells 小颖 “我先去301实验室了”: depart records en_route only.
+        # ------------------------------------------------------------------
+        lab_baseline_calls = {
+            account_id: len(llms[account_id].calls)
+            for account_id in ("xiaohe", "nanzhi", "chengsha")
+        }
+        depart_send = await http.post(
+            f"/api/conversations/{direct_ids['xiaoying']}/messages",
+            headers=user_headers,
+            json={
+                "type": "text",
+                "text": "我先去301实验室了",
+                "clientNonce": "a2-depart",
+            },
+        )
+        assert depart_send.status_code == 201, depart_send.text
+        await _wait_until(
+            lambda: any(
+                call.get("messages")
+                for call in llms["xiaoying"].calls
+            ),
+            timeout=8.0,
+            label="小颖 depart turn",
+        )
+
+        async def _user_depart_recorded() -> bool:
+            resp = await http.get(
+                "/api/world/me", headers=user_headers
+            )
+            if resp.status_code != 200:
+                return False
+            body = resp.json()
+            return (
+                body.get("movementState") == "en_route"
+                and body.get("destinationLocation") == "301实验室"
+            )
+
+        await _wait_until(
+            _user_depart_recorded,
+            timeout=8.0,
+            label="user en_route depart",
+        )
+        user_depart_view = (
+            await http.get("/api/world/me", headers=user_headers)
+        ).json()
+        assert user_depart_view["enabled"] is True
+        assert user_depart_view["placeId"] is None
+        assert user_depart_view["movementState"] == "en_route"
+        assert user_depart_view["destinationLocation"] == "301实验室"
+        assert user_depart_view["nearbyActors"] == []
+        assert user_depart_view["nearbyScenes"] == []
+        depart_text = json.dumps(user_depart_view, ensure_ascii=False)
+        assert xiaohe["id"] not in depart_text
+        assert nanzhi["id"] not in depart_text
+        assert chengsha["id"] not in depart_text
+        assert "调试设备" not in depart_text
+        # No lab bot was woken by the depart note; 小颖's private view stays fogged.
+        assert {
+            account_id: len(llms[account_id].calls)
+            for account_id in ("xiaohe", "nanzhi", "chengsha")
+        } == lab_baseline_calls
+        view_xiaoying = await _view(xiaoying)
+        assert view_xiaoying["nearbyActors"] == []
+        assert view_xiaoying["nearbyScenes"] == []
+        xiaoying_text = json.dumps(view_xiaoying, ensure_ascii=False)
+        assert "301实验室" not in xiaoying_text
+        assert "调试设备" not in xiaoying_text
+        assert xiaohe["id"] not in xiaoying_text
+        assert nanzhi["id"] not in xiaoying_text
+        assert chengsha["id"] not in xiaoying_text
+
+        # ------------------------------------------------------------------
+        # 4) Real arrival via PUT /api/world/me triggers lab encounter.
+        # ------------------------------------------------------------------
+        arrive_resp = await http.put(
+            "/api/world/me",
+            headers=user_headers,
+            json={
+                "action": "present",
+                "location": "301实验室",
+                "activity": "做实验",
+                "ttlMinutes": 120,
+            },
+        )
+        assert arrive_resp.status_code == 200, arrive_resp.text
+        arrive_body = arrive_resp.json()
+        assert "events" not in arrive_body
+        assert arrive_body["ok"] is True
+        assert arrive_body["self"]["location"] == "301实验室"
+        assert arrive_body["placeId"] == "place:301实验室"
+        arrive_nearby_ids = {
+            item["actorId"] for item in arrive_body["nearbyActors"]
+        }
+        assert {
+            xiaohe["id"],
+            nanzhi["id"],
+            chengsha["id"],
+        } <= arrive_nearby_ids
+        assert xiaoying["id"] not in arrive_nearby_ids
+        assert any(
+            scene["id"] == debug_scene_id
+            and scene["activity"] == "调试设备"
+            for scene in arrive_body["nearbyScenes"]
+        )
+        user_me_after = (
+            await http.get("/api/world/me", headers=user_headers)
+        ).json()
+        assert user_me_after["enabled"] is True
+        assert user_me_after["placeId"] == "place:301实验室"
+        assert user_me_after["movementState"] == "present"
+        me_nearby_ids = {
+            item["actorId"] for item in user_me_after["nearbyActors"]
+        }
+        assert {
+            xiaohe["id"],
+            nanzhi["id"],
+            chengsha["id"],
+        } <= me_nearby_ids
+        assert xiaoying["id"] not in me_nearby_ids
+        assert user_me_after["recentPlaces"]
+        assert "301实验室" in user_me_after["recentPlaces"]
+        me_text = json.dumps(user_me_after, ensure_ascii=False)
+        assert "小颖" not in me_text
+        assert xiaoying["id"] not in me_text
+        assert "自己家" not in me_text
+
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            view_lab = await _view(bots[account_id])
+            assert any(
+                actor["actorType"] == "user"
+                and actor["actorId"] == user_id
+                for actor in view_lab["nearbyActors"]
+            ), account_id
+
+        # Exactly one onsite bot receives greet_candidate and greets privately.
+        await _wait_until(
+            lambda: any(
+                len(llms[account_id].calls)
+                > lab_baseline_calls[account_id]
+                for account_id in ("xiaohe", "nanzhi", "chengsha")
+            ),
+            timeout=8.0,
+            label="single candidate greet",
+        )
+        async def _private_greet_sent() -> bool:
+            for account_id in ("xiaohe", "nanzhi", "chengsha"):
+                for message in await _direct_messages(account_id):
+                    sender_type = str(
+                        message.get("senderType")
+                        or message.get("sender_type")
+                        or ""
+                    ).lower()
+                    if (
+                        sender_type == "bot"
+                        and "301实验室"
+                        in str(message.get("text") or "")
+                    ):
+                        return True
+            return False
+
+        await _wait_until(
+            _private_greet_sent,
+            timeout=8.0,
+            label="private greet sent",
+        )
+        arrived_deltas = {
+            account_id: len(llms[account_id].calls)
+            - lab_baseline_calls[account_id]
+            for account_id in ("xiaohe", "nanzhi", "chengsha")
+        }
+        candidates = [
+            account_id
+            for account_id, delta in arrived_deltas.items()
+            if delta > 0
+        ]
+        assert len(candidates) == 1, arrived_deltas
+        chosen = candidates[0]
+        assert arrived_deltas[chosen] == 1
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            if account_id != chosen:
+                assert arrived_deltas[account_id] == 0
+        chosen_prompt = json.dumps(
+            llms[chosen].calls[-1]["messages"], ensure_ascii=False
+        )
+        assert "碰见" in chosen_prompt
+        assert "301实验室" in chosen_prompt
+        assert "stay_silent" in chosen_prompt
+        # Greet landed in the chosen bot's direct chat, never in the group.
+        chosen_messages = await _direct_messages(chosen)
+        assert any(
+            "301实验室" in str(message.get("text") or "")
+            for message in chosen_messages
+            if str(message.get("senderType") or "").lower() == "bot"
+        )
+        group_messages_resp = await http.get(
+            f"/api/conversations/{group_id}/messages",
+            headers=user_headers,
+        )
+        assert group_messages_resp.status_code == 200
+        group_messages = group_messages_resp.json().get("messages") or []
+        assert all(
+            "301实验室碰到你" not in str(message.get("text") or "")
+            for message in group_messages
+        )
+        # Only the selected adapter accepted a greet_candidate event.
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            greet_audits = actors[account_id].store.list_audit_logs(
+                event_type="world_ws_event"
+            )
+            has_candidate = any(
+                item["detail"].get("event")
+                == "world.encounter.greet_candidate"
+                for item in greet_audits
+            )
+            assert has_candidate is (account_id == chosen)
+
+        # ------------------------------------------------------------------
+        # 5) Collective end_activity keeps both members co-present at lab.
+        # ------------------------------------------------------------------
+        end_resp = await actors[
+            "xiaohe"
+        ].world_tools.update_my_presence(
+            scene_action="end_activity", ctx=ctx_group
+        )
+        assert end_resp.get("ok") is True
+        assert end_resp.get("endedSceneId") == debug_scene_id
+        snapshot_after_end = await _inspect()
+        for account_id in ("xiaohe", "nanzhi"):
+            row = next(
+                actor
+                for actor in snapshot_after_end["actors"]
+                if actor["actorType"] == "bot"
+                and actor["actorId"] == bots[account_id]["id"]
+            )
+            assert row["physicalSceneId"] is None
+            assert row["placeId"] == "place:301实验室"
+        view_xiaohe_end = await _view(xiaohe)
+        view_nanzhi_end = await _view(nanzhi)
+        assert view_xiaohe_end["physicalScene"] is None
+        assert view_nanzhi_end["physicalScene"] is None
+        assert any(
+            actor["actorId"] == nanzhi["id"]
+            for actor in view_xiaohe_end["nearbyActors"]
+        )
+        assert any(
+            actor["actorId"] == xiaohe["id"]
+            for actor in view_nanzhi_end["nearbyActors"]
+        )
+
+        # ------------------------------------------------------------------
+        # 6) Withdraw (放鸽子) only removes the withdrawer; scene stays active.
+        # ------------------------------------------------------------------
+        coffee_prop = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": chengsha["id"]}],
+            mode="physical",
+            location="301实验室",
+            activity="整理器材",
+            ttl_minutes=90,
+            ctx=ctx_group,
+        )
+        assert coffee_prop.get("ok") is True
+        coffee_id = str(coffee_prop["proposal"]["id"])
+        coffee_accept = await actors[
+            "chengsha"
+        ].world_tools.respond_proposal(
+            proposal_id=coffee_id,
+            decision="accept",
+            ctx=ctx_group,
+        )
+        assert coffee_accept.get("ok") is True
+        coffee_scene_id = str(coffee_accept["scene"]["id"])
+        coffee_expires = coffee_accept["scene"]["expiresAt"]
+        withdraw_resp = await actors[
+            "chengsha"
+        ].world_tools.respond_proposal(
+            proposal_id=coffee_id,
+            decision="withdraw",
+            ctx=ctx_group,
+        )
+        assert withdraw_resp.get("ok") is True
+        assert withdraw_resp["proposal"]["status"] == "committed"
+        assert withdraw_resp["scene"] is not None
+        assert withdraw_resp["scene"]["id"] == coffee_scene_id
+        assert withdraw_resp["scene"]["expiresAt"] == coffee_expires
+        assert {
+            member["actorId"]
+            for member in withdraw_resp["scene"]["members"]
+        } == {xiaohe["id"]}
+        view_xiaohe_after_withdraw = await _view(xiaohe)
+        view_chengsha_after_withdraw = await _view(chengsha)
+        assert (
+            view_xiaohe_after_withdraw["physicalScene"]["id"]
+            == coffee_scene_id
+        )
+        assert (
+            view_xiaohe_after_withdraw["physicalScene"]["expiresAt"]
+            == coffee_expires
+        )
+        assert view_chengsha_after_withdraw["physicalScene"] is None
+    finally:
+        if manager is not None:
+            try:
+                await manager.stop()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        await http.aclose()
+        await _stop_uvicorn(server, server_task)
+        os.environ.clear()
+        os.environ.update(env_snapshot)
+

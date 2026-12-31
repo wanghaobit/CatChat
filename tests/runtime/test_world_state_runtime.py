@@ -1877,3 +1877,758 @@ async def test_memory_curator_optional_world_home_update(
         assert fake_tools.update_calls == []
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# Step A2: Runtime encounter greetings, Zone C nearby/en-route, tool upgrades
+# ---------------------------------------------------------------------------
+def _step_a2_session_events(store: SessionStore) -> list[dict[str, Any]]:
+    epoch = store.get_current_epoch()
+    epoch_id = int(epoch["epoch_id"]) if epoch else 0
+    return [dict(event) for event in store.list_epoch_events(epoch_id, None)]
+
+
+def _step_a2_session_event_meta(event: dict[str, Any]) -> dict[str, Any]:
+    raw = event.get("meta")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            return {}
+    try:
+        parsed = json.loads(event.get("meta_json") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+async def test_step_a2_world_tool_parameters_passthrough(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _FakeWorldAdapter()
+    try:
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        update_props = TOOL_SCHEMAS["update_my_presence"][1]["properties"]
+        assert update_props["scene_action"]["enum"] == [
+            "leave",
+            "end_activity",
+        ]
+        assert update_props["visibility"]["enum"] == ["open", "private"]
+        assert update_props["movement_state"]["enum"] == [
+            "present",
+            "en_route",
+        ]
+        assert "destination" in update_props
+        respond_props = TOOL_SCHEMAS["respond_proposal"][1]["properties"]
+        assert respond_props["decision"]["enum"] == [
+            "accept",
+            "decline",
+            "cancel",
+            "withdraw",
+        ]
+        note_props = TOOL_SCHEMAS["note_user_presence"][1]["properties"]
+        assert note_props["presence_action"]["enum"] == [
+            "present",
+            "depart",
+            "leave",
+        ]
+        assert "destination" in note_props
+        propose_desc = TOOL_SCHEMAS["propose_activity"][0]
+        assert "聊天记忆" in propose_desc
+        assert "改天" in propose_desc and "周末" in propose_desc
+        assert "create_reminder" in propose_desc
+        assert "实时活动" in propose_desc
+
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            latest_trigger_msg_id="msg-1",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "msg-1",
+                    "ts": 1_700_000_000_000,
+                    "content": "我先去实验室了",
+                }
+            ],
+        )
+        updated = json.loads(
+            await registry.execute(
+                "update_my_presence",
+                json.dumps(
+                    {
+                        "sceneAction": "end_activity",
+                        "visibility": "private",
+                        "movementState": "en_route",
+                        "destination": "301实验室",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert updated["ok"] is True
+        call = adapter.update_calls[-1]
+        assert call["sceneAction"] == "end_activity"
+        assert call["visibility"] == "private"
+        assert call["movementState"] == "en_route"
+        assert call["destination"] == "301实验室"
+        audits = store.list_audit_logs(event_type="world_op")
+        update_audits = [
+            item
+            for item in audits
+            if item["detail"].get("operation") == "update_my_presence"
+        ]
+        assert update_audits[-1]["detail"]["sceneAction"] == "end_activity"
+        assert update_audits[-1]["detail"]["movementState"] == "en_route"
+        assert update_audits[-1]["detail"]["visibility"] == "private"
+        assert update_audits[-1]["detail"]["destination"] == "301实验室"
+
+        for decision in ("cancel", "withdraw"):
+            responded = json.loads(
+                await registry.execute(
+                    "respond_proposal",
+                    json.dumps(
+                        {"proposal_id": "wp-a2", "decision": decision},
+                        ensure_ascii=False,
+                    ),
+                    ctx,
+                )
+            )
+            assert responded["ok"] is True
+            assert adapter.respond_calls[-1]["decision"] == decision
+
+        noted = json.loads(
+            await registry.execute(
+                "note_user_presence",
+                json.dumps(
+                    {
+                        "presenceAction": "depart",
+                        "destination": "301实验室",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert noted["ok"] is True
+        note_call = adapter.note_calls[-1]
+        assert note_call["presenceAction"] == "depart"
+        assert note_call["destination"] == "301实验室"
+        assert note_call["userId"] == "u-1"
+        assert note_call["conversationId"] == "conv-1"
+    finally:
+        store.close()
+
+
+def test_step_a2_zone_c_renders_nearby_scenes_actors_and_en_route() -> None:
+    now = 1_800_000_000_000
+    anti = (
+        "以上是你的当前生活背景，仅在话题相关时自然使用，"
+        "平时无需复述，也不要据此编造未发生过的经历。"
+    )
+    stairs_view = {
+        "enabled": True,
+        "nowMs": now,
+        "movementState": "present",
+        "self": {
+            "actorType": "bot",
+            "actorId": "b-suhe",
+            "displayName": "苏禾",
+            "location": "楼梯间",
+            "activity": "路过",
+            "personalLocation": "楼梯间",
+            "personalActivity": "路过",
+            "tier": "activity",
+            "confidence": "authoritative",
+            "needsHomeSetup": False,
+            "updatedAt": now,
+        },
+        "physicalScene": None,
+        "virtualScene": None,
+        "pendingProposals": [],
+        "nearbyScenes": [
+            {
+                "id": "ws-stairs",
+                "activity": "抱在一起",
+                "members": [
+                    {
+                        "actorType": "bot",
+                        "actorId": "b-nanzhi",
+                        "displayName": "南枝",
+                    },
+                    {
+                        "actorType": "bot",
+                        "actorId": "b-chengsha",
+                        "displayName": "程飒",
+                    },
+                ],
+            }
+        ],
+        "nearbyActors": [
+            {
+                "actorType": "bot",
+                "actorId": "b-nanzhi",
+                "displayName": "南枝",
+                "activity": "抱在一起",
+                "sceneId": "ws-stairs",
+                "sceneActivity": "抱在一起",
+                "confidence": "authoritative",
+            },
+            {
+                "actorType": "bot",
+                "actorId": "b-chengsha",
+                "displayName": "程飒",
+                "activity": "抱在一起",
+                "sceneId": "ws-stairs",
+                "sceneActivity": "抱在一起",
+                "confidence": "authoritative",
+            },
+            {
+                "actorType": "user",
+                "actorId": "u-1",
+                "displayName": "王同学",
+                "activity": "刚上楼",
+                "sceneId": None,
+                "sceneActivity": None,
+                "confidence": "authoritative",
+            },
+        ],
+    }
+    stairs_text = render_world_anchor(stairs_view, None, now)
+    assert "你在楼梯间路过。" in stairs_text
+    assert "附近看到 南枝、程飒 正在这里「抱在一起」。" in stairs_text
+    assert "附近还有 王同学（刚上楼） 也在这里。" in stairs_text
+    assert "附近还有 南枝" not in stairs_text
+    assert "附近还有 程飒" not in stairs_text
+    assert anti in stairs_text
+
+    lab_view = {
+        "enabled": True,
+        "nowMs": now,
+        "self": {
+            "actorType": "bot",
+            "actorId": "b-suhe",
+            "displayName": "苏禾",
+            "location": "301实验室",
+            "activity": "调试设备",
+            "personalLocation": "301实验室",
+            "personalActivity": "调试设备",
+            "tier": "activity",
+            "confidence": "authoritative",
+            "needsHomeSetup": False,
+            "updatedAt": now,
+        },
+        "physicalScene": None,
+        "virtualScene": None,
+        "pendingProposals": [],
+        "nearbyScenes": [],
+        "nearbyActors": [
+            {
+                "actorType": "bot",
+                "actorId": "b-chengsha",
+                "displayName": "程飒",
+                "activity": "写论文",
+                "sceneId": None,
+                "sceneActivity": None,
+                "confidence": "authoritative",
+            },
+            {
+                "actorType": "user",
+                "actorId": "u-1",
+                "displayName": "用户",
+                "activity": "",
+                "sceneId": None,
+                "sceneActivity": None,
+                "confidence": "authoritative",
+            },
+        ],
+    }
+    lab_text = render_world_anchor(lab_view, None, now)
+    assert "附近还有 程飒（写论文）、用户 也在这里。" in lab_text
+    assert "附近看到" not in lab_text
+
+    en_route_view = {
+        "enabled": True,
+        "nowMs": now,
+        "movementState": "en_route",
+        "destinationLocation": "301实验室",
+        "self": {
+            "actorType": "user",
+            "actorId": "u-1",
+            "displayName": "王同学",
+            "location": "unknown",
+            "activity": "unknown",
+            "personalLocation": "unknown",
+            "personalActivity": "unknown",
+            "movementState": "en_route",
+            "destinationLocation": "301实验室",
+            "tier": "unknown",
+            "confidence": "unknown",
+            "needsHomeSetup": False,
+            "updatedAt": now,
+        },
+        "physicalScene": None,
+        "virtualScene": None,
+        "pendingProposals": [],
+        "nearbyScenes": [],
+        "nearbyActors": [],
+    }
+    route_text = render_world_anchor(en_route_view, None, now)
+    assert "你正在前往「301实验室」的路上。" in route_text
+    assert "<world>" in route_text and "</world>" in route_text
+
+    empty_view = {
+        "enabled": True,
+        "nowMs": now,
+        "movementState": "present",
+        "self": {
+            "location": "unknown",
+            "activity": "unknown",
+            "personalLocation": "unknown",
+            "personalActivity": "unknown",
+            "tier": "unknown",
+            "needsHomeSetup": False,
+            "updatedAt": now,
+        },
+        "physicalScene": None,
+        "virtualScene": None,
+        "pendingProposals": [],
+        "nearbyScenes": [],
+        "nearbyActors": [],
+    }
+    assert render_world_anchor(empty_view, None, now) == ""
+
+
+async def test_step_a2_adapter_encounter_greet_candidate_direct_only(
+    tmp_path: Path,
+) -> None:
+    bot = _bot(
+        heartbeat={
+            "enabled": True,
+            "quiet_hours_start": "00:00",
+            "quiet_hours_end": "00:00",
+        }
+    )
+    _workspace, store, _bot_config = _workspace_store(tmp_path, bot)
+
+    class SinkActor:
+        def __init__(self) -> None:
+            self.store = store
+            self.events: list[Any] = []
+
+        def ingest_event(self, envelope: Any) -> tuple[int, bool]:
+            self.events.append(envelope)
+            return len(self.events), True
+
+    actor = SinkActor()
+    group_posts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/conversations":
+            return httpx.Response(
+                200,
+                json={
+                    "conversations": [
+                        {
+                            "id": "dm-u1",
+                            "type": "direct",
+                            "title": None,
+                            "members": [
+                                {
+                                    "type": "user",
+                                    "role": "owner",
+                                    "profile": {
+                                        "id": "u-1",
+                                        "displayName": "王同学",
+                                    },
+                                },
+                                {
+                                    "type": "bot",
+                                    "role": "member",
+                                    "profile": {
+                                        "id": "xiaohe",
+                                        "displayName": "小禾",
+                                    },
+                                },
+                            ],
+                        },
+                        {
+                            "id": "group-unrelated",
+                            "type": "group",
+                            "title": "无关大群",
+                            "members": [
+                                {
+                                    "type": "user",
+                                    "role": "owner",
+                                    "profile": {"id": "u-1"},
+                                }
+                            ],
+                        },
+                    ]
+                },
+            )
+        if request.url.path.startswith(
+            "/internal/conversations/group-unrelated/messages"
+        ):
+            group_posts.append(request.content.decode("utf-8"))
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            adapter = CatChatAdapter(
+                bot_config=bot,
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+                retry_attempts=0,
+                retry_base_delay=0.0,
+            )
+            adapter.world_clock = lambda: 1_800_000_000_000
+            adapter._world_view_cache = {"stale": True}
+            adapter.world_view = {"stale": True}
+            await adapter._handle_raw(
+                json.dumps(
+                    {
+                        "type": "world.encounter.greet_candidate",
+                        "placeId": "place:301实验室",
+                        "placeName": "301实验室",
+                        "triggerActor": {
+                            "actorType": "user",
+                            "actorId": "u-1",
+                            "displayName": "用户",
+                        },
+                        "nearbyNames": ["南枝", "程飒"],
+                        "userId": "u-1",
+                        "suggestedChannelType": "direct",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        assert adapter._world_view_cache is None
+        assert adapter.world_view is None
+        assert adapter.recent_world_notices
+        notice = adapter.recent_world_notices[-1]
+        assert "301实验室" in str(notice)
+        assert "用户" in str(notice)
+        audits = store.list_audit_logs(event_type="world_ws_event")
+        assert any(
+            item["detail"].get("event")
+            == "world.encounter.greet_candidate"
+            and item["detail"].get("place_id") == "place:301实验室"
+            for item in audits
+        )
+        assert group_posts == []
+        assert len(actor.events) == 1
+        envelope = actor.events[0]
+        assert envelope.channel_type == "catchat_direct"
+        assert envelope.channel_id == "dm-u1"
+        assert envelope.event_type == "world.encounter.greet"
+        assert envelope.is_mandatory_reply is False
+        assert envelope.was_mentioned is False
+        assert envelope.meta["world_encounter_greet"] is True
+        assert envelope.meta["trigger"] == "world.encounter.greet"
+        assert envelope.meta["place_name"] == "301实验室"
+        assert envelope.meta["nearby_names"] == ["南枝", "程飒"]
+        assert envelope.meta["user_id"] == "u-1"
+
+        # Quiet hours: notice/audit still happen, but no actor event/LLM.
+        actor.events.clear()
+        quiet_bot = _bot(
+            heartbeat={
+                "enabled": True,
+                "quiet_hours_start": "22:00",
+                "quiet_hours_end": "08:00",
+            }
+        )
+        quiet_time = int(
+            datetime(2026, 1, 1, 23, 30, tzinfo=TZ).timestamp() * 1000
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            quiet_adapter = CatChatAdapter(
+                bot_config=quiet_bot,
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+                retry_attempts=0,
+                retry_base_delay=0.0,
+            )
+            quiet_adapter.world_clock = lambda: quiet_time
+            await quiet_adapter._handle_raw(
+                json.dumps(
+                    {
+                        "type": "world.encounter.greet_candidate",
+                        "placeId": "place:301实验室",
+                        "placeName": "301实验室",
+                        "triggerActor": {
+                            "actorType": "user",
+                            "actorId": "u-1",
+                            "displayName": "用户",
+                        },
+                        "nearbyNames": ["南枝"],
+                        "userId": "u-1",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        assert actor.events == []
+        assert quiet_adapter.recent_world_notices
+        skipped = store.list_audit_logs(event_type="world_encounter_skipped")
+        assert any(
+            item["detail"].get("reason") == "quiet_hours"
+            for item in skipped
+        )
+
+        # Only an unrelated group exists: never fall back to the group.
+        actor.events.clear()
+
+        def group_only_handler(
+            request: httpx.Request,
+        ) -> httpx.Response:
+            if request.url.path == "/internal/conversations":
+                return httpx.Response(
+                    200,
+                    json={
+                        "conversations": [
+                            {
+                                "id": "group-unrelated",
+                                "type": "group",
+                                "title": "无关大群",
+                                "members": [
+                                    {
+                                        "type": "user",
+                                        "role": "owner",
+                                        "profile": {"id": "u-1"},
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                404, json={"error": {"code": "NOT_FOUND"}}
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(group_only_handler)
+        ) as client:
+            no_direct_adapter = CatChatAdapter(
+                bot_config=bot,
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+                retry_attempts=0,
+                retry_base_delay=0.0,
+            )
+            no_direct_adapter.world_clock = lambda: 1_800_000_000_000
+            await no_direct_adapter._handle_raw(
+                json.dumps(
+                    {
+                        "type": "world.encounter.greet_candidate",
+                        "placeName": "301实验室",
+                        "userId": "u-1",
+                        "triggerActor": {
+                            "actorType": "user",
+                            "actorId": "u-1",
+                            "displayName": "用户",
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        assert actor.events == []
+        assert group_posts == []
+        skipped = store.list_audit_logs(event_type="world_encounter_skipped")
+        assert any(
+            item["detail"].get("reason") == "no_direct_conversation"
+            for item in skipped
+        )
+    finally:
+        store.close()
+
+
+async def test_step_a2_actor_encounter_greet_default_no_and_private_reply(
+    tmp_path: Path,
+) -> None:
+    bot = _bot(
+        heartbeat={
+            "enabled": True,
+            "quiet_hours_start": "00:00",
+            "quiet_hours_end": "00:00",
+        }
+    )
+    workspace, store, _bot_config = _workspace_store(tmp_path, bot)
+    store.create_epoch("ZONE-A-FROZEN", "ZONE-B-SUMMARY", 0)
+    adapter = _FakeWorldAdapter()
+    llm = _MainLLM("嗨，好巧，在301实验室碰到你～")
+    try:
+        actor = BotActor(
+            bot_config=bot,
+            workspace=workspace,
+            store=store,
+            skill_manager=SkillManager(workspace, store=store),
+            llm_client=llm,
+            adapters={"catchat": adapter},
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+            runtime_config=SimpleNamespace(
+                timezone="Asia/Shanghai",
+                world_state_enabled=True,
+                world_fallback_enabled=False,
+            ),
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+        )
+        encounter_envelope = {
+            "channel_type": "catchat_direct",
+            "channel_id": "dm-u1",
+            "channel_label": "私聊「王同学」",
+            "external_msg_id": "world_encounter:lab:u-1:1",
+            "event_type": "world.encounter.greet",
+            "sender_type": "system",
+            "sender_id": "world",
+            "sender_name": "同地偶遇",
+            "text": "[同地偶遇] 你刚好在「301实验室」碰见了用户",
+            "was_mentioned": False,
+            "is_direct_addressed": False,
+            "is_mandatory_reply": False,
+            "meta": {
+                "world_encounter_greet": True,
+                "trigger": "world.encounter.greet",
+                "place_name": "301实验室",
+                "nearby_names": ["南枝", "程飒"],
+                "user_id": "u-1",
+                "event_type": "world.encounter.greet",
+                "is_mandatory_reply": False,
+            },
+        }
+        actor.ingest_event(encounter_envelope)
+        # Encounter opportunity is ephemeral: not stored as user history.
+        stored = [
+            event
+            for event in _step_a2_session_events(store)
+            if "[同地偶遇]" in str(event.get("content") or "")
+            or _step_a2_session_event_meta(event).get("world_encounter_greet")
+        ]
+        assert stored == []
+        await actor._process_pending_batches()
+        assert len(llm.calls) == 1
+        prompt_text = json.dumps(
+            llm.calls[0]["messages"], ensure_ascii=False
+        )
+        assert "[同地偶遇]" in prompt_text
+        assert "301实验室" in prompt_text
+        assert "碰见" in prompt_text
+        assert "stay_silent" in prompt_text
+        assert "私聊" in prompt_text
+        assert "was_mentioned=false" in prompt_text
+        # Never fake user input: no user/system encounter event in history.
+        assert all(
+            "[同地偶遇]" not in str(event.get("content") or "")
+            for event in _step_a2_session_events(store)
+        )
+        # Natural reply goes only to the direct conversation channel.
+        assert adapter.sent
+        assert adapter.sent[-1]["channel_id"] == "dm-u1"
+        assert "301实验室" in adapter.sent[-1]["text"]
+
+        # 10-minute cooldown: a recent direct chat with the user -> 0 LLM.
+        llm.calls.clear()
+        adapter.sent.clear()
+        recent_ts = int(time.time() * 1000)
+        recent_seq, _ = store.append_event(
+            channel_type="catchat_direct",
+            channel_id="dm-u1",
+            channel_label="私聊「王同学」",
+            role="user",
+            sender_type="user",
+            sender_id="u-1",
+            sender_name="王同学",
+            content="刚刚才聊过",
+            ts=recent_ts,
+        )
+        store.advance_watermark(recent_seq)
+        actor.ingest_event(
+            {**encounter_envelope, "external_msg_id": "enc-2"}
+        )
+        await actor._process_pending_batches()
+        assert llm.calls == []
+        assert adapter.sent == []
+        audits = store.list_audit_logs(event_type="world_encounter")
+        assert any(
+            item["detail"].get("reason") == "recent_chat"
+            for item in audits
+        )
+
+        # Quiet hours -> 0 LLM even without recent messages.
+        llm.calls.clear()
+        adapter.sent.clear()
+        now_local = datetime.now(TZ)
+        from datetime import timedelta
+
+        q_start = (now_local - timedelta(minutes=2)).strftime("%H:%M")
+        q_end = (now_local + timedelta(minutes=2)).strftime("%H:%M")
+        quiet_bot = _bot(
+            heartbeat={
+                "enabled": True,
+                "quiet_hours_start": q_start,
+                "quiet_hours_end": q_end,
+            }
+        )
+        quiet_store_workspace, quiet_store, _ = _workspace_store(
+            tmp_path / "quiet", quiet_bot
+        )
+        quiet_store.create_epoch("ZONE-A", "ZONE-B", 0)
+        quiet_adapter = _FakeWorldAdapter()
+        quiet_llm = _MainLLM("不该发出")
+        quiet_actor = BotActor(
+            bot_config=quiet_bot,
+            workspace=quiet_store_workspace,
+            store=quiet_store,
+            skill_manager=SkillManager(
+                quiet_store_workspace, store=quiet_store
+            ),
+            llm_client=quiet_llm,
+            adapters={"catchat": quiet_adapter},
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+            runtime_config=SimpleNamespace(
+                timezone="Asia/Shanghai",
+                world_state_enabled=True,
+                world_fallback_enabled=False,
+            ),
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+        )
+        quiet_actor.ingest_event({**encounter_envelope, "external_msg_id": "enc-3"})
+        await quiet_actor._process_pending_batches()
+        assert quiet_llm.calls == []
+        assert quiet_adapter.sent == []
+        quiet_audits = quiet_store.list_audit_logs(
+            event_type="world_encounter"
+        )
+        assert any(
+            item["detail"].get("reason") == "quiet_hours"
+            for item in quiet_audits
+        )
+        quiet_store.close()
+        await actor.stop()
+    finally:
+        store.close()

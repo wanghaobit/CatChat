@@ -90,6 +90,7 @@ def _seed_world_home(tmp_path: Path) -> dict[str, Any]:
             activity="读书",
             tier="stable",
             ttl_minutes=240,
+            visibility="private",
             home_location="程飒的书房",
             home_activity="读书",
             timezone="Asia/Shanghai",
@@ -260,7 +261,15 @@ def test_world_cli_inspect_json_table_and_bot_filters(
     )
     assert code == 0
     snapshot = json.loads("\n".join(json_lines))
-    for key in ("enabled", "nowMs", "scenes", "actors", "proposals", "recentTransitions"):
+    for key in (
+        "enabled",
+        "nowMs",
+        "scenes",
+        "places",
+        "actors",
+        "proposals",
+        "recentTransitions",
+    ):
         assert key in snapshot
     assert snapshot["scenes"]
     assert any(
@@ -276,7 +285,19 @@ def test_world_cli_inspect_json_table_and_bot_filters(
     assert any(
         actor["actorId"] == bot_a["id"]
         and actor["homeLocation"] == "城南老小区单间"
+        and actor.get("movementState") == "present"
+        and actor.get("placeId")
         for actor in snapshot["actors"]
+    )
+    assert any(
+        place.get("displayName") == "城西火锅店"
+        and place.get("visibility") == "open"
+        for place in snapshot["places"]
+    )
+    assert any(
+        place.get("displayName") == "程飒的书房"
+        and place.get("visibility") == "private"
+        for place in snapshot["places"]
     )
     assert any(
         proposal["status"] == "proposed"
@@ -299,9 +320,17 @@ def test_world_cli_inspect_json_table_and_bot_filters(
         "活跃场景",
         "城西火锅店",
         "吃火锅",
+        "自动沉淀地点",
+        "world_places",
+        "可见性 (visibility): open",
+        "程飒的书房",
+        "可见性 (visibility): private",
         "成员当前态",
         "城南老小区单间",
         "夜间网吧",
+        "地点 (placeId):",
+        "移动状态 (movementState): present",
+        "目的地 (destinationLocation):",
         "未决与近期提案",
         "线上语音房",
         "最近状态变迁",
@@ -373,6 +402,10 @@ def test_world_cli_inspect_json_table_and_bot_filters(
     assert "城市公园" not in json.dumps(
         filtered["scenes"], ensure_ascii=False
     )
+    assert [place["displayName"] for place in filtered["places"]] == [
+        "城西火锅店"
+    ]
+    assert filtered["places"][0]["visibility"] == "open"
 
     # Unknown bot -> non-zero + clear hint.
     lines = []
@@ -437,6 +470,13 @@ def test_world_cli_launcher_help_language_and_explicit_home(
         assert "catchat world inspect" in cli_t(lang, "world.help")
         assert cli_t(lang, "world.sections.scenes") != "world.sections.scenes"
         for key in (
+            "world.sections.places",
+            "world.empty_places",
+            "world.labels.place",
+            "world.labels.visibility",
+            "world.labels.owner",
+            "world.labels.movement_state",
+            "world.labels.destination_location",
             "world.labels.physical_scene",
             "world.labels.virtual_scene",
             "world.labels.transient",
@@ -449,11 +489,29 @@ def test_world_cli_launcher_help_language_and_explicit_home(
     for lang, expected in (
         (
             "zh-TW",
-            ("線下場景 (physicalSceneId)", "線上場景 (virtualSceneId)", "臨時位置 (transientLocation)"),
+            (
+                "線下場景 (physicalSceneId)",
+                "線上場景 (virtualSceneId)",
+                "臨時位置 (transientLocation)",
+                "自動沉澱地點",
+                "可見性 (visibility): open",
+                "地點 (placeId):",
+                "移動狀態 (movementState): present",
+                "目的地 (destinationLocation):",
+            ),
         ),
         (
             "en",
-            ("Offline scene (physicalSceneId)", "Online scene (virtualSceneId)", "Transient location (transientLocation)"),
+            (
+                "Offline scene (physicalSceneId)",
+                "Online scene (virtualSceneId)",
+                "Transient location (transientLocation)",
+                "Auto-grown places",
+                "Visibility (visibility): open",
+                "Place (placeId):",
+                "Movement state (movementState): present",
+                "Destination (destinationLocation):",
+            ),
         ),
     ):
         lines: list[str] = []

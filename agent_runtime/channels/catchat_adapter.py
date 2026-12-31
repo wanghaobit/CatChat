@@ -11,6 +11,7 @@ import mimetypes
 import time
 import uuid
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
@@ -18,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..config import BotConfig, RuntimeConfig
+from ..timezone_utils import is_in_quiet_hours, resolve_timezone
 from ..tools.filesystem import FilesystemTools, resolve_workspace_file
 from .base import (
     CHANNEL_DIRECT,
@@ -43,6 +45,10 @@ _WORLD_FIELD_ALIASES: dict[str, str] = {
     "ttl_minutes": "ttlMinutes",
     "leave_scene": "leaveScene",
     "leave_mode": "leaveMode",
+    "scene_action": "sceneAction",
+    "movement_state": "movementState",
+    "presence_action": "presenceAction",
+    "destination": "destination",
     "home_location": "homeLocation",
     "home_activity": "homeActivity",
     "routine_slots": "routineSlots",
@@ -147,6 +153,23 @@ def _strip_notice_prefix(text: str) -> str:
 def _world_event_notice(
     event_type: str, frame: Mapping[str, Any]
 ) -> str:
+    if event_type == "world.encounter.greet_candidate":
+        place_name = str(
+            frame.get("placeName")
+            or frame.get("place_name")
+            or frame.get("location")
+            or "附近"
+        ).strip()
+        trigger = frame.get("triggerActor")
+        trigger_data = trigger if isinstance(trigger, Mapping) else {}
+        trigger_name = str(
+            trigger_data.get("displayName")
+            or trigger_data.get("display_name")
+            or trigger_data.get("name")
+            or frame.get("triggerName")
+            or "用户"
+        ).strip()
+        return f"你在「{place_name}」碰见了{trigger_name}"
     if event_type == "world.scene.updated":
         proposal = frame.get("proposal")
         proposal_data = proposal if isinstance(proposal, Mapping) else {}
@@ -764,6 +787,7 @@ class CatChatAdapter(ChannelAdapter):
                 "world.proposal.received",
                 "world.scene.updated",
                 "world.proposal.resolved",
+                "world.encounter.greet_candidate",
             }:
                 await self._handle_world_event(frame)
         except Exception as exc:  # noqa: BLE001 - malformed frame must not kill ws
@@ -1077,6 +1101,7 @@ class CatChatAdapter(ChannelAdapter):
             "world.proposal.received",
             "world.scene.updated",
             "world.proposal.resolved",
+            "world.encounter.greet_candidate",
         }:
             return
         # Any world mutation invalidates the lightweight in-memory view cache.
@@ -1128,12 +1153,296 @@ class CatChatAdapter(ChannelAdapter):
                 "scene_id": scene_id or None,
                 "status": status or None,
                 "reason": frame.get("reason"),
+                "place_id": frame.get("placeId") or frame.get("place_id"),
+                "user_id": frame.get("userId") or frame.get("user_id"),
                 "notice_ts": notice.ts,
                 "notice_expires_at": notice.expires_at,
             },
             channel_type=channel_type,
             channel_id=conv_id,
         )
+        if event_type == "world.encounter.greet_candidate":
+            await self._handle_world_encounter_greet_candidate(frame)
+
+    def _world_encounter_quiet_now(self) -> tuple[bool, int]:
+        now_ms = self._world_notice_now_ms()
+        heartbeat = getattr(self.bot_config, "heartbeat", None)
+        if heartbeat is None:
+            return False, now_ms
+        start = str(
+            getattr(heartbeat, "quiet_hours_start", "23:30") or "23:30"
+        )
+        end = str(
+            getattr(heartbeat, "quiet_hours_end", "08:00") or "08:00"
+        )
+        if start == end:
+            return False, now_ms
+        tz_name = str(
+            getattr(self.bot_config, "timezone", "")
+            or getattr(self.runtime_config, "timezone", "")
+            or ""
+        ).strip()
+        try:
+            local_dt = datetime.fromtimestamp(
+                now_ms / 1000.0, tz=resolve_timezone(tz_name or None)
+            )
+        except (OverflowError, OSError, TypeError, ValueError):
+            return False, now_ms
+        return is_in_quiet_hours(local_dt, start, end), now_ms
+
+    @staticmethod
+    def _conversation_member_identity(
+        member: Mapping[str, Any],
+    ) -> tuple[str, str]:
+        profile = member.get("profile")
+        profile_data = profile if isinstance(profile, Mapping) else {}
+        member_type = str(
+            member.get("type")
+            or member.get("actorType")
+            or member.get("actor_type")
+            or profile_data.get("type")
+            or profile_data.get("actorType")
+            or ""
+        ).strip().lower()
+        member_id = str(
+            member.get("actorId")
+            or member.get("actor_id")
+            or member.get("id")
+            or (member.get("userId") if member_type == "user" else "")
+            or profile_data.get("id")
+            or profile_data.get("actorId")
+            or profile_data.get("userId")
+            or ""
+        ).strip()
+        return member_type, member_id
+
+    def _register_direct_conversation(
+        self, conv: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        conv_id = str(conv.get("id") or conv.get("conversationId") or "").strip()
+        if not conv_id:
+            return None
+        conv_type = str(conv.get("type") or "direct").strip().lower()
+        if conv_type not in {"direct", "dm", CHANNEL_DIRECT}:
+            return None
+        members = conv.get("members")
+        member_list = (
+            [dict(item) for item in members if isinstance(item, Mapping)]
+            if isinstance(members, list)
+            else []
+        )
+        channel_type = CHANNEL_DIRECT
+        label = self._conversation_label(
+            conv, channel_type, self.server_bot_id
+        )
+        self._conversation_types[conv_id] = channel_type
+        self._conversation_labels[conv_id] = label
+        if member_list:
+            self._conversation_members[conv_id] = member_list
+        return {
+            "id": conv_id,
+            "type": channel_type,
+            "label": label,
+            "members": member_list,
+        }
+
+    async def _resolve_direct_conversation_for_user(
+        self, user_id: str
+    ) -> dict[str, Any] | None:
+        target = str(user_id or "").strip()
+        if not target:
+            return None
+        conversations = await self.get_conversations()
+        candidates: list[dict[str, Any]] = list(conversations)
+        # Also inspect cached direct metadata from prior message/event frames.
+        for conv_id, members in self._conversation_members.items():
+            if conv_id in {str(c.get("id") or "") for c in candidates}:
+                continue
+            if self._conversation_types.get(conv_id) != CHANNEL_DIRECT:
+                continue
+            candidates.append(
+                {
+                    "id": conv_id,
+                    "type": "direct",
+                    "members": members,
+                }
+            )
+        for conv in candidates:
+            if not isinstance(conv, Mapping):
+                continue
+            resolved = self._register_direct_conversation(conv)
+            if resolved is None:
+                continue
+            members = resolved.get("members") or []
+            for member in members:
+                if not isinstance(member, Mapping):
+                    continue
+                member_type, member_id = self._conversation_member_identity(
+                    member
+                )
+                if member_type == "user" and member_id == target:
+                    return resolved
+        # Best effort: try to open a direct conversation through the public
+        # API. If the gateway does not permit it, silently skip rather than
+        # falling back to an unrelated group channel.
+        try:
+            data = await self._request(
+                "POST",
+                "/api/conversations",
+                json_body={"type": "direct", "userIds": [target]},
+                retries=0,
+            )
+        except Exception:  # noqa: BLE001 - direct channel is optional
+            return None
+        conversation = (
+            data.get("conversation")
+            if isinstance(data, Mapping)
+            else None
+        )
+        if not isinstance(conversation, Mapping):
+            return None
+        resolved = self._register_direct_conversation(conversation)
+        if resolved is None:
+            return None
+        for member in resolved.get("members") or []:
+            if not isinstance(member, Mapping):
+                continue
+            member_type, member_id = self._conversation_member_identity(
+                member
+            )
+            if member_type == "user" and member_id == target:
+                return resolved
+        return None
+
+    async def _handle_world_encounter_greet_candidate(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        trigger_raw = frame.get("triggerActor")
+        trigger_actor = (
+            dict(trigger_raw) if isinstance(trigger_raw, Mapping) else {}
+        )
+        if isinstance(trigger_raw, str) and trigger_raw.strip():
+            trigger_actor.setdefault("displayName", trigger_raw.strip())
+        trigger_type = str(
+            trigger_actor.get("actorType")
+            or trigger_actor.get("actor_type")
+            or trigger_actor.get("type")
+            or ""
+        ).strip().lower()
+        trigger_id = str(
+            trigger_actor.get("actorId")
+            or trigger_actor.get("actor_id")
+            or trigger_actor.get("id")
+            or ""
+        ).strip()
+        trigger_name = str(
+            trigger_actor.get("displayName")
+            or trigger_actor.get("display_name")
+            or trigger_actor.get("name")
+            or frame.get("triggerName")
+            or frame.get("actorName")
+            or "用户"
+        ).strip() or "用户"
+        user_id = str(
+            frame.get("userId")
+            or frame.get("user_id")
+            or (trigger_id if trigger_type == "user" else "")
+            or ""
+        ).strip()
+        place_name = str(
+            frame.get("placeName")
+            or frame.get("place_name")
+            or frame.get("location")
+            or "附近"
+        ).strip() or "附近"
+        place_id = str(
+            frame.get("placeId") or frame.get("place_id") or ""
+        ).strip()
+        raw_nearby = frame.get("nearbyNames")
+        if raw_nearby is None:
+            raw_nearby = frame.get("nearby_names")
+        if isinstance(raw_nearby, str) and raw_nearby.strip():
+            nearby_names = [
+                part.strip()
+                for part in raw_nearby.replace("，", "、")
+                .replace(",", "、")
+                .split("、")
+                if part.strip()
+            ]
+        elif isinstance(raw_nearby, (list, tuple)):
+            nearby_names = [
+                str(item) for item in raw_nearby if str(item or "").strip()
+            ]
+        else:
+            nearby_names = []
+        if not user_id:
+            self._audit(
+                "world_encounter_skipped",
+                {"reason": "missing_user_id", "place_name": place_name},
+            )
+            return
+        direct = await self._resolve_direct_conversation_for_user(user_id)
+        if direct is None:
+            self._audit(
+                "world_encounter_skipped",
+                {
+                    "reason": "no_direct_conversation",
+                    "place_name": place_name,
+                    "user_id": user_id,
+                },
+            )
+            return
+        channel_id = str(direct.get("id") or "")
+        channel_type = str(direct.get("type") or CHANNEL_DIRECT)
+        channel_label = str(
+            direct.get("label") or f"私聊「{trigger_name}」"
+        )
+        quiet, now_ms = self._world_encounter_quiet_now()
+        if quiet:
+            self._audit(
+                "world_encounter_skipped",
+                {
+                    "reason": "quiet_hours",
+                    "place_name": place_name,
+                    "user_id": user_id,
+                },
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=channel_id,
+            channel_label=channel_label,
+            external_msg_id=(
+                f"world_encounter:{place_id or place_name}:{user_id}:{now_ms}"
+            ),
+            event_type="world.encounter.greet",
+            sender_type="system",
+            sender_id="world",
+            sender_name="同地偶遇",
+            text=f"[同地偶遇] 你刚好在「{place_name}」碰见了{trigger_name}",
+            was_mentioned=False,
+            is_direct_addressed=False,
+            is_mandatory_reply=False,
+            meta={
+                "world_encounter_greet": True,
+                "trigger": "world.encounter.greet",
+                "place_name": place_name,
+                "placeName": place_name,
+                "nearby_names": nearby_names,
+                "nearbyNames": nearby_names,
+                "place_id": place_id or None,
+                "placeId": place_id or None,
+                "user_id": user_id,
+                "userId": user_id,
+                "trigger_actor": trigger_actor,
+                "triggerActor": trigger_actor,
+                "event_type": "world.encounter.greet",
+                "is_mandatory_reply": False,
+            },
+        )
+        await self._emit(envelope)
 
     async def _handle_world_proposal_received(
         self, frame: Mapping[str, Any]
@@ -2138,11 +2447,23 @@ class CatChatAdapter(ChannelAdapter):
         payload: Any = None,
         *,
         leave_mode: str | None = None,
+        scene_action: str | None = None,
+        visibility: str | None = None,
+        movement_state: str | None = None,
+        destination: str | None = None,
         **kwargs: Any,
     ) -> Any:
         fields = _camelize_world_fields(payload, kwargs)
         if leave_mode is not None:
             fields["leaveMode"] = str(leave_mode)
+        if scene_action is not None:
+            fields["sceneAction"] = str(scene_action)
+        if visibility is not None:
+            fields["visibility"] = str(visibility)
+        if movement_state is not None:
+            fields["movementState"] = str(movement_state)
+        if destination is not None:
+            fields["destination"] = str(destination)
         if isinstance(payload, str) and "location" not in fields:
             fields["location"] = payload
         elif isinstance(payload, Mapping) and "location" in payload:
@@ -2215,7 +2536,13 @@ class CatChatAdapter(ChannelAdapter):
         return result
 
     async def note_user_presence(
-        self, payload: Any = None, activity: Any = None, **kwargs: Any
+        self,
+        payload: Any = None,
+        activity: Any = None,
+        *,
+        presence_action: str | None = None,
+        destination: str | None = None,
+        **kwargs: Any,
     ) -> Any:
         fields: dict[str, Any] = {}
         if isinstance(payload, Mapping):
@@ -2227,6 +2554,10 @@ class CatChatAdapter(ChannelAdapter):
         elif payload is not None:
             fields["payload"] = payload
         fields.update(kwargs)
+        if presence_action is not None:
+            fields["presenceAction"] = str(presence_action)
+        if destination is not None:
+            fields["destination"] = str(destination)
         body = _camelize_world_fields(fields)
         result = await self._world_request(
             "POST", "/internal/world/user-note", json_body=body

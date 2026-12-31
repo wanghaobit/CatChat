@@ -532,6 +532,45 @@ def _meaningful_text(value: Any) -> str:
     return text
 
 
+def _is_world_encounter_event_record(event: Any) -> bool:
+    if event is None:
+        return False
+    meta: Mapping[str, Any] = {}
+    if isinstance(event, Mapping):
+        raw_meta = event.get("meta")
+        if raw_meta is None:
+            raw_meta = event.get("meta_json")
+    else:
+        raw_meta = getattr(event, "meta", None)
+        if raw_meta is None:
+            raw_meta = getattr(event, "meta_json", None)
+    if isinstance(raw_meta, Mapping):
+        meta = dict(raw_meta)
+    elif isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, Mapping):
+                meta = dict(parsed)
+        except (TypeError, ValueError):
+            meta = {}
+    if (
+        meta.get("world_encounter_greet")
+        or meta.get("trigger") == "world.encounter.greet"
+        or meta.get("event_type") == "world.encounter.greet"
+    ):
+        return True
+    if isinstance(event, Mapping):
+        event_type = str(
+            event.get("event_type")
+            or event.get("event")
+            or event.get("type")
+            or ""
+        )
+    else:
+        event_type = str(getattr(event, "event_type", "") or "")
+    return event_type == "world.encounter.greet"
+
+
 def _scene_companion_names(
     scene: Mapping[str, Any], self_view: Mapping[str, Any] | None = None
 ) -> list[str]:
@@ -755,6 +794,40 @@ def render_world_anchor(
     transient_active = tier == "transient" or bool(
         _mapping_get(self_view, "transientActive", "transient_active")
     )
+    movement_state = str(
+        _mapping_get(world_view, "movementState", "movement_state")
+        or _mapping_get(self_view, "movementState", "movement_state")
+        or ""
+    ).strip().lower()
+    en_route = movement_state == "en_route"
+    destination_location = _meaningful_text(
+        _mapping_get(
+            world_view,
+            "destinationLocation",
+            "destination_location",
+        )
+        or _mapping_get(
+            self_view,
+            "destinationLocation",
+            "destination_location",
+        )
+    )
+    raw_nearby_scenes = _mapping_get(
+        world_view, "nearbyScenes", "nearby_scenes"
+    )
+    nearby_scenes = (
+        [item for item in raw_nearby_scenes if isinstance(item, Mapping)]
+        if isinstance(raw_nearby_scenes, list)
+        else []
+    )
+    raw_nearby_actors = _mapping_get(
+        world_view, "nearbyActors", "nearby_actors"
+    )
+    nearby_actors = (
+        [item for item in raw_nearby_actors if isinstance(item, Mapping)]
+        if isinstance(raw_nearby_actors, list)
+        else []
+    )
     needs_home = bool(
         _mapping_get(self_view, "needsHomeSetup", "needs_home_setup")
     )
@@ -811,6 +884,10 @@ def render_world_anchor(
             )
             if virtual_text:
                 scene_sentences.append(f"{virtual_text}。")
+    elif en_route and destination_location:
+        scene_sentences.append(
+            f"你正在前往「{destination_location}」的路上。"
+        )
     else:
         physical_text = (
             _physical_scene_phrase(physical_scene, self_view)
@@ -858,6 +935,108 @@ def render_world_anchor(
                 scene_sentences.append(
                     f"你正在{personal_activity}。"
                 )
+
+    # Nearby co-presence: scenes first, then independent nearby actors not
+    # already covered by those scenes.
+    nearby_lines: list[str] = []
+    scene_member_ids: set[str] = set()
+    scene_member_names: set[str] = set()
+    nearby_scene_ids: set[str] = set()
+    self_actor_id = _meaningful_text(
+        _mapping_get(self_view, "actorId", "actor_id")
+    )
+    for nearby_scene in nearby_scenes:
+        scene_id = _meaningful_text(
+            _mapping_get(nearby_scene, "id", "sceneId", "scene_id")
+        )
+        if scene_id:
+            nearby_scene_ids.add(scene_id)
+        scene_activity = _meaningful_text(
+            _mapping_get(nearby_scene, "activity")
+        )
+        raw_members = _mapping_get(nearby_scene, "members")
+        member_names: list[str] = []
+        if isinstance(raw_members, list):
+            for member in raw_members:
+                if isinstance(member, Mapping):
+                    member_id = _meaningful_text(
+                        _mapping_get(
+                            member,
+                            "actorId",
+                            "actor_id",
+                            "id",
+                        )
+                    )
+                    member_name = _meaningful_text(
+                        _mapping_get(
+                            member,
+                            "displayName",
+                            "display_name",
+                            "name",
+                        )
+                    ) or member_id
+                    if member_id:
+                        scene_member_ids.add(member_id)
+                    if member_name:
+                        scene_member_names.add(member_name)
+                        if member_name not in member_names:
+                            member_names.append(member_name)
+                else:
+                    member_name = _meaningful_text(member)
+                    if member_name:
+                        scene_member_names.add(member_name)
+                        if member_name not in member_names:
+                            member_names.append(member_name)
+        if not member_names:
+            member_names = ["有人"]
+        member_names = sorted(dict.fromkeys(member_names))
+        names_text = "、".join(member_names)
+        if scene_activity:
+            nearby_lines.append(
+                f"附近看到 {names_text} 正在这里「{scene_activity}」。"
+            )
+        else:
+            nearby_lines.append(f"附近看到 {names_text} 正在这里。")
+
+    independent_actor_items: list[str] = []
+    for actor in nearby_actors:
+        actor_id = _meaningful_text(
+            _mapping_get(actor, "actorId", "actor_id", "id")
+        )
+        actor_name = _meaningful_text(
+            _mapping_get(actor, "displayName", "display_name", "name")
+        ) or actor_id
+        if self_actor_id and actor_id == self_actor_id:
+            continue
+        if actor_id and actor_id in scene_member_ids:
+            continue
+        actor_scene_id = _meaningful_text(
+            _mapping_get(actor, "sceneId", "scene_id")
+        )
+        if actor_scene_id and actor_scene_id in nearby_scene_ids:
+            continue
+        if actor_name and actor_name in scene_member_names and not actor_id:
+            continue
+        actor_activity = _meaningful_text(
+            _mapping_get(actor, "activity")
+        )
+        if not actor_name:
+            actor_type = str(
+                _mapping_get(actor, "actorType", "actor_type") or ""
+            ).strip().lower()
+            actor_name = "用户" if actor_type == "user" else "有人"
+        item = (
+            f"{actor_name}（{actor_activity}）"
+            if actor_activity
+            else actor_name
+        )
+        if item not in independent_actor_items:
+            independent_actor_items.append(item)
+    if independent_actor_items:
+        nearby_lines.append(
+            f"附近还有 {'、'.join(independent_actor_items)} 也在这里。"
+        )
+    scene_sentences.extend(nearby_lines)
 
     note = _meaningful_text(
         _mapping_get(
@@ -1123,6 +1302,8 @@ class PromptBuilder:
                     pass
         open_tool_call_ids: set[str] = set()
         for event in history_events:
+            if _is_world_encounter_event_record(event):
+                continue
             seq = _field(event, "seq")
             if seq is not None:
                 try:
@@ -1164,7 +1345,14 @@ class PromptBuilder:
             rendered_deltas = _render_pending_deltas(deltas)
             if rendered_deltas:
                 zone_c_sections.append(rendered_deltas)
-        rendered_batch = _render_batch(batch_events, timezone=timezone)
+        visible_batch_events = [
+            event
+            for event in batch_events
+            if not _is_world_encounter_event_record(event)
+        ]
+        rendered_batch = _render_batch(
+            visible_batch_events, timezone=timezone
+        )
         if rendered_batch:
             zone_c_sections.append(rendered_batch)
         rendered_jobs = _render_running_jobs(running_jobs)
@@ -1224,6 +1412,8 @@ class PromptBuilder:
         if attachment_source is None:
             attachment_source = []
             for event in batch_events:
+                if _is_world_encounter_event_record(event):
+                    continue
                 attachment_source.extend(_attachments_of(event))
         for item in _iter_attachment_items(attachment_source):
             url = _attachment_to_url(item)

@@ -565,6 +565,30 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                         "可选：离场范围 physical（线下）/ virtual（线上）/ all"
                     ),
                 },
+                "scene_action": {
+                    "type": "string",
+                    "enum": ["leave", "end_activity"],
+                    "description": (
+                        "可选：leave 仅离开当前场景 / end_activity "
+                        "结束当前共享物理活动但大家仍留在原地互见"
+                    ),
+                },
+                "visibility": {
+                    "type": "string",
+                    "enum": ["open", "private"],
+                    "description": "可选：显式标明当前地点开放共享 open / 私密空间 private",
+                },
+                "movement_state": {
+                    "type": "string",
+                    "enum": ["present", "en_route"],
+                    "description": (
+                        "可选：present 到场 / en_route 在前往目的地的路上"
+                        "（不会提前触发目的地偶遇）"
+                    ),
+                },
+                "destination": _str_prop(
+                    "可选：en_route 时的目的地地点名"
+                ),
                 "home_location": _str_prop("可选：常驻位置"),
                 "home_activity": _str_prop("可选：常驻默认动作"),
                 "routine_slots": {
@@ -589,10 +613,11 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "propose_activity": (
         (
             "向一位或多位伙伴或用户发起实时线下同处或线上同玩邀请。"
-            "Default-No：仅用于此刻即将发生/正在出发的实时活动；"
-            "明天、周末等远期约定请改用 create_reminder 设置提醒，"
-            "不要写进世界状态。targets 支持好友昵称、accountId、UUID、"
-            "“用户”/“我”。"
+            "Default-No：仅用于此刻正在发生或即将出发的实时活动；"
+            "普通“改天/周末一起玩”的模糊意向留在聊天记忆即可，"
+            "不要动不动创建 create_reminder 刷屏；仅当有明确具体时间"
+            "（如“明天上午九点”）或用户明确要求提醒时才使用 create_reminder。"
+            "targets 支持好友昵称、accountId、UUID、“用户”/“我”。"
         ),
         _schema_object(
             {
@@ -621,16 +646,21 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "respond_proposal": (
         (
-            "同意或婉拒一份待回应邀约，或在用户口头答应/拒绝后替用户落锤确认。"
-            "Default-No：只在你或用户真实回应邀约时调用。"
+            "回应一份提案：同意 accept、婉拒 decline、发起人取消未成行提案 "
+            "cancel、接受者撤回已答应/已成行意愿 withdraw，或在用户口头"
+            "答应/拒绝后替用户落锤确认。Default-No：只在你或用户真实回应"
+            "邀约时调用。"
         ),
         _schema_object(
             {
                 "proposal_id": _str_prop("提案 ID"),
                 "decision": {
                     "type": "string",
-                    "enum": ["accept", "decline"],
-                    "description": "accept 同意 / decline 婉拒",
+                    "enum": ["accept", "decline", "cancel", "withdraw"],
+                    "description": (
+                        "accept 同意 / decline 婉拒 / cancel 发起人取消 / "
+                        "withdraw 撤回接受（已入场景则仅本人离场）"
+                    ),
                 },
                 "note": _str_prop("可选：自愿附言，拒绝时只传这句"),
                 "on_behalf_of_user": _bool_prop(
@@ -642,17 +672,30 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     ),
     "note_user_presence": (
         (
-            "记录用户亲口透露的当前近况（短时效推断）。"
-            "Default-No：只有用户明说自己正在哪/在干嘛时调用，"
-            "不要猜测或替用户编造。"
+            "记录用户亲口透露的当前近况（短时效推断），或更新用户是到场、"
+            "出发在路上还是离开。Default-No：只有用户明说自己正在哪/在干嘛/"
+            "正要去哪时调用，不要猜测或替用户编造。出发（depart）只记为在路上，"
+            "不会提前触发目的地偶遇；到达（present）才触发同地遇见。"
         ),
         _schema_object(
             {
-                "location": _str_prop("用户当前所在地点"),
-                "activity": _str_prop("用户当前动作"),
+                "location": _str_prop("用户当前所在地点（present 时）"),
+                "activity": _str_prop("用户当前动作（present 时）"),
                 "ttl_minutes": _int_prop("可选：有效分钟数，默认 120"),
+                "presence_action": {
+                    "type": "string",
+                    "enum": ["present", "depart", "leave"],
+                    "default": "present",
+                    "description": (
+                        "present 到达在场（默认）/ depart 出发在路上"
+                        "（不提前触发目的地偶遇）/ leave 离开并清空位置"
+                    ),
+                },
+                "destination": _str_prop(
+                    "可选：depart 时的目的地地点名"
+                ),
             },
-            ["location", "activity"],
+            [],
         ),
     ),
 }
@@ -1312,6 +1355,14 @@ class ToolRegistry:
             ttl_minutes=args.get("ttl_minutes"),
             leave_scene=args.get("leave_scene", args.get("leaveScene")),
             leave_mode=args.get("leave_mode", args.get("leaveMode")),
+            scene_action=args.get(
+                "scene_action", args.get("sceneAction")
+            ),
+            visibility=args.get("visibility"),
+            movement_state=args.get(
+                "movement_state", args.get("movementState")
+            ),
+            destination=args.get("destination"),
             home_location=args.get("home_location"),
             home_activity=args.get("home_activity"),
             routine_slots=args.get("routine_slots"),
@@ -1346,10 +1397,18 @@ class ToolRegistry:
     async def _tool_note_user_presence(
         self, args: dict[str, Any], ctx: TurnContext
     ) -> Any:
+        raw_presence_action = args.get("presenceAction")
+        if raw_presence_action is None or not str(
+            raw_presence_action
+        ).strip():
+            raw_presence_action = args.get("presence_action")
+        presence_action = str(raw_presence_action or "present")
         return await self._world_tools().note_user_presence(
             location=args.get("location", ""),
             activity=args.get("activity", ""),
             ttl_minutes=args.get("ttl_minutes"),
+            presence_action=presence_action,
+            destination=args.get("destination"),
             ctx=ctx,
         )
 

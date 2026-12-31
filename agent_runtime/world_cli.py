@@ -140,6 +140,29 @@ def _bot_related_scenes(
     ]
 
 
+def _bot_related_place_ids(
+    actor: Mapping[str, Any] | None,
+    scenes: Sequence[Mapping[str, Any]],
+) -> set[str]:
+    ids: set[str] = set()
+    if isinstance(actor, Mapping):
+        for key in (
+            "placeId",
+            "place_id",
+            "destinationPlaceId",
+            "destination_place_id",
+        ):
+            value = actor.get(key)
+            if value is not None and str(value).strip():
+                ids.add(str(value).strip())
+    for scene in scenes:
+        for key in ("placeId", "place_id"):
+            value = scene.get(key)
+            if value is not None and str(value).strip():
+                ids.add(str(value).strip())
+    return ids
+
+
 def _filter_snapshot_for_bot(
     snapshot: Mapping[str, Any], bot_id: str, bot_row: Mapping[str, Any] | None
 ) -> dict[str, Any]:
@@ -165,9 +188,23 @@ def _filter_snapshot_for_bot(
         for scene in (snapshot.get("scenes") or [])
         if isinstance(scene, Mapping)
     ]
-    filtered["scenes"] = _bot_related_scenes(
+    related_scenes = _bot_related_scenes(
         scenes, selected_actor, bot_id
     )
+    filtered["scenes"] = related_scenes
+    places = [
+        place
+        for place in (snapshot.get("places") or [])
+        if isinstance(place, Mapping)
+    ]
+    related_place_ids = _bot_related_place_ids(
+        selected_actor, related_scenes
+    )
+    filtered["places"] = [
+        place
+        for place in places
+        if str(place.get("id") or "") in related_place_ids
+    ]
     return filtered
 
 
@@ -268,6 +305,55 @@ def _print_table(
         )
     out("")
 
+    places = [
+        place
+        for place in (snapshot.get("places") or [])
+        if isinstance(place, Mapping)
+    ]
+    if bot_filter and bot_id:
+        selected_actor_for_places: Mapping[str, Any] | None = None
+        for actor in snapshot.get("actors") or []:
+            if (
+                isinstance(actor, Mapping)
+                and str(actor.get("actorType") or "") == "bot"
+                and str(actor.get("actorId") or "") == bot_id
+            ):
+                selected_actor_for_places = actor
+                break
+        related_place_ids = _bot_related_place_ids(
+            selected_actor_for_places, scenarios
+        )
+        places = [
+            place
+            for place in places
+            if str(place.get("id") or "") in related_place_ids
+        ]
+    out(tr("world.sections.places"))
+    if not places:
+        out(f"  {tr('world.empty_places')}")
+    for place in places:
+        place_name = str(
+            place.get("displayName")
+            or place.get("display_name")
+            or place.get("normalizedName")
+            or place.get("normalized_name")
+            or place.get("id")
+            or "?"
+        )
+        visibility = str(place.get("visibility") or "open")
+        owner = (
+            place.get("ownerActorKey")
+            or place.get("owner_actor_key")
+            or tr("world.none")
+        )
+        out(
+            f"  - {place_name} | "
+            f"{tr('world.labels.place')} id={place.get('id') or '-'} | "
+            f"{tr('world.labels.visibility')} (visibility): {visibility} | "
+            f"{tr('world.labels.owner')} (ownerActorKey): {owner}"
+        )
+    out("")
+
     actors = [
         actor
         for actor in (snapshot.get("actors") or [])
@@ -336,6 +422,22 @@ def _print_table(
             f"{physical_scene_id or tr('world.none')} | "
             f"{tr('world.labels.virtual_scene')} (virtualSceneId): "
             f"{virtual_scene_id or tr('world.none')}"
+        )
+        place_id = actor.get("placeId", actor.get("place_id"))
+        movement_state = (
+            actor.get("movementState", actor.get("movement_state"))
+            or "present"
+        )
+        destination_location = actor.get(
+            "destinationLocation", actor.get("destination_location")
+        )
+        out(
+            f"      {tr('world.labels.place')} (placeId): "
+            f"{place_id or tr('world.none')} | "
+            f"{tr('world.labels.movement_state')} (movementState): "
+            f"{movement_state} | "
+            f"{tr('world.labels.destination_location')} (destinationLocation): "
+            f"{destination_location or tr('world.none')}"
         )
         transient_present = bool(
             transient_location

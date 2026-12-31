@@ -189,6 +189,10 @@ class ChannelAdapter(ABC):
         payload: Mapping[str, Any] | None = None,
         *,
         leave_mode: str | None = None,
+        scene_action: str | None = None,
+        visibility: str | None = None,
+        movement_state: str | None = None,
+        destination: str | None = None,
         **kwargs: Any,
     ) -> Any:
         raise NotImplementedError
@@ -204,7 +208,12 @@ class ChannelAdapter(ABC):
         raise NotImplementedError
 
     async def note_user_presence(
-        self, payload: Mapping[str, Any] | None = None, **kwargs: Any
+        self,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        presence_action: str | None = None,
+        destination: str | None = None,
+        **kwargs: Any,
     ) -> Any:
         raise NotImplementedError
 
