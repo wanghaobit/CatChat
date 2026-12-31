@@ -8,6 +8,8 @@ import android.os.Bundle
 import java.util.Locale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.clickable
@@ -54,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -70,8 +73,9 @@ import com.catchat.app.ui.admin.AdminBotConfigScreen
 import com.catchat.app.ui.admin.AdminGlobalLlmScreen
 import com.catchat.app.ui.chats.ChatsScreen
 import com.catchat.app.ui.common.formatUnreadCount
-import com.catchat.app.ui.common.localizedContext
+import com.catchat.app.ui.common.localeOverrideConfiguration
 import com.catchat.app.ui.common.resolveDefaultLanguage
+import com.catchat.app.ui.common.wrapActivityContext
 import com.catchat.app.ui.contacts.ContactsScreen
 import com.catchat.app.ui.feed.ComposePostScreen
 import com.catchat.app.ui.feed.FeedDetailScreen
@@ -119,7 +123,10 @@ class MainActivity : ComponentActivity() {
         }.getOrNull().orEmpty().ifBlank {
             resolveDefaultLanguage().tag
         }
-        super.attachBaseContext(localizedContext(newBase, languageTag))
+        super.attachBaseContext(newBase)
+        runCatching {
+            applyOverrideConfiguration(localeOverrideConfiguration(languageTag))
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -132,14 +139,20 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             val languageTag by container.prefs.appLanguageFlow.collectAsState()
-            val appContext = LocalContext.current.applicationContext
-            val localized = remember(languageTag) {
-                localizedContext(appContext, languageTag)
+            val activity = this@MainActivity
+            val baseConfiguration = LocalConfiguration.current
+            val localizedPair = remember(activity, baseConfiguration, languageTag) {
+                wrapActivityContext(activity, baseConfiguration, languageTag)
             }
             LaunchedEffect(languageTag) {
                 Locale.setDefault(Locale.forLanguageTag(languageTag))
             }
-            CompositionLocalProvider(LocalContext provides localized) {
+            CompositionLocalProvider(
+                LocalContext provides localizedPair.second,
+                LocalConfiguration provides localizedPair.first,
+                LocalActivityResultRegistryOwner provides activity,
+                LocalOnBackPressedDispatcherOwner provides activity
+            ) {
                 CatChatTheme {
                     CatChatAppRoot(container)
                 }

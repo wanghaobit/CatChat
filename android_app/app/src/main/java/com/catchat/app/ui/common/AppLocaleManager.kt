@@ -1,7 +1,10 @@
 package com.catchat.app.ui.common
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.AssetManager
 import android.content.res.Configuration
+import android.content.res.Resources
 import java.util.Locale
 
 enum class AppLanguage(val tag: String, val nativeLabel: String) {
@@ -39,13 +42,61 @@ fun resolveDefaultLanguage(locale: Locale = Locale.getDefault()): AppLanguage {
     return AppLanguage.ZH_CN
 }
 
-fun wrapContext(base: Context, languageTag: String): Context {
+fun localizedConfiguration(
+    baseConfiguration: Configuration,
+    languageTag: String
+): Configuration {
     val language = AppLanguage.fromTag(languageTag)
     val locale = Locale.forLanguageTag(language.tag)
-    val configuration = Configuration(base.resources.configuration)
-    configuration.setLocale(locale)
-    configuration.setLayoutDirection(locale)
+    return Configuration(baseConfiguration).apply {
+        setLocale(locale)
+        setLayoutDirection(locale)
+    }
+}
+
+fun localeOverrideConfiguration(languageTag: String): Configuration {
+    val language = AppLanguage.fromTag(languageTag)
+    val locale = Locale.forLanguageTag(language.tag)
+    return Configuration().apply {
+        setLocale(locale)
+        setLayoutDirection(locale)
+    }
+}
+
+/**
+ * Wraps an Activity [Context] so that [getResources] and [getAssets] resolve
+ * strings in the chosen locale while keeping [getBaseContext] pointing to the
+ * hosting Activity. This preserves [ContextWrapper] unwrapping for Compose
+ * `BackHandler`, `rememberLauncherForActivityResult`, Navigation, and dialogs.
+ */
+class LocalizedActivityContext(
+    activityContext: Context,
+    private val localizedResourcesContext: Context
+) : ContextWrapper(activityContext) {
+    override fun getResources(): Resources = localizedResourcesContext.resources
+    override fun getAssets(): AssetManager = localizedResourcesContext.assets
+}
+
+fun wrapContext(base: Context, languageTag: String): Context {
+    val configuration = localizedConfiguration(
+        base.resources.configuration,
+        languageTag
+    )
     return base.createConfigurationContext(configuration)
+}
+
+fun wrapActivityContext(
+    activityContext: Context,
+    baseConfiguration: Configuration,
+    languageTag: String
+): Pair<Configuration, Context> {
+    val configuration = localizedConfiguration(baseConfiguration, languageTag)
+    val localizedResourcesContext =
+        activityContext.createConfigurationContext(configuration)
+    return configuration to LocalizedActivityContext(
+        activityContext = activityContext,
+        localizedResourcesContext = localizedResourcesContext
+    )
 }
 
 fun localizedContext(appContext: Context, languageTag: String): Context =
