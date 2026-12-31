@@ -1,5 +1,6 @@
 package com.catchat.app.ui.common
 
+import android.content.Context
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.ConversationEntity
 import com.catchat.app.data.local.FeedReplyEntity
@@ -104,23 +105,77 @@ fun cardPollFraction(count: Int, totalVoters: Int): Float {
 fun feedNotificationActionText(
     kind: String,
     actorName: String,
-    preview: String = ""
+    preview: String = "",
+    languageTag: String? = null
 ): String {
-    val name = actorName.trim().ifEmpty { "有人" }
+    val language = languageTag?.let { AppLanguage.fromTag(it) }
+    val name = actorName.trim().ifEmpty {
+        when (language) {
+            AppLanguage.ZH_TW -> "有人"
+            AppLanguage.EN -> "Someone"
+            else -> "有人"
+        }
+    }
     val snippet = preview.trim()
-    return when (kind) {
-        "like" -> "$name 赞了你的动态"
-        "reply" -> if (snippet.isNotEmpty()) {
-            "$name 回复了你：$snippet"
-        } else {
-            "$name 回复了你"
+    if (language == null) {
+        return when (kind) {
+            "like" -> "$name 赞了你的动态"
+            "reply" -> if (snippet.isNotEmpty()) {
+                "$name 回复了你：$snippet"
+            } else {
+                "$name 回复了你"
+            }
+            "mention" -> if (snippet.isNotEmpty()) {
+                "$name 在动态中提到了你：$snippet"
+            } else {
+                "$name 在动态中提到了你"
+            }
+            else -> "$name 与你互动"
         }
-        "mention" -> if (snippet.isNotEmpty()) {
-            "$name 在动态中提到了你：$snippet"
-        } else {
-            "$name 在动态中提到了你"
+    }
+    return when (language) {
+        AppLanguage.ZH_TW -> when (kind) {
+            "like" -> "$name 讚了你的動態"
+            "reply" -> if (snippet.isNotEmpty()) {
+                "$name 回覆了你：$snippet"
+            } else {
+                "$name 回覆了你"
+            }
+            "mention" -> if (snippet.isNotEmpty()) {
+                "$name 在動態中提到了你：$snippet"
+            } else {
+                "$name 在動態中提到了你"
+            }
+            else -> "$name 與你互動"
         }
-        else -> "$name 与你互动"
+        AppLanguage.EN -> when (kind) {
+            "like" -> "$name liked your post"
+            "reply" -> if (snippet.isNotEmpty()) {
+                "$name replied to you: $snippet"
+            } else {
+                "$name replied to you"
+            }
+            "mention" -> if (snippet.isNotEmpty()) {
+                "$name mentioned you in a post: $snippet"
+            } else {
+                "$name mentioned you in a post"
+            }
+            else -> "$name interacted with you"
+        }
+        else -> when (kind) {
+            "like" -> "$name 赞了你的动态"
+            "reply" -> if (snippet.isNotEmpty()) {
+                "$name 回复了你：$snippet"
+            } else {
+                "$name 回复了你"
+            }
+            "mention" -> if (snippet.isNotEmpty()) {
+                "$name 在动态中提到了你：$snippet"
+            } else {
+                "$name 在动态中提到了你"
+            }
+            else -> "$name 与你互动"
+        }
     }
 }
 
@@ -743,6 +798,49 @@ fun orderThreadedReplies(
 
 fun formatDateGroupLabel(
     epochMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    languageTag: String
+): String {
+    val language = AppLanguage.fromTag(languageTag)
+    if (epochMs <= 0L) {
+        return when (language) {
+            AppLanguage.ZH_TW -> "未知時間"
+            AppLanguage.EN -> "Unknown time"
+            else -> "未知时间"
+        }
+    }
+    val zone = ZoneId.systemDefault()
+    val date = Instant.ofEpochMilli(epochMs).atZone(zone).toLocalDate()
+    val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+    return when {
+        date == today -> when (language) {
+            AppLanguage.EN -> "Today"
+            else -> "今天"
+        }
+        date == today.minusDays(1) -> when (language) {
+            AppLanguage.EN -> "Yesterday"
+            else -> "昨天"
+        }
+        else -> when (language) {
+            AppLanguage.EN -> String.format(
+                Locale.US,
+                "%04d-%02d",
+                date.year,
+                date.monthValue
+            )
+            else -> "${date.year}年${date.monthValue}月"
+        }
+    }
+}
+
+fun formatDateGroupLabel(
+    context: Context,
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatDateGroupLabel(epochMs, nowMs, languageTagFor(context))
+
+fun formatDateGroupLabel(
+    epochMs: Long,
     nowMs: Long = System.currentTimeMillis()
 ): String {
     if (epochMs <= 0L) return "未知时间"
@@ -768,11 +866,16 @@ fun dateGroupLabel(
 
 fun groupMessagesByDate(
     messages: List<MessageEntity>,
-    nowMs: Long = System.currentTimeMillis()
+    nowMs: Long = System.currentTimeMillis(),
+    languageTag: String? = null
 ): List<Pair<String, List<MessageEntity>>> {
     val grouped = LinkedHashMap<String, MutableList<MessageEntity>>()
     for (message in messages) {
-        val label = formatDateGroupLabel(message.createdAt, nowMs)
+        val label = if (languageTag == null) {
+            formatDateGroupLabel(message.createdAt, nowMs)
+        } else {
+            formatDateGroupLabel(message.createdAt, nowMs, languageTag)
+        }
         grouped.getOrPut(label) { mutableListOf() }.add(message)
     }
     return grouped.map { it.key to it.value.toList() }

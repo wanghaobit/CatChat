@@ -1140,7 +1140,8 @@ class V23UiAndSyncTest {
             repo.syncOnReconnect()
             val conversation = dao.getConversation("c-bg")
             assertNotNull(conversation)
-            assertEquals(1, conversation?.unreadCount)
+            // First sync on an empty local database must not mark history unread.
+            assertEquals(0, conversation?.unreadCount)
             assertNotNull(dao.findByServerId("m-bg"))
             val firstRequest = server.takeRequest()
             val secondRequest = server.takeRequest()
@@ -1151,6 +1152,42 @@ class V23UiAndSyncTest {
                 secondRequest.path.orEmpty()
                     .startsWith("/api/conversations/c-bg/messages")
             )
+            // With an existing cursor, a newly fetched message increments unread.
+            dao.upsertConversation(conversation!!.copy(unreadCount = 0))
+            dao.upsertMessage(
+                MessageEntity(
+                    id = "m-bg",
+                    conversationId = "c-bg",
+                    serverId = "m-bg",
+                    senderType = "user",
+                    senderId = "u-2",
+                    senderName = "朋友",
+                    text = "msg-m-bg",
+                    sendStatus = "SENT",
+                    createdAt = 2000L
+                )
+            )
+            enqueueJson(
+                """
+                {
+                  "conversations": [{
+                    "id": "c-bg",
+                    "type": "group",
+                    "title": "后台群",
+                    "updatedAt": 3000,
+                    "members": []
+                  }]
+                }
+                """.trimIndent()
+            )
+            enqueueJson(
+                """{"messages":[${messageJson("m-bg-2", 3000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
+            )
+            repo.syncOnReconnect()
+            assertEquals(1, dao.getConversation("c-bg")?.unreadCount)
+            assertNotNull(dao.findByServerId("m-bg-2"))
+            assertNotNull(server.takeRequest())
+            assertNotNull(server.takeRequest())
         }
 
     @Test
@@ -1292,4 +1329,69 @@ class V23UiAndSyncTest {
             )
             assertTrue(slashRequest.path.orEmpty().contains("botId=bot-1"))
         }
+
+    @Test
+    fun realtimeDisconnectResetsHasConnectedOnce() {
+        val client = RealtimeClient("http://127.0.0.1:1", "token")
+        val field = RealtimeClient::class.java.getDeclaredField(
+            "hasConnectedOnce"
+        )
+        field.isAccessible = true
+        field.setBoolean(client, true)
+        assertTrue(field.getBoolean(client))
+        client.disconnect()
+        assertFalse(field.getBoolean(client))
+    }
+
+    @Test
+    fun firstEmptyHistorySyncDoesNotIncrementUnreadOrNotify() = runBlocking {
+        val dao = InMemoryChatDao()
+        dao.upsertConversation(
+            ConversationEntity(
+                id = "c1",
+                type = "group",
+                title = "测试群",
+                unreadCount = 0
+            )
+        )
+        val notifications = mutableListOf<String>()
+        val repo = ChatRepository(
+            chatDao = dao,
+            apiClient = apiClient,
+            prefs = prefs,
+            realtimeClient = RealtimeClient(prefs.serverUrl, prefs.accessToken),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            notificationDispatcher = { message, _ ->
+                notifications.add(message.id)
+            },
+            isAppInForeground = { false }
+        )
+        enqueueJson(
+            """{"messages":[${messageJson("m1", 100)}],"hasMore":false}"""
+        )
+        repo.fetchNewMessages("c1", incrementUnreadIfNew = true)
+        assertEquals(0, dao.getConversation("c1")?.unreadCount)
+        assertTrue(notifications.isEmpty())
+        assertNotNull(dao.findByServerId("m1"))
+
+        enqueueJson(
+            """{"messages":[${messageJson("m2", 200)}],"hasMore":false}"""
+        )
+        repo.fetchNewMessages("c1", incrementUnreadIfNew = true)
+        assertEquals(1, dao.getConversation("c1")?.unreadCount)
+        assertEquals(listOf("m2"), notifications)
+    }
+
+    @Test
+    fun apiClientSendsNgrokSkipBrowserWarningHeader() = runBlocking {
+        enqueueJson(
+            """{"id":"u1","type":"user","username":"alice","displayName":"Alice","bio":"","role":"user","online":false,"avatarUrl":null}"""
+        )
+        apiClient.getMe()
+        val request = server.takeRequest()
+        assertEquals(
+            "true",
+            request.getHeader("ngrok-skip-browser-warning")
+        )
+    }
 }

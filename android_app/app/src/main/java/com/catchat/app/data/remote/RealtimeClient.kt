@@ -96,6 +96,8 @@ class RealtimeClient(
         val socket = webSocket
         webSocket = null
         socket?.close(1000, "logout")
+        hasConnectedOnce = false
+        reconnectDelayMs = initialReconnectDelayMs
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 

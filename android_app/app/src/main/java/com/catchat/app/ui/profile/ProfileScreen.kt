@@ -1,6 +1,10 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.profile
+import com.catchat.app.ui.common.localizedApiErrorMessage
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -73,6 +77,7 @@ fun ProfileScreen(
     onOpenAdminBot: (String) -> Unit = {},
     onOpenPost: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentUser = remember { container.prefs.currentUser() }
     val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
@@ -118,7 +123,7 @@ fun ProfileScreen(
         } catch (error: Exception) {
             errorText = (error as? ApiException)?.message
                 ?: error.message
-                ?: "加载失败"
+                ?: context.getString(R.string.profile_load_failed)
         } finally {
             loading = false
         }
@@ -145,7 +150,7 @@ fun ProfileScreen(
     val displayName = liveBot?.displayName?.takeIf { it.isNotBlank() }
         ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
         ?: profile?.displayName?.takeIf { it.isNotBlank() }
-        ?: actorId.ifBlank { "用户" }
+        ?: actorId.ifBlank { context.getString(R.string.profile_user_fallback) }
     val bio = when {
         liveBot != null -> liveBot.bio
         liveUser != null -> liveUser.bio
@@ -180,8 +185,11 @@ fun ProfileScreen(
                 postsHasMore = response.hasMore
             } catch (error: Exception) {
                 showToast(
-                    container.appContext,
-                    "加载动态失败：${error.message ?: "请稍后重试"}"
+                    context,
+                    context.getString(
+                        R.string.profile_load_posts_failed,
+                        localizedApiErrorMessage(context, error)
+                    )
                 )
             } finally {
                 loadingPosts = false
@@ -201,8 +209,11 @@ fun ProfileScreen(
                 onOpenChat(conversation.id)
             } catch (error: Exception) {
                 showToast(
-                    container.appContext,
-                    "发起私聊失败：${error.message ?: "请检查网络"}"
+                    context,
+                    context.getString(
+                        R.string.profile_open_chat_failed,
+                        localizedApiErrorMessage(context, error)
+                    )
                 )
             } finally {
                 openingDirect = false
@@ -218,7 +229,7 @@ fun ProfileScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "个人主页",
+                        text = stringResource(R.string.profile_title),
                         fontWeight = FontWeight.SemiBold
                     )
                 },
@@ -226,7 +237,7 @@ fun ProfileScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -235,7 +246,7 @@ fun ProfileScreen(
                         TextButton(
                             onClick = { onOpenAdminBot(realActorId) }
                         ) {
-                            Text("编辑配置")
+                            Text(stringResource(R.string.profile_edit_config))
                         }
                     } else if (isSelf) {
                         TextButton(
@@ -245,7 +256,7 @@ fun ProfileScreen(
                                 showEditProfile = true
                             }
                         ) {
-                            Text("编辑资料")
+                            Text(stringResource(R.string.common_edit))
                         }
                     }
                 },
@@ -270,12 +281,12 @@ fun ProfileScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = errorText ?: "加载失败",
+                        text = errorText ?: stringResource(R.string.profile_load_failed),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
                     TextButton(onClick = { scope.launch { fetchProfile() } }) {
-                        Text("重试")
+                        Text(stringResource(R.string.common_retry))
                     }
                 }
             } else {
@@ -337,7 +348,7 @@ fun ProfileScreen(
                                     text = if (bio.isNotBlank()) {
                                         bio
                                     } else {
-                                        "TA 还没有写下个性签名"
+                                        stringResource(R.string.profile_no_bio)
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = if (bio.isNotBlank()) {
@@ -367,7 +378,7 @@ fun ProfileScreen(
                                                 )
                                                 Spacer(Modifier.width(6.dp))
                                             }
-                                            Text("发私聊")
+                                            Text(stringResource(R.string.profile_send_dm))
                                         }
                                     }
                                     if (isSelf) {
@@ -379,7 +390,7 @@ fun ProfileScreen(
                                             },
                                             modifier = Modifier.weight(1f)
                                         ) {
-                                            Text("编辑资料")
+                                            Text(stringResource(R.string.common_edit))
                                         }
                                     }
                                     if (isAdmin && actorType == "bot") {
@@ -387,7 +398,7 @@ fun ProfileScreen(
                                             onClick = { onOpenAdminBot(realActorId) },
                                             modifier = Modifier.weight(1f)
                                         ) {
-                                            Text("编辑配置")
+                                            Text(stringResource(R.string.profile_edit_config))
                                         }
                                     }
                                 }
@@ -397,7 +408,7 @@ fun ProfileScreen(
 
                     item(key = "profile_stats") {
                         Text(
-                            text = "广场动态（${maxOf(stats.feedPostCount, posts.size)}）",
+                            text = stringResource(R.string.profile_posts_title, maxOf(stats.feedPostCount, posts.size)),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 4.dp)
@@ -413,7 +424,7 @@ fun ProfileScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "TA 还没有在广场发布过动态",
+                                    text = stringResource(R.string.profile_no_posts),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -447,7 +458,7 @@ fun ProfileScreen(
                                     )
                                 } else {
                                     TextButton(onClick = { loadMorePosts() }) {
-                                        Text("加载更多动态")
+                                        Text(stringResource(R.string.profile_load_more_posts))
                                     }
                                 }
                             }
@@ -474,13 +485,13 @@ fun ProfileScreen(
             onDismissRequest = {
                 if (!savingProfile) showEditProfile = false
             },
-            title = { Text("编辑资料") },
+            title = { Text(stringResource(R.string.common_edit)) },
             text = {
                 Column {
                     OutlinedTextField(
                         value = editDisplayName,
                         onValueChange = { editDisplayName = it },
-                        label = { Text("昵称") },
+                        label = { Text(stringResource(R.string.profile_nickname)) },
                         singleLine = true,
                         enabled = !savingProfile,
                         modifier = Modifier.fillMaxWidth()
@@ -489,7 +500,7 @@ fun ProfileScreen(
                     OutlinedTextField(
                         value = editBio,
                         onValueChange = { editBio = it },
-                        label = { Text("个性签名") },
+                        label = { Text(stringResource(R.string.profile_bio)) },
                         enabled = !savingProfile,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -511,8 +522,11 @@ fun ProfileScreen(
                                 fetchProfile()
                             } catch (error: Exception) {
                                 showToast(
-                                    container.appContext,
-                                    "保存失败：${error.message ?: "请稍后重试"}"
+                                    context,
+                                    context.getString(
+                                        R.string.common_save_failed,
+                                        localizedApiErrorMessage(context, error)
+                                    )
                                 )
                             } finally {
                                 savingProfile = false
@@ -526,7 +540,7 @@ fun ProfileScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("保存")
+                        Text(stringResource(R.string.common_save))
                     }
                 }
             },
@@ -535,7 +549,7 @@ fun ProfileScreen(
                     enabled = !savingProfile,
                     onClick = { showEditProfile = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -548,6 +562,7 @@ private fun ProfilePostCard(
     onClick: () -> Unit,
     onOpenImage: (String) -> Unit
 ) {
+    val context = LocalContext.current
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -558,13 +573,13 @@ private fun ProfilePostCard(
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = formatRelativeTime(post.createdAt),
+                    text = formatRelativeTime(context, post.createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = "赞 ${post.likeCount} · 评论 ${post.replyCount}",
+                    text = stringResource(R.string.profile_likes_comments, post.likeCount, post.replyCount),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

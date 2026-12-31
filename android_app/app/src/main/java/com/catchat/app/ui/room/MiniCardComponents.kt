@@ -1,4 +1,6 @@
 package com.catchat.app.ui.room
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -88,10 +90,10 @@ fun MiniCardBubble(
 @Composable
 private fun CardHeader(card: CardPayload) {
     val badge = when (card.cardType.lowercase()) {
-        "poll" -> if (card.multiSelect) "投票 · 多选" else "投票 · 单选"
-        "checklist" -> "清单"
-        "comparison" -> "对比"
-        else -> "卡片"
+        "poll" -> if (card.multiSelect) stringResource(R.string.card_poll_multi) else stringResource(R.string.card_poll_single)
+        "checklist" -> stringResource(R.string.card_generic)
+        "comparison" -> stringResource(R.string.card_comparison)
+        else -> stringResource(R.string.card_generic)
     }
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -107,7 +109,7 @@ private fun CardHeader(card: CardPayload) {
         if (card.cardType.lowercase() == "poll") {
             val voters = card.state?.totalVoters ?: 0
             Text(
-                text = "$voters 人参与",
+                text = stringResource(R.string.card_voters, voters),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -174,7 +176,7 @@ private fun PollCardBody(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "$count 票",
+                        text = stringResource(R.string.card_votes, count),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -307,14 +309,14 @@ private fun ComparisonColumnCard(column: CardComparisonColumn) {
             }
             if (column.pros.isNotBlank()) {
                 Text(
-                    text = "优点：${column.pros}",
+                    text = stringResource(R.string.card_pros, column.pros),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
             if (column.cons.isNotBlank()) {
                 Text(
-                    text = "缺点：${column.cons}",
+                    text = stringResource(R.string.card_cons, column.cons),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )

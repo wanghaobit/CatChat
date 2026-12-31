@@ -61,10 +61,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
+import com.catchat.app.R
 import com.catchat.app.data.local.FeedPostEntity
 import com.catchat.app.data.local.FeedReplyEntity
 import com.catchat.app.data.remote.Attachment
@@ -206,9 +208,9 @@ fun FeedDetailScreen(
                 mentionedBotIds = emptySet()
                 mentionedUserIds = emptySet()
                 showMentionPicker = false
-                showToast(context, "评论已发布")
+                showToast(context, context.getString(R.string.feeddetail_comment_posted))
             } else {
-                showToast(context, "评论失败，请检查网络后重试")
+                showToast(context, context.getString(R.string.feeddetail_comment_failed))
             }
             sendingReply = false
         }
@@ -220,12 +222,12 @@ fun FeedDetailScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text("动态详情", fontWeight = FontWeight.SemiBold) },
+                title = { Text(stringResource(R.string.feeddetail_title), fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -255,7 +257,7 @@ fun FeedDetailScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "回复 @${replyTargetDisplayName ?: "朋友"}",
+                                text = stringResource(R.string.mention_reply_to, replyTargetDisplayName ?: stringResource(R.string.ui_friend)),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f),
@@ -268,7 +270,7 @@ fun FeedDetailScreen(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
-                                    contentDescription = "取消回复"
+                                    contentDescription = stringResource(R.string.mention_remove_reply)
                                 )
                             }
                         }
@@ -284,7 +286,7 @@ fun FeedDetailScreen(
                                     .padding(horizontal = 10.dp)
                             ) {
                                 Text(
-                                    text = "选择要 @ 的好友或 Bot",
+                                    text = stringResource(R.string.mention_picker_title),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(
@@ -293,7 +295,7 @@ fun FeedDetailScreen(
                                 )
                                 if (mentionCandidates.isEmpty()) {
                                     Text(
-                                        text = "还没有可提及的好友",
+                                        text = stringResource(R.string.mention_empty),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(
@@ -349,7 +351,7 @@ fun FeedDetailScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.AlternateEmail,
-                                contentDescription = "提及好友或 Bot",
+                                contentDescription = stringResource(R.string.mention_label),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -367,7 +369,11 @@ fun FeedDetailScreen(
                             },
                             modifier = Modifier.weight(1f),
                             placeholder = replyTarget?.let {
-                                "回复 @${replyTargetDisplayName ?: "朋友"}"
+                                stringResource(
+                                    R.string.mention_reply_placeholder,
+                                    replyTargetDisplayName
+                                        ?: stringResource(R.string.ui_friend)
+                                )
                             },
                             singleLine = false,
                             minLines = 1,
@@ -386,7 +392,7 @@ fun FeedDetailScreen(
                             } else {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "发送评论",
+                                    contentDescription = stringResource(R.string.fd_send_comment),
                                     tint = if (commentText.isNotBlank()) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
@@ -418,7 +424,7 @@ fun FeedDetailScreen(
                         )
                         Spacer(Modifier.size(8.dp))
                         Text(
-                            text = "动态不存在或已被删除",
+                            text = stringResource(R.string.fd_missing),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -442,7 +448,7 @@ fun FeedDetailScreen(
             }
             val authorName = liveBot?.displayName?.takeIf { it.isNotBlank() }
                 ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
-                ?: currentPost.authorName.ifBlank { "朋友" }
+                ?: currentPost.authorName.ifBlank { stringResource(R.string.ui_friend) }
             val authorAvatar = liveBot?.avatarUrl
                 ?: liveUser?.avatarUrl
                 ?: currentPost.authorAvatarUrl
@@ -488,13 +494,13 @@ fun FeedDetailScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "评论（${replies.size}）",
+                            text = stringResource(R.string.feeddetail_comment_count, replies.size),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "点击评论可回复",
+                            text = stringResource(R.string.fd_tap_comment_reply),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -510,7 +516,7 @@ fun FeedDetailScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "还没有评论，来说两句吧",
+                                text = stringResource(R.string.fd_no_comments),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -549,7 +555,7 @@ fun FeedDetailScreen(
                             reply = reply,
                             displayName = replyLiveBot?.displayName?.takeIf { it.isNotBlank() }
                                 ?: replyLiveUser?.displayName?.takeIf { it.isNotBlank() }
-                                ?: reply.authorName.ifBlank { "朋友" },
+                                ?: reply.authorName.ifBlank { stringResource(R.string.ui_friend) },
                             avatarUrl = replyLiveBot?.avatarUrl
                                 ?: replyLiveUser?.avatarUrl
                                 ?: reply.authorAvatarUrl,
@@ -576,8 +582,8 @@ fun FeedDetailScreen(
     if (showDeletePostConfirm) {
         AlertDialog(
             onDismissRequest = { if (!deletingPost) showDeletePostConfirm = false },
-            title = { Text("删除动态") },
-            text = { Text("删除后将无法恢复，确定删除这条动态吗？") },
+            title = { Text(stringResource(R.string.feeddetail_delete_post)) },
+            text = { Text(stringResource(R.string.fd_delete_post_confirm)) },
             confirmButton = {
                 TextButton(
                     enabled = !deletingPost,
@@ -588,10 +594,10 @@ fun FeedDetailScreen(
                             deletingPost = false
                             showDeletePostConfirm = false
                             if (ok) {
-                                showToast(context, "动态已删除")
+                                showToast(context, context.getString(R.string.fd_post_deleted))
                                 onBack()
                             } else {
-                                showToast(context, "删除失败，请稍后重试")
+                                showToast(context, context.getString(R.string.fd_delete_failed))
                             }
                         }
                     }
@@ -602,7 +608,7 @@ fun FeedDetailScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -611,7 +617,7 @@ fun FeedDetailScreen(
                     enabled = !deletingPost,
                     onClick = { showDeletePostConfirm = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -620,8 +626,8 @@ fun FeedDetailScreen(
     deleteReplyTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { if (!deletingReply) deleteReplyTarget = null },
-            title = { Text("删除评论") },
-            text = { Text("确定删除这条评论吗？") },
+            title = { Text(stringResource(R.string.feeddetail_delete_comment)) },
+            text = { Text(stringResource(R.string.fd_delete_comment_confirm)) },
             confirmButton = {
                 TextButton(
                     enabled = !deletingReply,
@@ -635,9 +641,9 @@ fun FeedDetailScreen(
                                 if (replyTarget?.id == target.id) {
                                     replyTarget = null
                                 }
-                                showToast(context, "评论已删除")
+                                showToast(context, context.getString(R.string.fd_comment_deleted))
                             } else {
-                                showToast(context, "删除失败，请稍后重试")
+                                showToast(context, context.getString(R.string.fd_delete_failed))
                             }
                         }
                     }
@@ -648,7 +654,7 @@ fun FeedDetailScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("删除", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -657,7 +663,7 @@ fun FeedDetailScreen(
                     enabled = !deletingReply,
                     onClick = { deleteReplyTarget = null }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -688,6 +694,7 @@ private fun PostDetailCard(
     onOpenImage: (Attachment) -> Unit,
     onOpenAuthorProfile: () -> Unit
 ) {
+    val context = LocalContext.current
     val attachments = remember(post.attachmentsJson) {
         parseAttachments(post.attachmentsJson).filter { it.url.isNotBlank() }
     }
@@ -723,7 +730,7 @@ private fun PostDetailCard(
                     )
                     Spacer(Modifier.size(2.dp))
                     Text(
-                        text = formatChatTime(post.createdAt),
+                        text = formatChatTime(context, post.createdAt),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -775,7 +782,7 @@ private fun PostDetailCard(
                         } else {
                             Icons.Filled.FavoriteBorder
                         },
-                        contentDescription = if (post.likedByMe) "取消点赞" else "点赞",
+                        contentDescription = stringResource(if (post.likedByMe) R.string.feeddetail_unlike_button else R.string.feeddetail_like_button),
                         tint = if (post.likedByMe) {
                             Color(0xFFFF4D6D)
                         } else {
@@ -785,7 +792,7 @@ private fun PostDetailCard(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (post.likedByMe) "已赞 ${post.likeCount}" else "赞 ${post.likeCount}",
+                        text = stringResource(if (post.likedByMe) R.string.feeddetail_liked else R.string.feeddetail_like, post.likeCount),
                         style = MaterialTheme.typography.labelMedium,
                         color = if (post.likedByMe) {
                             Color(0xFFFF4D6D)
@@ -823,7 +830,7 @@ private fun PostDetailCard(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "删除动态",
+                            text = stringResource(R.string.feeddetail_delete_post),
                             color = MaterialTheme.colorScheme.error
                         )
                     }
@@ -847,6 +854,7 @@ private fun FeedReplyRow(
     onOpenImage: (Attachment) -> Unit,
     onOpenProfile: () -> Unit
 ) {
+    val context = LocalContext.current
     val isChild = reply.parentReplyId != null
     val attachments = remember(reply.attachmentsJson) {
         parseAttachments(reply.attachmentsJson).filter { it.url.isNotBlank() }
@@ -899,7 +907,7 @@ private fun FeedReplyRow(
                             if (isChild) {
                                 Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = "回复 @${parentDisplayName ?: "朋友"}",
+                                    text = stringResource(R.string.mention_reply_to, parentDisplayName ?: stringResource(R.string.ui_friend)),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     maxLines = 1,
@@ -916,7 +924,7 @@ private fun FeedReplyRow(
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Delete,
-                                    contentDescription = "删除评论",
+                                    contentDescription = stringResource(R.string.feeddetail_delete_comment),
                                     tint = MaterialTheme.colorScheme.error
                                         .copy(alpha = 0.8f),
                                     modifier = Modifier.size(15.dp)
@@ -943,7 +951,7 @@ private fun FeedReplyRow(
                         horizontalArrangement = Arrangement.End
                     ) {
                         Text(
-                            text = formatChatTime(reply.createdAt),
+                            text = formatChatTime(context, reply.createdAt),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                 .copy(alpha = 0.75f)

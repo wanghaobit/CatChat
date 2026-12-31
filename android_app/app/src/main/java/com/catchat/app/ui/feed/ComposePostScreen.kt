@@ -63,9 +63,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
+import com.catchat.app.R
 import com.catchat.app.ui.common.AuthImage
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.TagChip
@@ -83,7 +85,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val TOPIC_SUGGESTIONS = listOf("日常", "音乐", "技术", "电影", "美食", "旅行")
+@Composable
+private fun topicSuggestions(): List<String> = listOf(
+    stringResource(R.string.compose_topic_daily),
+    stringResource(R.string.compose_topic_music),
+    stringResource(R.string.compose_topic_tech),
+    stringResource(R.string.compose_topic_movie),
+    stringResource(R.string.compose_topic_food),
+    stringResource(R.string.compose_topic_travel)
+)
 
 @Composable
 fun ComposePostScreen(
@@ -124,9 +134,9 @@ fun ComposePostScreen(
                 imagePaths = (imagePaths + copied).distinct().take(9)
                 copyingImages = false
                 if (copied.isEmpty()) {
-                    showToast(context, "读取图片失败")
+                    showToast(context, context.getString(R.string.drawer_image_read_failed))
                 } else if (copied.size < uris.size) {
-                    showToast(context, "已添加 ${copied.size} 张图片（最多 9 张）")
+                    showToast(context, context.getString(R.string.compose_image_added, copied.size))
                 }
             }
         }
@@ -136,7 +146,7 @@ fun ComposePostScreen(
         if (publishing) return
         val text = content.trim()
         if (text.isEmpty() && imagePaths.isEmpty()) {
-            showToast(context, "写点内容或选几张图片吧")
+            showToast(context, context.getString(R.string.compose_empty_content))
             return
         }
         publishing = true
@@ -159,10 +169,10 @@ fun ComposePostScreen(
                 mentionedBotIds = emptySet()
                 mentionedUserIds = emptySet()
                 showMentionPicker = false
-                showToast(context, "发布成功")
+                showToast(context, context.getString(R.string.compose_published))
                 onPublished()
             } else {
-                showToast(context, "发布失败，请检查网络后重试")
+                showToast(context, context.getString(R.string.compose_publish_failed))
             }
         }
     }
@@ -180,12 +190,12 @@ fun ComposePostScreen(
                 modifier = Modifier.background(MaterialTheme.colorScheme.surface)
             ) {
                 TopAppBar(
-                    title = { Text("发布动态", fontWeight = FontWeight.SemiBold) },
+                    title = { Text(stringResource(R.string.compose_title), fontWeight = FontWeight.SemiBold) },
                     navigationIcon = {
                         IconButton(onClick = onBack, enabled = !publishing) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "返回"
+                                contentDescription = stringResource(R.string.common_back)
                             )
                         }
                     },
@@ -200,9 +210,9 @@ fun ComposePostScreen(
                                     strokeWidth = 2.dp
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("发布中…")
+                                Text(stringResource(R.string.compose_publishing))
                             } else {
-                                Text("发布")
+                                Text(stringResource(R.string.compose_publish))
                             }
                         }
                     },
@@ -243,7 +253,7 @@ fun ComposePostScreen(
                             if (opensMention) showMentionPicker = true
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("分享此刻的想法… 可以用 #话题 标记") },
+                        placeholder = { Text(stringResource(R.string.compose_placeholder)) },
                         minLines = 5,
                         maxLines = 12,
                         shape = RoundedCornerShape(12.dp),
@@ -265,14 +275,14 @@ fun ComposePostScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("@ 提及好友或 Bot")
+                            Text(stringResource(R.string.mention_label))
                         }
                         Spacer(Modifier.weight(1f))
                         val mentionCount =
                             mentionedBotIds.size + mentionedUserIds.size
                         if (mentionCount > 0) {
                             Text(
-                                text = "已选 $mentionCount 人",
+                                text = stringResource(R.string.mention_selected_count, mentionCount),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -289,7 +299,7 @@ fun ComposePostScreen(
                                 modifier = Modifier.padding(horizontal = 8.dp)
                             ) {
                                 Text(
-                                    text = "选择要 @ 的好友或 Bot",
+                                    text = stringResource(R.string.mention_picker_title),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(
@@ -299,7 +309,7 @@ fun ComposePostScreen(
                                 )
                                 if (mentionCandidates.isEmpty()) {
                                     Text(
-                                        text = "还没有可提及的好友",
+                                        text = stringResource(R.string.mention_empty),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(8.dp)
@@ -340,7 +350,7 @@ fun ComposePostScreen(
                     if (parsedTags.isNotEmpty()) {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "已添加话题",
+                            text = stringResource(R.string.compose_added_topic),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -366,7 +376,7 @@ fun ComposePostScreen(
             ) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text(
-                        text = "添加话题",
+                        text = stringResource(R.string.compose_add_topic),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -376,7 +386,7 @@ fun ComposePostScreen(
                             value = topicInput,
                             onValueChange = { topicInput = it },
                             modifier = Modifier.weight(1f),
-                            placeholder = { Text("输入话题词，如 音乐") },
+                            placeholder = { Text(stringResource(R.string.compose_input_topic)) },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             enabled = !publishing
@@ -385,7 +395,7 @@ fun ComposePostScreen(
                         Button(
                             onClick = {
                                 if (topicInput.isBlank()) {
-                                    showToast(context, "请输入话题词")
+                                    showToast(context, context.getString(R.string.compose_topic_empty))
                                 } else {
                                     content = appendHashtag(content, topicInput)
                                     topicInput = ""
@@ -393,12 +403,12 @@ fun ComposePostScreen(
                             },
                             enabled = !publishing
                         ) {
-                            Text("添加")
+                            Text(stringResource(R.string.compose_add))
                         }
                     }
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "快捷选择",
+                        text = stringResource(R.string.compose_quick_topics),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -409,7 +419,7 @@ fun ComposePostScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        TOPIC_SUGGESTIONS.forEach { tag ->
+                        topicSuggestions().forEach { tag ->
                             TagChip(
                                 text = "#$tag",
                                 onClick = { content = appendHashtag(content, tag) }
@@ -427,7 +437,7 @@ fun ComposePostScreen(
                 Column(modifier = Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "图片",
+                            text = stringResource(R.string.compose_images),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
@@ -441,7 +451,7 @@ fun ComposePostScreen(
                     if (imagePaths.isEmpty()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "可选，最多 9 张图片",
+                            text = stringResource(R.string.compose_images_optional),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -461,7 +471,7 @@ fun ComposePostScreen(
                                         ) {
                                             AuthImage(
                                                 model = path,
-                                                contentDescription = "待发布图片",
+                                                contentDescription = stringResource(R.string.compose_pending_image),
                                                 modifier = Modifier.fillMaxSize(),
                                                 shape = RoundedCornerShape(10.dp),
                                                 contentScale = ContentScale.Crop
@@ -483,7 +493,7 @@ fun ComposePostScreen(
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Filled.Close,
-                                                    contentDescription = "移除图片",
+                                                    contentDescription = stringResource(R.string.compose_image_remove),
                                                     tint = Color.White,
                                                     modifier = Modifier.size(14.dp)
                                                 )
@@ -520,7 +530,7 @@ fun ComposePostScreen(
                                 strokeWidth = 2.dp
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("处理图片中…")
+                            Text(stringResource(R.string.compose_processing))
                         } else {
                             Icon(
                                 imageVector = Icons.Filled.Image,
@@ -528,7 +538,7 @@ fun ComposePostScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(if (imagePaths.size >= 9) "已选满 9 张" else "选择图片")
+                            Text(if (imagePaths.size >= 9) stringResource(R.string.compose_image_full) else stringResource(R.string.compose_image_pick))
                         }
                     }
                 }
@@ -549,9 +559,9 @@ fun ComposePostScreen(
                         color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text("发布中…")
+                    Text(stringResource(R.string.compose_publishing))
                 } else {
-                    Text("发布动态")
+                    Text(stringResource(R.string.compose_title))
                 }
             }
             Spacer(Modifier.height(8.dp))

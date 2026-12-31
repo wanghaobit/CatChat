@@ -34,6 +34,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
@@ -66,22 +67,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
+import com.catchat.app.R
 import com.catchat.app.CatChatConnectionService
 import com.catchat.app.data.remote.ConnectionState
 import com.catchat.app.data.remote.UserProfile
 import com.catchat.app.data.repo.MediaFileNames
+import com.catchat.app.ui.common.AppLanguage
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.formatByteSize
 import com.catchat.app.ui.common.readPickedImagePayload
+import com.catchat.app.ui.common.localizedApiErrorMessage
 import com.catchat.app.ui.common.showToast
+import com.catchat.app.ui.login.LanguageSelectionDialog
 import kotlinx.coroutines.launch
 
 private val COMMON_TIMEZONES = listOf(
-    "" to "跟随系统",
+    "" to "",
     "Asia/Shanghai" to "Asia/Shanghai",
     "Asia/Tokyo" to "Asia/Tokyo",
     "Asia/Hong_Kong" to "Asia/Hong_Kong",
@@ -124,6 +130,9 @@ fun UserSettingsDrawer(
     var savingProfile by remember { mutableStateOf(false) }
     var showLogoutConfirm by remember { mutableStateOf(false) }
     var loggingOut by remember { mutableStateOf(false) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
+    val appLanguageTag by container.prefs.appLanguageFlow.collectAsState()
+    val currentLanguage = AppLanguage.fromTag(appLanguageTag)
 
     fun refreshCacheSize() {
         scope.launch {
@@ -175,7 +184,7 @@ fun UserSettingsDrawer(
         notificationsEnabled = granted
         container.prefs.notificationsEnabled = granted
         if (!granted) {
-            showToast(context, "未授予通知权限，无法在后台提醒新消息")
+            showToast(context, context.getString(R.string.drawer_notifications_denied))
         }
     }
 
@@ -218,7 +227,7 @@ fun UserSettingsDrawer(
                 try {
                     val payload = readPickedImagePayload(context, uri)
                     if (payload == null) {
-                        showToast(context, "读取图片失败")
+                        showToast(context, context.getString(R.string.drawer_image_read_failed))
                     } else {
                         val updated = container.authRepository.uploadAndUpdateAvatar(
                             bytes = payload.first,
@@ -226,7 +235,7 @@ fun UserSettingsDrawer(
                             mimeType = MediaFileNames.mimeTypeFor(payload.second)
                         )
                         me = updated
-                        showToast(context, "头像已更新")
+                        showToast(context, context.getString(R.string.drawer_avatar_updated))
                         runCatching {
                             container.chatRepository.refreshBotsAndUsers()
                         }
@@ -234,7 +243,10 @@ fun UserSettingsDrawer(
                 } catch (error: Exception) {
                     showToast(
                         context,
-                        "头像更新失败：${error.message ?: "请检查网络"}"
+                        context.getString(
+                            R.string.drawer_avatar_failed,
+                            localizedApiErrorMessage(context, error)
+                        )
                     )
                 } finally {
                     uploadingAvatar = false
@@ -264,13 +276,16 @@ fun UserSettingsDrawer(
                 showToast(
                     context,
                     if (freed > 0L) {
-                        "已清理 ${formatByteSize(freed)} 缓存"
+                        context.getString(
+                            R.string.drawer_cache_cleared,
+                            formatByteSize(freed)
+                        )
                     } else {
-                        "没有可清理的缓存（待发送图片已保留）"
+                        context.getString(R.string.drawer_cache_empty)
                     }
                 )
             } catch (error: Exception) {
-                showToast(context, "清理失败：${error.message ?: "未知错误"}")
+                showToast(context, context.getString(R.string.drawer_cache_failed, error.message ?: context.getString(R.string.common_unknown_error)))
             } finally {
                 clearingCache = false
             }
@@ -278,10 +293,10 @@ fun UserSettingsDrawer(
     }
 
     val wsLabel = when (connectionState) {
-        ConnectionState.CONNECTED -> "已连接"
-        ConnectionState.CONNECTING -> "连接中…"
-        ConnectionState.RECONNECTING -> "重连中…"
-        ConnectionState.DISCONNECTED -> "未连接"
+        ConnectionState.CONNECTED -> stringResource(R.string.drawer_connected)
+        ConnectionState.CONNECTING -> stringResource(R.string.main_connecting)
+        ConnectionState.RECONNECTING -> stringResource(R.string.drawer_reconnecting)
+        ConnectionState.DISCONNECTED -> stringResource(R.string.drawer_disconnected)
     }
     val wsColor = when (connectionState) {
         ConnectionState.CONNECTED -> Color(0xFF34C759)
@@ -312,12 +327,12 @@ fun UserSettingsDrawer(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "个人资料与设置",
+                            text = stringResource(R.string.drawer_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "当前账号 ${me?.username ?: ""}",
+                            text = stringResource(R.string.drawer_current_account, me?.username ?: ""),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -328,7 +343,7 @@ fun UserSettingsDrawer(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Close,
-                            contentDescription = "关闭设置"
+                            contentDescription = stringResource(R.string.drawer_close)
                         )
                     }
                 }
@@ -342,7 +357,6 @@ fun UserSettingsDrawer(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Box(
                                 modifier = Modifier
-                                    .clip(CircleShape)
                                     .clickable(enabled = !uploadingAvatar) {
                                         myAvatarLauncher.launch(
                                             PickVisualMediaRequest(
@@ -356,7 +370,9 @@ fun UserSettingsDrawer(
                                 UserAvatar(
                                     url = me?.avatarUrl,
                                     displayName = me?.displayName
-                                        ?.ifBlank { "我" } ?: "我",
+                                        ?.ifBlank {
+                                            stringResource(R.string.ui_me)
+                                        } ?: stringResource(R.string.ui_me),
                                     size = 64.dp
                                 )
                                 if (uploadingAvatar) {
@@ -384,7 +400,9 @@ fun UserSettingsDrawer(
                                 ) {
                                     Text(
                                         text = me?.displayName
-                                            ?.ifBlank { "我" } ?: "我",
+                                            ?.ifBlank {
+                                                stringResource(R.string.ui_me)
+                                            } ?: stringResource(R.string.ui_me),
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -407,7 +425,7 @@ fun UserSettingsDrawer(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Filled.Edit,
-                                            contentDescription = "编辑资料",
+                                            contentDescription = stringResource(R.string.drawer_edit_profile),
                                             modifier = Modifier.size(16.dp),
                                             tint = MaterialTheme.colorScheme
                                                 .onSurfaceVariant
@@ -416,7 +434,7 @@ fun UserSettingsDrawer(
                                 }
                                 Text(
                                     text = me?.bio?.takeIf { it.isNotBlank() }
-                                        ?: "还没有个性签名，点编辑写一句吧",
+                                        ?: stringResource(R.string.drawer_no_bio),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
@@ -424,11 +442,12 @@ fun UserSettingsDrawer(
                                 )
                                 Spacer(Modifier.size(2.dp))
                                 Text(
-                                    text = "时区：${
+                                    text = stringResource(
+                                        R.string.drawer_timezone_avatar,
                                         me?.timezone?.takeIf {
                                             it.isNotBlank()
-                                        } ?: "跟随系统"
-                                    } · 点击头像更换",
+                                        } ?: stringResource(R.string.drawer_follow_system)
+                                    ),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -453,7 +472,7 @@ fun UserSettingsDrawer(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "当前服务器",
+                                    text = stringResource(R.string.drawer_current_server),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -496,7 +515,7 @@ fun UserSettingsDrawer(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "本地媒体缓存",
+                                    text = stringResource(R.string.drawer_local_cache),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -516,10 +535,46 @@ fun UserSettingsDrawer(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text("清理")
+                                Text(stringResource(R.string.drawer_clean))
                             }
                         }
                         Spacer(Modifier.size(10.dp))
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outlineVariant
+                        )
+                        Spacer(Modifier.size(10.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showLanguageDialog = true }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Language,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.drawer_language),
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = currentLanguage.nativeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = currentLanguage.nativeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Spacer(Modifier.size(8.dp))
                         HorizontalDivider(
                             color = MaterialTheme.colorScheme.outlineVariant
                         )
@@ -534,11 +589,11 @@ fun UserSettingsDrawer(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "后台新消息通知",
+                                    text = stringResource(R.string.drawer_notifications_title),
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Text(
-                                    text = "App 在后台或未打开会话时接收系统提醒",
+                                    text = stringResource(R.string.drawer_notifications_desc),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -559,11 +614,11 @@ fun UserSettingsDrawer(
                             Spacer(Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "后台常驻连接保活",
+                                    text = stringResource(R.string.drawer_keepalive_title),
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Text(
-                                    text = "低打扰前台服务，保持与 Bot 的实时连接",
+                                    text = stringResource(R.string.drawer_keepalive_desc),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -595,18 +650,18 @@ fun UserSettingsDrawer(
                                 Spacer(Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "全局模型与提供商设置",
+                                        text = stringResource(R.string.drawer_global_title),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Medium
                                     )
                                     Text(
-                                        text = "管理员专属：全局时区、提供商池与默认 LLM",
+                                        text = stringResource(R.string.drawer_global_desc),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Text(
-                                    text = "进入",
+                                    text = stringResource(R.string.drawer_enter),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.primary
                                 )
@@ -627,7 +682,7 @@ fun UserSettingsDrawer(
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text("退出登录")
+                            Text(stringResource(R.string.drawer_logout))
                         }
                     }
                 }
@@ -639,7 +694,7 @@ fun UserSettingsDrawer(
                 onDismissRequest = {
                     if (!savingProfile) showEditProfile = false
                 },
-                title = { Text("编辑资料") },
+                title = { Text(stringResource(R.string.drawer_edit_profile)) },
                 text = {
                     Column(
                         modifier = Modifier.verticalScroll(
@@ -650,20 +705,20 @@ fun UserSettingsDrawer(
                         OutlinedTextField(
                             value = displayNameDraft,
                             onValueChange = { displayNameDraft = it },
-                            label = { Text("昵称") },
+                            label = { Text(stringResource(R.string.drawer_nickname)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = bioDraft,
                             onValueChange = { bioDraft = it },
-                            label = { Text("个性签名") },
+                            label = { Text(stringResource(R.string.drawer_bio)) },
                             minLines = 2,
                             maxLines = 4,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "个人时区",
+                            text = stringResource(R.string.drawer_personal_timezone),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -675,16 +730,16 @@ fun UserSettingsDrawer(
                                 FilterChip(
                                     selected = timezoneDraft == value,
                                     onClick = { timezoneDraft = value },
-                                    label = { Text(label) }
+                                    label = { Text(if (value.isEmpty()) stringResource(R.string.drawer_follow_system) else label) }
                                 )
                             }
                         }
                         OutlinedTextField(
                             value = timezoneDraft,
                             onValueChange = { timezoneDraft = it },
-                            label = { Text("IANA 时区（留空跟随系统）") },
+                            label = { Text(stringResource(R.string.drawer_timezone_label)) },
                             placeholder = {
-                                Text("例如 Asia/Shanghai 或 UTC")
+                                Text(stringResource(R.string.drawer_timezone_example))
                             },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
@@ -697,7 +752,7 @@ fun UserSettingsDrawer(
                         onClick = {
                             val name = displayNameDraft.trim()
                             if (name.isEmpty()) {
-                                showToast(context, "昵称不能为空")
+                                showToast(context, context.getString(R.string.drawer_nickname_empty))
                             } else {
                                 savingProfile = true
                                 scope.launch {
@@ -712,7 +767,7 @@ fun UserSettingsDrawer(
                                                 )
                                         me = updated
                                         showEditProfile = false
-                                        showToast(context, "资料已更新")
+                                        showToast(context, context.getString(R.string.drawer_profile_updated))
                                         runCatching {
                                             container.chatRepository
                                                 .refreshBotsAndUsers()
@@ -720,9 +775,10 @@ fun UserSettingsDrawer(
                                     } catch (error: Exception) {
                                         showToast(
                                             context,
-                                            "保存失败：${
-                                                error.message ?: "请检查网络"
-                                            }"
+                                            context.getString(
+                                                R.string.common_save_failed,
+                                                localizedApiErrorMessage(context, error)
+                                            )
                                         )
                                     } finally {
                                         savingProfile = false
@@ -737,7 +793,7 @@ fun UserSettingsDrawer(
                                 strokeWidth = 2.dp
                             )
                         } else {
-                            Text("保存")
+                            Text(stringResource(R.string.common_save))
                         }
                     }
                 },
@@ -746,7 +802,7 @@ fun UserSettingsDrawer(
                         enabled = !savingProfile,
                         onClick = { showEditProfile = false }
                     ) {
-                        Text("取消")
+                        Text(stringResource(R.string.common_cancel))
                     }
                 }
             )
@@ -757,9 +813,9 @@ fun UserSettingsDrawer(
                 onDismissRequest = {
                     if (!loggingOut) showLogoutConfirm = false
                 },
-                title = { Text("退出登录") },
+                title = { Text(stringResource(R.string.drawer_logout)) },
                 text = {
-                    Text("退出后将清除本地聊天记录与个人缓存，确定要退出当前账号吗？")
+                    Text(stringResource(R.string.drawer_logout_confirm))
                 },
                 confirmButton = {
                     TextButton(
@@ -790,7 +846,7 @@ fun UserSettingsDrawer(
                             )
                         } else {
                             Text(
-                                "退出登录",
+                                stringResource(R.string.drawer_logout),
                                 color = MaterialTheme.colorScheme.error
                             )
                         }
@@ -801,9 +857,19 @@ fun UserSettingsDrawer(
                         enabled = !loggingOut,
                         onClick = { showLogoutConfirm = false }
                     ) {
-                        Text("取消")
+                        Text(stringResource(R.string.common_cancel))
                     }
                 }
+            )
+        }
+        if (showLanguageDialog) {
+            LanguageSelectionDialog(
+                currentTag = currentLanguage.tag,
+                onSelect = { language ->
+                    container.prefs.appLanguage = language.tag
+                    showLanguageDialog = false
+                },
+                onDismiss = { showLanguageDialog = false }
             )
         }
     }

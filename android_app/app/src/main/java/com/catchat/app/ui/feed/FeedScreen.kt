@@ -5,6 +5,9 @@
 )
 
 package com.catchat.app.ui.feed
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -99,6 +102,7 @@ fun FeedScreen(
     onOpenNotifications: () -> Unit = {},
     onOpenProfile: (String, String) -> Unit = { _, _ -> }
 ) {
+    val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val unreadNotifications by container.feedRepository
@@ -194,9 +198,9 @@ fun FeedScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("广场", fontWeight = FontWeight.Bold)
+                        Text(stringResource(R.string.feed_title), fontWeight = FontWeight.Bold)
                         Text(
-                            text = "朋友们的公开动态",
+                            text = stringResource(R.string.feed_subtitle),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -219,14 +223,14 @@ fun FeedScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Notifications,
-                                contentDescription = "互动通知"
+                                contentDescription = stringResource(R.string.feed_notifications)
                             )
                         }
                     }
                     IconButton(onClick = onComposePost) {
                         Icon(
                             imageVector = Icons.Filled.Add,
-                            contentDescription = "发布动态"
+                            contentDescription = stringResource(R.string.feed_compose)
                         )
                     }
                 },
@@ -247,7 +251,7 @@ fun FeedScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = "搜索动态或 #话题",
+                placeholder = stringResource(R.string.feed_search_placeholder),
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Filled.Search,
@@ -267,7 +271,7 @@ fun FeedScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "清除筛选",
+                                contentDescription = stringResource(R.string.feed_clear_filter),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -296,7 +300,7 @@ fun FeedScreen(
                     }
                     if (filter.query.isNotBlank()) {
                         Text(
-                            text = "关键词：${filter.query}",
+                            text = stringResource(R.string.feed_keyword, filter.query),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -307,7 +311,7 @@ fun FeedScreen(
                         Spacer(Modifier.weight(1f))
                     }
                     TextButton(onClick = { searchText = "" }) {
-                        Text("清除筛选")
+                        Text(stringResource(R.string.feed_clear_filter))
                     }
                 }
             }
@@ -351,15 +355,15 @@ fun FeedScreen(
                                 Spacer(Modifier.height(10.dp))
                                 Text(
                                     text = if (filter.tag.isNotBlank() || filter.query.isNotBlank()) {
-                                        "没有找到相关动态"
+                                        stringResource(R.string.feed_empty_search)
                                     } else {
-                                        "广场还很安静"
+                                        stringResource(R.string.feed_empty)
                                     },
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 if (filter.tag.isBlank() && filter.query.isBlank()) {
                                     Text(
-                                        text = "点击右上角 + 发布第一条动态吧",
+                                        text = stringResource(R.string.feed_empty_hint),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                                     )
@@ -385,7 +389,7 @@ fun FeedScreen(
                                 post = post,
                                 displayName = liveBot?.displayName?.takeIf { it.isNotBlank() }
                                     ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
-                                    ?: post.authorName.ifBlank { "朋友" },
+                                    ?: post.authorName.ifBlank { stringResource(R.string.feed_friend) },
                                 avatarUrl = liveBot?.avatarUrl
                                     ?: liveUser?.avatarUrl
                                     ?: post.authorAvatarUrl,
@@ -419,10 +423,10 @@ fun FeedScreen(
                                         strokeWidth = 2.dp
                                     )
                                     hasMore -> TextButton(onClick = { loadMore() }) {
-                                        Text("加载更多")
+                                        Text(stringResource(R.string.feed_load_more))
                                     }
                                     else -> Text(
-                                        text = "没有更多了",
+                                        text = stringResource(R.string.feed_no_more),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -512,7 +516,6 @@ private fun FeedPostCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(50))
                         .clickable { onOpenAuthorProfile() }
                 ) {
                     UserAvatar(
@@ -536,7 +539,7 @@ private fun FeedPostCard(
                     )
                     Spacer(Modifier.height(1.dp))
                     Text(
-                        text = formatRelativeTime(post.createdAt),
+                        text = formatRelativeTime(LocalContext.current, post.createdAt),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -590,7 +593,7 @@ private fun FeedPostCard(
                         } else {
                             Icons.Filled.FavoriteBorder
                         },
-                        contentDescription = if (post.likedByMe) "取消点赞" else "点赞",
+                        contentDescription = stringResource(if (post.likedByMe) R.string.feed_unlike else R.string.feed_like),
                         tint = if (post.likedByMe) {
                             Color(0xFFFF4D6D)
                         } else {
@@ -618,7 +621,7 @@ private fun FeedPostCard(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Comment,
-                        contentDescription = "评论",
+                        contentDescription = stringResource(R.string.feed_comment),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(20.dp)
                     )
@@ -646,7 +649,7 @@ fun FeedImageGrid(
         val attachment = images.first()
         AuthImage(
             model = attachment.url,
-            contentDescription = attachment.filename.ifBlank { "动态图片" },
+            contentDescription = attachment.filename.ifBlank { stringResource(R.string.feed_image_desc) },
             modifier = Modifier
                 .fillMaxWidth(0.78f)
                 .aspectRatio(4f / 3f),
@@ -668,7 +671,7 @@ fun FeedImageGrid(
                     rowItems.forEach { attachment ->
                         AuthImage(
                             model = attachment.url,
-                            contentDescription = attachment.filename.ifBlank { "动态图片" },
+                            contentDescription = attachment.filename.ifBlank { stringResource(R.string.feed_image_desc) },
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f),

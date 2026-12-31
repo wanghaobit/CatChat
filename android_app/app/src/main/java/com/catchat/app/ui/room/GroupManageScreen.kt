@@ -1,6 +1,8 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.room
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -141,12 +143,12 @@ fun GroupManageScreen(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text("群管理", fontWeight = FontWeight.SemiBold) },
+                title = { Text(stringResource(R.string.group_manage_title), fontWeight = FontWeight.SemiBold) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -188,13 +190,13 @@ fun GroupManageScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "群聊名称",
+                                    text = stringResource(R.string.group_name_label),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Spacer(Modifier.size(2.dp))
                                 Text(
-                                    text = conversation?.title?.takeIf { it.isNotBlank() } ?: "群聊",
+                                    text = conversation?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.group_title),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 2,
@@ -203,9 +205,9 @@ fun GroupManageScreen(
                                 Spacer(Modifier.size(4.dp))
                                 Text(
                                     text = if (canManage) {
-                                        "群主与管理员可以修改群名称、成员与互动设置"
+                                        stringResource(R.string.group_manage_subtitle)
                                     } else {
-                                        "仅群主或管理员可修改群资料"
+                                        stringResource(R.string.group_manage_only_admin)
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -220,7 +222,7 @@ fun GroupManageScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.Edit,
-                                        contentDescription = "修改群名称"
+                                        contentDescription = stringResource(R.string.group_manage_change_name)
                                     )
                                 }
                             }
@@ -236,7 +238,7 @@ fun GroupManageScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "群成员（${members.size}）",
+                            text = stringResource(R.string.group_manage_members_count, members.size),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
@@ -254,7 +256,7 @@ fun GroupManageScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("邀请新成员")
+                                Text(stringResource(R.string.group_manage_invite))
                             }
                         }
                     }
@@ -270,7 +272,7 @@ fun GroupManageScreen(
                     val liveUser: UserEntity? = userMap[member.profile.id]
                     val displayName = liveBot?.displayName?.takeIf { it.isNotBlank() }
                         ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
-                        ?: member.profile.displayName.ifBlank { "成员" }
+                        ?: member.profile.displayName.ifBlank { stringResource(R.string.chat_members) }
                     val avatarUrl = liveBot?.avatarUrl
                         ?: liveUser?.avatarUrl
                         ?: member.profile.avatarUrl
@@ -278,8 +280,8 @@ fun GroupManageScreen(
                         ?: liveUser?.online
                         ?: member.profile.online
                     val roleLabel = when (member.role) {
-                        "owner" -> "群主"
-                        "admin" -> "管理员"
+                        "owner" -> stringResource(R.string.group_manage_owner)
+                        "admin" -> stringResource(R.string.group_manage_admin)
                         else -> null
                     }
                     Surface(
@@ -303,7 +305,7 @@ fun GroupManageScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = if (isSelf) "$displayName（我）" else displayName,
+                                        text = if (isSelf) stringResource(R.string.group_manage_me_suffix, displayName) else displayName,
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.Medium,
                                         maxLines = 1,
@@ -332,7 +334,7 @@ fun GroupManageScreen(
                                 IconButton(onClick = { removingMember = member }) {
                                     Icon(
                                         imageVector = Icons.Filled.Delete,
-                                        contentDescription = "移除成员",
+                                        contentDescription = stringResource(R.string.group_manage_remove),
                                         tint = MaterialTheme.colorScheme.error
                                     )
                                 }
@@ -354,7 +356,7 @@ fun GroupManageScreen(
                                 .fillMaxWidth()
                                 .padding(top = 4.dp)
                         ) {
-                            Text("退出群聊")
+                            Text(stringResource(R.string.group_manage_leave))
                         }
                     }
                 }
@@ -383,7 +385,7 @@ fun GroupManageScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "高级设置",
+                                    text = stringResource(R.string.group_manage_advanced),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.weight(1f)
@@ -394,7 +396,7 @@ fun GroupManageScreen(
                                     } else {
                                         Icons.Filled.ExpandMore
                                     },
-                                    contentDescription = if (settingsExpanded) "收起" else "展开"
+                                    contentDescription = stringResource(if (settingsExpanded) R.string.group_manage_collapse else R.string.group_manage_expand)
                                 )
                             }
                             if (settingsExpanded) {
@@ -409,20 +411,20 @@ fun GroupManageScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = "群聊自主互动",
+                                            text = stringResource(R.string.group_manage_autonomy),
                                             style = MaterialTheme.typography.bodyLarge,
                                             fontWeight = FontWeight.Medium
                                         )
                                         Spacer(Modifier.size(2.dp))
                                         Text(
-                                            text = "开启后群里的伙伴可以自然接话、发起话题；关闭后仅在 @ 时回复。",
+                                            text = stringResource(R.string.group_manage_autonomy_desc),
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                         if (!canManage) {
                                             Spacer(Modifier.size(4.dp))
                                             Text(
-                                                text = "仅群主或管理员可修改",
+                                                text = stringResource(R.string.group_only_admin_short),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
@@ -455,15 +457,15 @@ fun GroupManageScreen(
                                                             showToast(
                                                                 context,
                                                                 if (updated.autonomyEnabled) {
-                                                                    "已开启群聊自主互动"
+                                                                    context.getString(R.string.group_manage_autonomy_on)
                                                                 } else {
-                                                                    "已关闭群聊自主互动"
+                                                                    context.getString(R.string.group_manage_autonomy_off)
                                                                 }
                                                             )
                                                         } catch (error: Exception) {
                                                             showToast(
                                                                 context,
-                                                                "设置更新失败：${error.message ?: "请检查网络"}"
+                                                                context.getString(R.string.group_manage_settings_failed, error.message ?: context.getString(R.string.common_check_network))
                                                             )
                                                         } finally {
                                                             togglingAutonomy = false
@@ -485,12 +487,12 @@ fun GroupManageScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = "异常熔断阈值",
+                                        text = stringResource(R.string.group_manage_breaker),
                                         style = MaterialTheme.typography.bodyMedium,
                                         modifier = Modifier.weight(1f)
                                     )
                                     Text(
-                                        text = "${currentSettings.emergencyMaxBotStreak} 条连续伙伴消息",
+                                        text = stringResource(R.string.group_manage_breaker_value, currentSettings.emergencyMaxBotStreak),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -506,13 +508,13 @@ fun GroupManageScreen(
     if (showTitleDialog) {
         AlertDialog(
             onDismissRequest = { if (!updatingTitle) showTitleDialog = false },
-            title = { Text("修改群名称") },
+            title = { Text(stringResource(R.string.group_manage_change_name)) },
             text = {
                 OutlinedTextField(
                     value = titleDraft,
                     onValueChange = { titleDraft = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("群名称") },
+                    label = { Text(stringResource(R.string.chats_group_name)) },
                     singleLine = true
                 )
             },
@@ -522,7 +524,7 @@ fun GroupManageScreen(
                     onClick = {
                         val newTitle = titleDraft.trim()
                         if (newTitle.isEmpty()) {
-                            showToast(context, "群名称不能为空")
+                            showToast(context, context.getString(R.string.group_manage_name_required))
                         } else {
                             updatingTitle = true
                             scope.launch {
@@ -533,11 +535,11 @@ fun GroupManageScreen(
                                     )
                                     container.chatRepository.upsertConversationDto(updated)
                                     showTitleDialog = false
-                                    showToast(context, "群名称已更新")
+                                    showToast(context, context.getString(R.string.group_manage_name_updated))
                                 } catch (error: Exception) {
                                     showToast(
                                         context,
-                                        "修改失败：${error.message ?: "请检查网络"}"
+                                        context.getString(R.string.group_manage_update_failed, error.message ?: context.getString(R.string.common_check_network))
                                     )
                                 } finally {
                                     updatingTitle = false
@@ -552,7 +554,7 @@ fun GroupManageScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("保存")
+                        Text(stringResource(R.string.common_save))
                     }
                 }
             },
@@ -561,7 +563,7 @@ fun GroupManageScreen(
                     enabled = !updatingTitle,
                     onClick = { showTitleDialog = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -570,7 +572,7 @@ fun GroupManageScreen(
     if (showInviteDialog) {
         AlertDialog(
             onDismissRequest = { if (!inviting) showInviteDialog = false },
-            title = { Text("邀请新成员") },
+            title = { Text(stringResource(R.string.group_manage_invite)) },
             text = {
                 MultiFriendSelectionList(
                     friends = inviteCandidates,
@@ -591,7 +593,7 @@ fun GroupManageScreen(
                     enabled = !inviting && inviteSelectedKeys.isNotEmpty(),
                     onClick = {
                         if (inviteSelectedKeys.isEmpty()) {
-                            showToast(context, "请至少选择一位好友")
+                            showToast(context, context.getString(R.string.group_manage_invite_required))
                         } else {
                             val selected = inviteCandidates.filter {
                                 friendKey(it) in inviteSelectedKeys
@@ -609,11 +611,11 @@ fun GroupManageScreen(
                                     container.chatRepository.upsertConversationDto(updated)
                                     showInviteDialog = false
                                     inviteSelectedKeys = emptySet()
-                                    showToast(context, "已邀请 ${selected.size} 位成员")
+                                    showToast(context, context.getString(R.string.group_manage_invited, selected.size))
                                 } catch (error: Exception) {
                                     showToast(
                                         context,
-                                        "邀请失败：${error.message ?: "请检查网络"}"
+                                        context.getString(R.string.group_manage_invite_failed, error.message ?: context.getString(R.string.common_check_network))
                                     )
                                 } finally {
                                     inviting = false
@@ -628,7 +630,7 @@ fun GroupManageScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("邀请")
+                        Text(stringResource(R.string.common_invite))
                     }
                 }
             },
@@ -637,18 +639,18 @@ fun GroupManageScreen(
                     enabled = !inviting,
                     onClick = { showInviteDialog = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
     }
 
     removingMember?.let { member ->
-        val displayName = member.profile.displayName.ifBlank { "该成员" }
+        val displayName = member.profile.displayName.ifBlank { stringResource(R.string.group_manage_this_member) }
         AlertDialog(
             onDismissRequest = { if (!removingInProgress) removingMember = null },
-            title = { Text("移除成员") },
-            text = { Text("确定将 $displayName 移出群聊吗？") },
+            title = { Text(stringResource(R.string.group_manage_remove)) },
+            text = { Text(stringResource(R.string.group_manage_remove_confirm, displayName)) },
             confirmButton = {
                 TextButton(
                     enabled = !removingInProgress,
@@ -663,11 +665,11 @@ fun GroupManageScreen(
                                 )
                                 container.chatRepository.upsertConversationDto(updated)
                                 removingMember = null
-                                showToast(context, "已移除 $displayName")
+                                showToast(context, context.getString(R.string.group_manage_removed, displayName))
                             } catch (error: Exception) {
                                 showToast(
                                     context,
-                                    "移除失败：${error.message ?: "请检查网络"}"
+                                    context.getString(R.string.group_manage_remove_failed, error.message ?: context.getString(R.string.common_check_network))
                                 )
                             } finally {
                                 removingInProgress = false
@@ -681,7 +683,7 @@ fun GroupManageScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("移除", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.group_manage_remove), color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -690,7 +692,7 @@ fun GroupManageScreen(
                     enabled = !removingInProgress,
                     onClick = { removingMember = null }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -699,15 +701,15 @@ fun GroupManageScreen(
     if (showExitConfirm) {
         AlertDialog(
             onDismissRequest = { if (!leaving) showExitConfirm = false },
-            title = { Text("退出群聊") },
-            text = { Text("退出后将不再接收该群消息，确定退出吗？") },
+            title = { Text(stringResource(R.string.group_manage_leave)) },
+            text = { Text(stringResource(R.string.group_manage_leave_confirm)) },
             confirmButton = {
                 TextButton(
                     enabled = !leaving,
                     onClick = {
                         val uid = currentUserId
                         if (uid.isNullOrBlank()) {
-                            showToast(context, "无法获取当前用户信息")
+                            showToast(context, context.getString(R.string.group_manage_no_user))
                         } else {
                             leaving = true
                             scope.launch {
@@ -725,7 +727,7 @@ fun GroupManageScreen(
                                 } catch (error: Exception) {
                                     showToast(
                                         context,
-                                        "退出失败：${error.message ?: "请检查网络"}"
+                                        context.getString(R.string.group_manage_leave_failed, error.message ?: context.getString(R.string.common_check_network))
                                     )
                                 } finally {
                                     leaving = false
@@ -740,7 +742,7 @@ fun GroupManageScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("退出", color = MaterialTheme.colorScheme.error)
+                        Text(stringResource(R.string.common_exit), color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -749,7 +751,7 @@ fun GroupManageScreen(
                     enabled = !leaving,
                     onClick = { showExitConfirm = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -758,7 +760,7 @@ fun GroupManageScreen(
 
 @Composable
 private fun RoleBadge(label: String) {
-    val isOwner = label == "群主"
+    val isOwner = label == stringResource(R.string.group_manage_owner)
     val containerColor = if (isOwner) {
         MaterialTheme.colorScheme.primaryContainer
     } else {

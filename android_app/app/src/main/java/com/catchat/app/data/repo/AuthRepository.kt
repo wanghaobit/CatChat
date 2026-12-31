@@ -18,7 +18,8 @@ class AuthRepository(
     private val database: CatChatDatabase? = null,
     private val chatRepository: ChatRepository? = null,
     private val feedRepository: FeedRepository? = null,
-    private val imageLoader: ImageLoader? = null
+    private val imageLoader: ImageLoader? = null,
+    private val avatarCacheSaver: (suspend (String?) -> String?)? = null
 ) {
     suspend fun healthCheck(serverUrl: String): HealthResponse =
         ApiClient(serverUrl, prefs.accessToken).health()
@@ -44,6 +45,12 @@ class AuthRepository(
             newServerUrl = normalized,
             newUserId = response.user.id
         )
+        if (
+            previousServerUrl.isNotBlank() &&
+            previousServerUrl != normalized
+        ) {
+            prefs.clearLastLoginAvatarCache()
+        }
         if (identityChanged) {
             clearLocalAccountData()
         }
@@ -51,12 +58,14 @@ class AuthRepository(
         // performs the single connect() + syncAll() + refreshFeed().
         realtimeClient.disconnect()
         prefs.saveLogin(normalized, response.accessToken, response.user)
+        cacheLoginAvatarFor(response.user)
         return response.user
     }
 
     suspend fun refreshMe(): UserProfile {
         val user = apiClient.getMe()
         prefs.saveUser(user)
+        cacheLoginAvatarFor(user)
         return user
     }
 
@@ -73,7 +82,30 @@ class AuthRepository(
             timezone = timezone
         )
         prefs.saveUser(user)
+        cacheLoginAvatarFor(user)
         return user
+    }
+
+    private suspend fun cacheLoginAvatarFor(user: UserProfile) {
+        val url = user.avatarUrl?.trim().orEmpty()
+        if (url.isEmpty()) {
+            prefs.lastLoginAvatarPath = null
+            prefs.lastLoginAvatarUrl = null
+            return
+        }
+        val existingPath = prefs.lastLoginAvatarPath
+        if (
+            prefs.lastLoginAvatarUrl == url &&
+            !existingPath.isNullOrBlank() &&
+            runCatching { java.io.File(existingPath).isFile }.getOrDefault(false)
+        ) {
+            return
+        }
+        val savedPath = runCatching { avatarCacheSaver?.invoke(url) }.getOrNull()
+        if (!savedPath.isNullOrBlank()) {
+            prefs.lastLoginAvatarPath = savedPath
+        }
+        prefs.lastLoginAvatarUrl = url
     }
 
     suspend fun updateMeAvatar(avatarUploadId: String): UserProfile =

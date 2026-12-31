@@ -99,7 +99,10 @@ class AppContainer(context: Context) {
         database = database,
         chatRepository = chatRepository,
         feedRepository = feedRepository,
-        imageLoader = imageLoader
+        imageLoader = imageLoader,
+        avatarCacheSaver = { url ->
+            if (url.isNullOrBlank()) null else mediaRepository.cacheLoginAvatar(url)
+        }
     )
 
     init {

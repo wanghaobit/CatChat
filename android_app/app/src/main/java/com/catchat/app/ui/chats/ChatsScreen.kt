@@ -4,6 +4,10 @@
 )
 
 package com.catchat.app.ui.chats
+import android.content.Context
+import com.catchat.app.ui.common.localizedApiErrorMessage
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -149,7 +153,7 @@ fun ChatsScreen(
                 container.chatRepository.refreshBotsAndUsers()
             }
             if (result.isFailure) {
-                showToast(context, "刷新失败，请检查网络连接")
+                showToast(context, context.getString(R.string.chats_refresh_failed))
             }
             refreshing = false
         }
@@ -167,7 +171,7 @@ fun ChatsScreen(
                 showDirectPicker = false
                 onOpenChat(conversation.id, null)
             } catch (error: Exception) {
-                showToast(context, "发起私聊失败：${error.message ?: "请检查网络"}")
+                showToast(context, context.getString(R.string.chats_open_dm_failed, localizedApiErrorMessage(context, error)))
             } finally {
                 creatingConversation = false
             }
@@ -181,7 +185,7 @@ fun ChatsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "消息",
+                        text = stringResource(R.string.chats_title),
                         fontWeight = FontWeight.Bold
                     )
                 },
@@ -190,7 +194,7 @@ fun ChatsScreen(
                         UserAvatar(
                             url = me?.avatarUrl,
                             displayName = me?.displayName
-                                ?.ifBlank { "我" } ?: "我",
+                                ?.ifBlank { context.getString(R.string.ui_me) } ?: context.getString(R.string.ui_me),
                             size = 34.dp
                         )
                     }
@@ -200,7 +204,7 @@ fun ChatsScreen(
                         IconButton(onClick = { plusMenuExpanded = true }) {
                             Icon(
                                 imageVector = Icons.Filled.Add,
-                                contentDescription = "新建会话"
+                                contentDescription = context.getString(R.string.chats_new_conversation)
                             )
                         }
                         DropdownMenu(
@@ -208,7 +212,7 @@ fun ChatsScreen(
                             onDismissRequest = { plusMenuExpanded = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text("发起私聊") },
+                                text = { Text(stringResource(R.string.chats_start_dm)) },
                                 leadingIcon = {
                                     Icon(Icons.Filled.Person, contentDescription = null)
                                 },
@@ -218,7 +222,7 @@ fun ChatsScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("创建群聊") },
+                                text = { Text(stringResource(R.string.chats_create_group)) },
                                 leadingIcon = {
                                     Icon(Icons.Filled.Group, contentDescription = null)
                                 },
@@ -247,7 +251,7 @@ fun ChatsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                placeholder = "搜索聊天记录",
+                placeholder = context.getString(R.string.chats_search_history),
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Filled.Search,
@@ -267,7 +271,7 @@ fun ChatsScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
-                                contentDescription = "清除搜索",
+                                contentDescription = stringResource(R.string.chats_clear_search),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp)
                             )
@@ -298,7 +302,7 @@ fun ChatsScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "没有找到相关聊天记录",
+                            text = stringResource(R.string.chats_search_empty),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -317,7 +321,7 @@ fun ChatsScreen(
                             val conversation = conversationsById[message.conversationId]
                             val conversationName = conversation?.let {
                                 conversationTitle(it, currentUserId)
-                            } ?: "会话"
+                            } ?: context.getString(R.string.chats_conversations)
                             SearchResultRow(
                                 message = message,
                                 conversationName = conversationName,
@@ -351,11 +355,11 @@ fun ChatsScreen(
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Text(
-                                    text = "还没有会话",
+                                    text = stringResource(R.string.chats_empty),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    text = "点击右上角 + 找朋友聊聊吧",
+                                    text = stringResource(R.string.chats_empty_hint),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                                 )
@@ -385,9 +389,9 @@ fun ChatsScreen(
 
     if (showDirectPicker) {
         SingleFriendPickerDialog(
-            title = "发起私聊",
+            title = context.getString(R.string.chats_start_dm),
             friends = friends,
-            emptyHint = "还没有好友，请稍后刷新",
+            emptyHint = context.getString(R.string.chats_no_friends),
             onDismiss = { if (!creatingConversation) showDirectPicker = false },
             onSelect = { friend -> startDirectChat(friend) }
         )
@@ -400,19 +404,19 @@ fun ChatsScreen(
             onDismissRequest = {
                 if (!creatingConversation) showGroupDialog = false
             },
-            title = { Text("创建群聊") },
+            title = { Text(stringResource(R.string.chats_create_group)) },
             text = {
                 Column {
                     OutlinedTextField(
                         value = groupTitle,
                         onValueChange = { groupTitle = it },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("群名称") },
+                        label = { Text(stringResource(R.string.chats_group_name)) },
                         singleLine = true
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        text = "选择成员（好友与伙伴）",
+                        text = stringResource(R.string.chats_pick_members),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -437,9 +441,9 @@ fun ChatsScreen(
                     onClick = {
                         val title = groupTitle.trim()
                         if (title.isEmpty()) {
-                            showToast(context, "请输入群名称")
+                            showToast(context, context.getString(R.string.chats_group_name_required))
                         } else if (selectedKeys.isEmpty()) {
-                            showToast(context, "请至少选择一位成员")
+                            showToast(context, context.getString(R.string.chats_pick_member_required))
                         } else {
                             val selected = friends.filter { friendKey(it) in selectedKeys }
                             val userIds = selected.filter { it.type == "user" }.map { it.id }
@@ -454,7 +458,7 @@ fun ChatsScreen(
                                 } catch (error: Exception) {
                                     showToast(
                                         context,
-                                        "创建群聊失败：${error.message ?: "请检查网络"}"
+                                        context.getString(R.string.chats_create_group_failed, localizedApiErrorMessage(context, error))
                                     )
                                 } finally {
                                     creatingConversation = false
@@ -469,7 +473,7 @@ fun ChatsScreen(
                             strokeWidth = 2.dp
                         )
                     } else {
-                        Text("创建")
+                        Text(stringResource(R.string.common_create))
                     }
                 }
             },
@@ -478,7 +482,7 @@ fun ChatsScreen(
                     enabled = !creatingConversation,
                     onClick = { showGroupDialog = false }
                 ) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -507,7 +511,7 @@ fun ChatsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = if (conversation.isPinned) "取消置顶" else "置顶会话",
+                            text = if (conversation.isPinned) context.getString(R.string.chats_unpin) else context.getString(R.string.chats_pin),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -522,14 +526,14 @@ fun ChatsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "标为已读",
+                            text = context.getString(R.string.chats_mark_read),
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { menuConversation = null }) { Text("取消") }
+                TextButton(onClick = { menuConversation = null }) { Text(stringResource(R.string.common_cancel)) }
             }
         )
     }
@@ -544,6 +548,7 @@ private fun ConversationListItem(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val isGroup = conversation.type == "group"
     val members = remember(conversation.membersJson) {
         parseMembers(conversation.membersJson)
@@ -555,13 +560,13 @@ private fun ConversationListItem(
     val liveBot = otherId?.let { botsById[it] }
     val liveUser = otherId?.let { usersById[it] }
     val displayName = if (isGroup) {
-        conversation.title?.takeIf { it.isNotBlank() } ?: "群聊"
+        conversation.title?.takeIf { it.isNotBlank() } ?: context.getString(R.string.ui_group)
     } else {
         liveBot?.displayName?.takeIf { it.isNotBlank() }
             ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
             ?: other?.profile?.displayName?.takeIf { it.isNotBlank() }
             ?: conversation.title?.takeIf { it.isNotBlank() }
-            ?: "私聊"
+            ?: context.getString(R.string.ui_direct)
     }
     val avatarUrl = if (isGroup) {
         conversation.avatarUrl
@@ -576,7 +581,7 @@ private fun ConversationListItem(
     val hasDraft = conversation.draftText.isNotBlank()
     val preview = when {
         hasDraft -> formatDraftPreview(conversation.draftText)
-        else -> conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: "暂无消息"
+        else -> conversation.lastMessagePreview?.takeIf { it.isNotBlank() } ?: context.getString(R.string.chats_no_messages)
     }
     val timeText = formatRelativeTime(
         maxOf(
@@ -624,7 +629,7 @@ private fun ConversationListItem(
                     if (conversation.isPinned) {
                         Icon(
                             imageVector = Icons.Filled.PushPin,
-                            contentDescription = "置顶",
+                            contentDescription = context.getString(R.string.chats_pinned),
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(14.dp)
                         )
@@ -700,6 +705,7 @@ private fun SearchResultRow(
     conversationName: String,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -712,14 +718,14 @@ private fun SearchResultRow(
         Row(verticalAlignment = Alignment.CenterVertically) {
             UserAvatar(
                 url = message.senderAvatarUrl,
-                displayName = message.senderName.ifBlank { "好友" },
+                displayName = message.senderName.ifBlank { context.getString(R.string.ui_friend) },
                 size = 36.dp
             )
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = message.senderName.ifBlank { "好友" },
+                        text = message.senderName.ifBlank { context.getString(R.string.ui_friend) },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -735,14 +741,14 @@ private fun SearchResultRow(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = formatChatTime(message.createdAt),
+                        text = formatChatTime(context, message.createdAt),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = messagePreviewForSearch(message),
+                    text = messagePreviewForSearch(message, context),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
@@ -753,13 +759,13 @@ private fun SearchResultRow(
     }
 }
 
-private fun messagePreviewForSearch(message: MessageEntity): String {
+private fun messagePreviewForSearch(message: MessageEntity, context: Context): String {
     val text = message.text?.trim().orEmpty()
     return when {
         text.isNotEmpty() -> text
-        message.messageType == "image" -> "[图片]"
-        message.messageType == "audio" -> "[语音]"
-        message.messageType == "file" -> "[文件]"
-        else -> "[消息]"
+        message.messageType == "image" -> context.getString(R.string.chats_preview_image)
+        message.messageType == "audio" -> context.getString(R.string.chats_preview_voice)
+        message.messageType == "file" -> context.getString(R.string.chats_preview_file)
+        else -> context.getString(R.string.chats_preview_message)
     }
 }

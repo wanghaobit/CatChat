@@ -4,6 +4,9 @@
 )
 
 package com.catchat.app.ui.room
+import com.catchat.app.ui.common.languageTagFor
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -87,9 +90,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class HistoryTab(val label: String) {
-    ALL("全部"),
-    IMAGES("图片"),
-    FILES("文件")
+    ALL(""),
+    IMAGES(""),
+    FILES("")
 }
 
 @Composable
@@ -117,7 +120,7 @@ fun ChatSearchScreen(
         )
     }.collectAsState(initial = emptyList())
     val currentUserId = remember { container.prefs.currentUser()?.id }
-    val title = conversation?.let { conversationTitle(it, currentUserId) } ?: "聊天"
+    val title = conversation?.let { conversationTitle(it, currentUserId) } ?: stringResource(R.string.chat_title)
 
     var tab by remember { mutableStateOf(HistoryTab.ALL) }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -231,7 +234,7 @@ fun ChatSearchScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("聊天记录管理", fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.chat_search_title), fontWeight = FontWeight.SemiBold)
                         Text(
                             text = title,
                             style = MaterialTheme.typography.labelSmall,
@@ -245,7 +248,7 @@ fun ChatSearchScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -253,7 +256,7 @@ fun ChatSearchScreen(
                     IconButton(onClick = { showClearConfirm = true }) {
                         Icon(
                             imageVector = Icons.Filled.Delete,
-                            contentDescription = "清空本会话本地记录"
+                            contentDescription = stringResource(R.string.chat_search_clear_local)
                         )
                     }
                 },
@@ -273,7 +276,17 @@ fun ChatSearchScreen(
                     Tab(
                         selected = tab == item,
                         onClick = { tab = item },
-                        text = { Text(item.label) }
+                        text = {
+                                Text(
+                                    stringResource(
+                                        when (item) {
+                                            HistoryTab.ALL -> R.string.search_all
+                                            HistoryTab.IMAGES -> R.string.search_images
+                                            HistoryTab.FILES -> R.string.search_files
+                                        }
+                                    )
+                                )
+                            }
                     )
                 }
             }
@@ -318,10 +331,10 @@ fun ChatSearchScreen(
     if (showClearConfirm) {
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
-            title = { Text("清空本会话本地记录") },
+            title = { Text(stringResource(R.string.chat_search_clear_local)) },
             text = {
                 Text(
-                    "将仅隐藏本机保存的该会话聊天记录，不会删除服务端历史，也不会通知其他成员。确定继续吗？"
+                    stringResource(R.string.chat_search_clear_confirm)
                 )
             },
             confirmButton = {
@@ -333,19 +346,19 @@ fun ChatSearchScreen(
                                 container.chatRepository
                                     .clearLocalConversationHistory(conversationId)
                             }.onSuccess {
-                                showToast(context, "已清空本会话本地记录")
+                                showToast(context, context.getString(R.string.chat_search_cleared))
                             }.onFailure {
-                                showToast(context, "清空失败，请稍后重试")
+                                showToast(context, context.getString(R.string.chat_search_clear_failed))
                             }
                         }
                     }
                 ) {
-                    Text("清空", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.chat_search_clear), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) {
-                    Text("取消")
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -393,14 +406,14 @@ private fun SearchAllTab(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
-            placeholder = { Text("输入关键词搜索聊天记录") },
+            placeholder = { Text(stringResource(R.string.chat_search_placeholder)) },
             leadingIcon = {
                 Icon(Icons.Filled.Search, contentDescription = null)
             },
             trailingIcon = {
                 if (query.isNotEmpty()) {
                     IconButton(onClick = { onQueryChange("") }) {
-                        Icon(Icons.Filled.Close, contentDescription = "清除")
+                        Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.chats_clear_search))
                     }
                 }
             },
@@ -415,9 +428,9 @@ private fun SearchAllTab(
         ) {
             Text(
                 text = when {
-                    query.isBlank() -> "本地离线记录随时可查"
-                    localSearching -> "正在搜索本地记录…"
-                    else -> "本地匹配 ${results.size} 条"
+                    query.isBlank() -> stringResource(R.string.chat_search_local_hint)
+                    localSearching -> stringResource(R.string.chat_search_searching_local)
+                    else -> stringResource(R.string.chat_search_local_matches, results.size)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -435,13 +448,13 @@ private fun SearchAllTab(
                         )
                         Spacer(Modifier.width(6.dp))
                     }
-                    Text(if (remoteSearching) "搜索云端中…" else "同时搜索云端历史")
+                    Text(stringResource(if (remoteSearching) R.string.chat_search_searching_cloud else R.string.chat_search_search_cloud))
                 }
             }
         }
         if (remoteSearched && query.isNotBlank()) {
             Text(
-                text = "已完成云端历史搜索",
+                text = stringResource(R.string.chat_search_cloud_done),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
@@ -462,11 +475,11 @@ private fun SearchAllTab(
                         )
                         Spacer(Modifier.size(8.dp))
                         Text(
-                            text = "搜索聊天记录",
+                            text = stringResource(R.string.chat_search_title2),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "本地记录无需联网即可检索",
+                            text = stringResource(R.string.chat_search_local_offline),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                         )
@@ -480,11 +493,11 @@ private fun SearchAllTab(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "本地没有找到匹配的聊天记录",
+                            text = stringResource(R.string.chat_search_local_empty),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "可以试试“同时搜索云端历史”",
+                            text = stringResource(R.string.chat_search_try_cloud),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                         )
@@ -528,7 +541,8 @@ private fun ImageHistoryTab(
     onLoadMore: () -> Unit,
     onOpen: (MessageEntity) -> Unit
 ) {
-    val groups = remember(images) { groupMessagesByDate(images) }
+    val context = LocalContext.current
+    val groups = remember(images) { groupMessagesByDate(images, languageTag = languageTagFor(context)) }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -545,7 +559,7 @@ private fun ImageHistoryTab(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "暂无图片消息",
+                        text = stringResource(R.string.chat_search_no_images),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -579,7 +593,7 @@ private fun ImageHistoryTab(
                         val model: Any? = localFile ?: attachment?.url
                         AuthImage(
                             model = model,
-                            contentDescription = "图片历史",
+                            contentDescription = stringResource(R.string.chat_search_image_history),
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f),
@@ -614,9 +628,9 @@ private fun ImageHistoryTab(
                     }
                     Text(
                         when {
-                            loadingMore -> "正在加载云端图片…"
-                            !hasMore -> "已加载全部图片"
-                            else -> "加载更多云端图片"
+                            loadingMore -> stringResource(R.string.chat_search_loading_cloud_images)
+                            !hasMore -> stringResource(R.string.chat_search_all_images_loaded)
+                            else -> stringResource(R.string.chat_search_load_more_images)
                         }
                     )
                 }
@@ -658,7 +672,7 @@ private fun FileHistoryTab(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "暂无文件消息",
+                        text = stringResource(R.string.chat_search_no_files),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -674,7 +688,7 @@ private fun FileHistoryTab(
                 onClick = {
                     val attachment = parseSingleAttachment(message.attachmentJson)
                     val fileName = attachment?.filename?.takeIf { it.isNotBlank() }
-                        ?: "文件"
+                        ?: context.getString(R.string.media_file)
                     val mime = attachment?.mimeType?.takeIf { it.isNotBlank() }
                         ?: guessMimeType(fileName)
                     val localPath = message.localMediaPath
@@ -685,7 +699,7 @@ private fun FileHistoryTab(
                     } else {
                         val uploadId = attachment?.id.orEmpty()
                         if (uploadId.isBlank()) {
-                            showToast(context, "文件尚未上传完成")
+                            showToast(context, context.getString(R.string.media_file_not_ready))
                         } else {
                             scope.launch {
                                 val file = container.mediaRepository
@@ -693,7 +707,7 @@ private fun FileHistoryTab(
                                 if (file != null) {
                                     openFileWithSystem(context, file, mime)
                                 } else {
-                                    showToast(context, "文件下载失败，请稍后重试")
+                                    showToast(context, context.getString(R.string.media_file_failed))
                                 }
                             }
                         }
@@ -722,9 +736,9 @@ private fun FileHistoryTab(
                     }
                     Text(
                         when {
-                            loadingMore -> "正在加载云端文件…"
-                            !hasMore -> "已加载全部文件"
-                            else -> "加载更多云端文件"
+                            loadingMore -> stringResource(R.string.chat_search_loading_cloud_files)
+                            !hasMore -> stringResource(R.string.chat_search_all_files_loaded)
+                            else -> stringResource(R.string.chat_search_load_more_files)
                         }
                     )
                 }
@@ -740,10 +754,11 @@ private fun FileHistoryCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val attachment = remember(message.attachmentJson) {
         parseSingleAttachment(message.attachmentJson)
     }
-    val fileName = attachment?.filename?.takeIf { it.isNotBlank() } ?: "文件"
+    val fileName = attachment?.filename?.takeIf { it.isNotBlank() } ?: context.getString(R.string.media_file)
     val extension = MediaFileNames.extensionOf(fileName)
         .ifBlank { "FILE" }
         .uppercase(Locale.getDefault())
@@ -785,16 +800,16 @@ private fun FileHistoryCard(
             )
             Spacer(Modifier.size(2.dp))
             Text(
-                text = "${message.senderName.ifBlank { "好友" }} · ${
+                text = "${message.senderName.ifBlank { stringResource(R.string.ui_friend) }} · ${
                     formatByteSize(attachment?.sizeBytes ?: 0L)
-                } · ${formatChatTime(message.createdAt)}",
+                } · ${formatChatTime(context, message.createdAt)}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = formatDateGroupLabel(message.createdAt),
+                text = formatDateGroupLabel(context, message.createdAt),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
             )
@@ -802,7 +817,7 @@ private fun FileHistoryCard(
         Spacer(Modifier.width(8.dp))
         Icon(
             imageVector = Icons.Filled.FileDownload,
-            contentDescription = "下载并打开文件",
+            contentDescription = stringResource(R.string.media_download_open),
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(22.dp)
         )
@@ -815,6 +830,7 @@ private fun ChatSearchResultRow(
     query: String,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val fullText = messagePreviewText(message)
     val snippet = snippetAroundMatch(fullText, query)
     val highlighted = remember(snippet, query) {
@@ -835,14 +851,14 @@ private fun ChatSearchResultRow(
     ) {
         UserAvatar(
             url = message.senderAvatarUrl,
-            displayName = message.senderName.ifBlank { "好友" },
+            displayName = message.senderName.ifBlank { stringResource(R.string.ui_friend) },
             size = 38.dp
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = message.senderName.ifBlank { "好友" },
+                    text = message.senderName.ifBlank { stringResource(R.string.ui_friend) },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -850,7 +866,7 @@ private fun ChatSearchResultRow(
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = formatChatTime(message.createdAt),
+                    text = formatChatTime(context, message.createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -34,6 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 
@@ -104,7 +106,13 @@ class ChatRepository(
 
     private val activeConversations = mutableSetOf<String>()
     private val slashCommandCache = mutableMapOf<String, List<SlashCommandDescriptor>>()
+    private val fetchNewMessagesLocks = mutableMapOf<String, Mutex>()
     private var started = false
+
+    private fun fetchLock(conversationId: String): Mutex =
+        synchronized(fetchNewMessagesLocks) {
+            fetchNewMessagesLocks.getOrPut(conversationId) { Mutex() }
+        }
 
     fun observeConversation(conversationId: String): Flow<ConversationEntity?> =
         chatDao.observeConversation(conversationId)
@@ -700,35 +708,43 @@ class ChatRepository(
         limit: Int = 200,
         incrementUnreadIfNew: Boolean = true
     ) {
-        var cursor = chatDao.getMaxMessageCursor(conversationId)
-        var pages = 0
-        while (pages < MAX_MESSAGE_FETCH_PAGES) {
-            val response = apiClient.getMessages(
-                conversationId = conversationId,
-                after = cursor?.createdAt,
-                afterId = cursor?.id,
-                limit = limit
-            )
-            val messages = response.messages
-            if (messages.isEmpty()) break
-            for (message in messages) {
-                mergeIncomingMessage(message, incrementUnreadIfNew)
+        fetchLock(conversationId).withLock {
+            var cursor = chatDao.getMaxMessageCursor(conversationId)
+            val hadExistingCursor = cursor != null
+            val effectiveIncrementUnread =
+                incrementUnreadIfNew && hadExistingCursor
+            var pages = 0
+            while (pages < MAX_MESSAGE_FETCH_PAGES) {
+                val response = apiClient.getMessages(
+                    conversationId = conversationId,
+                    after = cursor?.createdAt,
+                    afterId = cursor?.id,
+                    limit = limit
+                )
+                val messages = response.messages
+                if (messages.isEmpty()) break
+                for (message in messages) {
+                    mergeIncomingMessage(
+                        message,
+                        effectiveIncrementUnread
+                    )
+                }
+                pages += 1
+                if (!response.hasMore) break
+                val last = messages.lastOrNull() ?: break
+                val nextCursor = MessageCursor(
+                    createdAt = last.createdAt,
+                    id = last.id
+                )
+                if (
+                    cursor != null &&
+                    nextCursor.createdAt == cursor.createdAt &&
+                    nextCursor.id == cursor.id
+                ) {
+                    break
+                }
+                cursor = nextCursor
             }
-            pages += 1
-            if (!response.hasMore) break
-            val last = messages.lastOrNull() ?: break
-            val nextCursor = MessageCursor(
-                createdAt = last.createdAt,
-                id = last.id
-            )
-            if (
-                cursor != null &&
-                nextCursor.createdAt == cursor.createdAt &&
-                nextCursor.id == cursor.id
-            ) {
-                break
-            }
-            cursor = nextCursor
         }
     }
 

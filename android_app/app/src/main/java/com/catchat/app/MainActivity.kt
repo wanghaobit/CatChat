@@ -2,8 +2,10 @@
 
 package com.catchat.app
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import java.util.Locale
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -42,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -51,6 +54,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -65,6 +70,8 @@ import com.catchat.app.ui.admin.AdminBotConfigScreen
 import com.catchat.app.ui.admin.AdminGlobalLlmScreen
 import com.catchat.app.ui.chats.ChatsScreen
 import com.catchat.app.ui.common.formatUnreadCount
+import com.catchat.app.ui.common.localizedContext
+import com.catchat.app.ui.common.resolveDefaultLanguage
 import com.catchat.app.ui.contacts.ContactsScreen
 import com.catchat.app.ui.feed.ComposePostScreen
 import com.catchat.app.ui.feed.FeedDetailScreen
@@ -105,6 +112,16 @@ private object Routes {
 }
 
 class MainActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        val app = newBase.applicationContext as? CatChatApp
+        val languageTag = runCatching {
+            app?.container?.prefs?.appLanguage
+        }.getOrNull().orEmpty().ifBlank {
+            resolveDefaultLanguage().tag
+        }
+        super.attachBaseContext(localizedContext(newBase, languageTag))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -114,8 +131,18 @@ class MainActivity : ComponentActivity() {
             runCatching { CatChatConnectionService.start(this) }
         }
         setContent {
-            CatChatTheme {
-                CatChatAppRoot(container)
+            val languageTag by container.prefs.appLanguageFlow.collectAsState()
+            val appContext = LocalContext.current.applicationContext
+            val localized = remember(languageTag) {
+                localizedContext(appContext, languageTag)
+            }
+            LaunchedEffect(languageTag) {
+                Locale.setDefault(Locale.forLanguageTag(languageTag))
+            }
+            CompositionLocalProvider(LocalContext provides localized) {
+                CatChatTheme {
+                    CatChatAppRoot(container)
+                }
             }
         }
     }
@@ -206,8 +233,10 @@ private fun MainShell(
 
     val bannerText: String? = when (connectionState) {
         ConnectionState.CONNECTED -> null
-        ConnectionState.CONNECTING, ConnectionState.RECONNECTING -> "连接中…"
-        ConnectionState.DISCONNECTED -> "已断开，点击重连"
+        ConnectionState.CONNECTING, ConnectionState.RECONNECTING ->
+            stringResource(R.string.main_connecting)
+        ConnectionState.DISCONNECTED ->
+            stringResource(R.string.main_disconnected_reconnect)
     }
     val bannerClickable = connectionState == ConnectionState.DISCONNECTED
 
@@ -269,11 +298,11 @@ private fun MainShell(
                                     } else {
                                         Icons.Filled.ChatBubbleOutline
                                     },
-                                    contentDescription = "消息"
+                                    contentDescription = stringResource(R.string.tab_chats)
                                 )
                             }
                         },
-                        label = { Text("消息") }
+                        label = { Text(stringResource(R.string.tab_chats)) }
                     )
                     NavigationBarItem(
                         selected = currentRoute == Routes.CONTACTS,
@@ -285,10 +314,10 @@ private fun MainShell(
                                 } else {
                                     Icons.Outlined.People
                                 },
-                                contentDescription = "好友"
+                                contentDescription = stringResource(R.string.tab_contacts)
                             )
                         },
-                        label = { Text("好友") }
+                        label = { Text(stringResource(R.string.tab_contacts)) }
                     )
                     NavigationBarItem(
                         selected = currentRoute == Routes.FEED,
@@ -300,10 +329,10 @@ private fun MainShell(
                                 } else {
                                     Icons.Outlined.Explore
                                 },
-                                contentDescription = "广场"
+                                contentDescription = stringResource(R.string.tab_feed)
                             )
                         },
-                        label = { Text("广场") }
+                        label = { Text(stringResource(R.string.tab_feed)) }
                     )
                 }
             }

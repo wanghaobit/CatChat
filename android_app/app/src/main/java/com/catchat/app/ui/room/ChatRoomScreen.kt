@@ -4,6 +4,8 @@
 )
 
 package com.catchat.app.ui.room
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import android.Manifest
 import android.content.ClipData
@@ -207,13 +209,13 @@ fun ChatRoomScreen(
     val liveBot = other?.profile?.id?.let { botMap[it] }
     val liveUser = other?.profile?.id?.let { userMap[it] }
     val title = if (isGroup) {
-        conversation?.title?.takeIf { it.isNotBlank() } ?: "群聊"
+        conversation?.title?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_group)
     } else {
         liveBot?.displayName?.takeIf { it.isNotBlank() }
             ?: liveUser?.displayName?.takeIf { it.isNotBlank() }
             ?: other?.profile?.displayName?.takeIf { it.isNotBlank() }
             ?: conversation?.title?.takeIf { it.isNotBlank() }
-            ?: "聊天"
+            ?: stringResource(R.string.chat_title)
     }
     val otherOnline = if (isGroup) {
         false
@@ -230,13 +232,13 @@ fun ChatRoomScreen(
     val subtitle = when {
         typingActors.isNotEmpty() -> {
             val names = typingActors.joinToString("、") {
-                it.displayName.ifBlank { "对方" }
+                it.displayName.ifBlank { context.getString(R.string.chat_other) }
             }
-            "$names 正在输入..."
+            context.getString(R.string.chat_typing, names)
         }
         !isGroup && botStatusLabel.isNotBlank() -> botStatusLabel
-        !isGroup -> if (otherOnline) "在线" else "离线"
-        members.isNotEmpty() -> "${members.size} 位成员"
+        !isGroup -> if (otherOnline) context.getString(R.string.chat_online) else context.getString(R.string.chat_offline)
+        members.isNotEmpty() -> context.getString(R.string.chat_members_count, members.size)
         else -> ""
     }
     val directProfileType = other?.type
@@ -469,9 +471,9 @@ fun ChatRoomScreen(
                     }
                 }
                 if (queued == 0) {
-                    showToast(context, "读取图片失败")
+                    showToast(context, context.getString(R.string.chat_image_read_failed))
                 } else if (queued < uris.size) {
-                    showToast(context, "已发送 $queued 张图片，其余读取失败")
+                    showToast(context, context.getString(R.string.chat_images_sent_partial, queued))
                 }
                 replyTarget = null
                 mentionedBotIds = emptySet()
@@ -494,7 +496,7 @@ fun ChatRoomScreen(
                     copyUriToOutgoingFile(context, uri, "file")
                 }
                 if (picked == null) {
-                    showToast(context, "读取文件失败")
+                    showToast(context, context.getString(R.string.chat_file_read_failed))
                 } else {
                     runCatching {
                         container.chatRepository.sendFileMessage(
@@ -504,7 +506,7 @@ fun ChatRoomScreen(
                             mimeType = picked.mimeType
                         )
                     }.onFailure {
-                        showToast(context, "发送文件失败")
+                        showToast(context, context.getString(R.string.chat_file_send_failed))
                         runCatching { picked.file.delete() }
                     }
                 }
@@ -516,7 +518,7 @@ fun ChatRoomScreen(
         if (isRecording) return
         val file = voiceRecorder.start()
         if (file == null) {
-            showToast(context, "无法开始录音，请检查麦克风权限")
+            showToast(context, context.getString(R.string.chat_mic_unavailable))
             return
         }
         recordingStartedAt = SystemClock.elapsedRealtime()
@@ -531,7 +533,7 @@ fun ChatRoomScreen(
         if (granted) {
             startRecording()
         } else {
-            showToast(context, "需要麦克风权限才能录制语音")
+            showToast(context, context.getString(R.string.chat_mic_permission))
         }
     }
 
@@ -551,13 +553,13 @@ fun ChatRoomScreen(
         }
         val result = voiceRecorder.stop()
         if (result == null) {
-            showToast(context, "录音失败，请重试")
+            showToast(context, context.getString(R.string.chat_record_failed))
             return
         }
         val (file, duration) = result
         if (duration < 1_000L && elapsed < 1_000L) {
             runCatching { file.delete() }
-            showToast(context, "录音时间太短（至少 1 秒）")
+            showToast(context, context.getString(R.string.chat_record_too_short))
             return
         }
         scope.launch {
@@ -568,7 +570,7 @@ fun ChatRoomScreen(
                     durationMs = duration
                 )
             }.onFailure {
-                showToast(context, "发送语音失败")
+                showToast(context, context.getString(R.string.chat_voice_send_failed))
                 runCatching { file.delete() }
             }
         }
@@ -637,8 +639,8 @@ fun ChatRoomScreen(
                 } else {
                     val message = (error as? ApiException)?.message
                         ?: error.message
-                        ?: "请稍后重试"
-                    showToast(context, "指令执行失败：$message")
+                        ?: context.getString(R.string.common_please_wait)
+                    showToast(context, context.getString(R.string.chat_cmd_failed, message))
                 }
             }
         }
@@ -648,7 +650,7 @@ fun ChatRoomScreen(
         val text = inputText.trim()
         if (text.isEmpty()) return
         if (conversation == null) {
-            showToast(context, "会话加载中，请稍候")
+            showToast(context, context.getString(R.string.chat_loading_conversation))
             return
         }
         if (text.startsWith("/")) {
@@ -686,7 +688,7 @@ fun ChatRoomScreen(
                     mentionedBotIds = mentions
                 )
             }.onFailure {
-                showToast(context, "发送失败")
+                showToast(context, context.getString(R.string.chat_send_failed))
             }
         }
     }
@@ -803,7 +805,7 @@ fun ChatRoomScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -811,14 +813,14 @@ fun ChatRoomScreen(
                     IconButton(onClick = onOpenSearch) {
                         Icon(
                             imageVector = Icons.Filled.Search,
-                            contentDescription = "聊天记录管理"
+                            contentDescription = stringResource(R.string.chat_history)
                         )
                     }
                     if (isGroup) {
                         IconButton(onClick = onOpenGroupManage) {
                             Icon(
                                 imageVector = Icons.Filled.Settings,
-                                contentDescription = "群设置"
+                                contentDescription = stringResource(R.string.chat_group_settings)
                             )
                         }
                     }
@@ -845,7 +847,7 @@ fun ChatRoomScreen(
                 onMentionSelected = { member ->
                     inputText = applyMentionSelection(
                         inputText,
-                        member.profile.displayName.ifBlank { "成员" }
+                        member.profile.displayName.ifBlank { context.getString(R.string.chat_members) }
                     )
                     if (member.type == "bot") {
                         mentionedBotIds = mentionedBotIds + member.profile.id
@@ -936,11 +938,11 @@ fun ChatRoomScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "还没有消息",
+                            text = stringResource(R.string.chat_no_messages),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "打个招呼，开始聊天吧",
+                            text = stringResource(R.string.chat_say_hello),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                         )
@@ -967,10 +969,10 @@ fun ChatRoomScreen(
                                     hasMoreOlder -> TextButton(
                                         onClick = { loadOlderMessages() }
                                     ) {
-                                        Text("加载更早消息")
+                                        Text(stringResource(R.string.chat_load_older))
                                     }
                                     else -> Text(
-                                        text = "没有更早消息",
+                                        text = stringResource(R.string.chat_no_older),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -1025,7 +1027,7 @@ fun ChatRoomScreen(
                                             if (updated == null) {
                                                 showToast(
                                                     context,
-                                                    "卡片操作失败，请稍后重试"
+                                                    context.getString(R.string.chat_card_action_failed)
                                                 )
                                             }
                                         }
@@ -1039,9 +1041,9 @@ fun ChatRoomScreen(
                 if (unreadCapsuleVisible && currentUnreadState != null) {
                     val mentionCapsule = currentUnreadState.showMentionCapsule
                     val capsuleText = if (mentionCapsule) {
-                        "有人 @你"
+                        stringResource(R.string.chat_someone_mentioned)
                     } else {
-                        "↑ ${currentUnreadState.initialUnreadCount} 条新消息"
+                        stringResource(R.string.chat_new_messages, currentUnreadState.initialUnreadCount)
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -1083,17 +1085,17 @@ fun ChatRoomScreen(
                 showTargetBotPicker = false
                 pendingSlashCommand = null
             },
-            title = { Text("选择目标 Bot") },
+            title = { Text(stringResource(R.string.chat_select_target_bot)) },
             text = {
                 Column {
                     if (botMembers.isEmpty()) {
                         Text(
-                            text = "该群聊中没有可用的 Bot",
+                            text = stringResource(R.string.chat_no_bots),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
                         Text(
-                            text = "该指令需要明确指定要执行的 Bot：",
+                            text = stringResource(R.string.chat_cmd_needs_bot),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1129,7 +1131,7 @@ fun ChatRoomScreen(
                         showTargetBotPicker = false
                         pendingSlashCommand = null
                     }
-                ) { Text("取消") }
+                ) { Text(stringResource(R.string.common_cancel)) }
             }
         )
     }
@@ -1143,10 +1145,10 @@ fun ChatRoomScreen(
             onCopy = {
                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(
-                    ClipData.newPlainText("消息", message.text.orEmpty())
+                    ClipData.newPlainText(context.getString(R.string.chat_title), message.text.orEmpty())
                 )
                 selectedMessage = null
-                showToast(context, "已复制到剪贴板")
+                showToast(context, context.getString(R.string.chat_copied))
             },
             onReply = {
                 replyTarget = message
@@ -1163,7 +1165,7 @@ fun ChatRoomScreen(
                 selectedMessage = null
                 val serverId = message.serverId
                 if (serverId.isNullOrBlank()) {
-                    showToast(context, "消息尚未发送成功，无法撤回")
+                    showToast(context, context.getString(R.string.chat_cannot_recall))
                 } else {
                     scope.launch {
                         val ok = container.chatRepository.recallMessage(
@@ -1171,7 +1173,7 @@ fun ChatRoomScreen(
                             serverId
                         )
                         if (!ok) {
-                            showToast(context, "撤回失败，请稍后重试")
+                            showToast(context, context.getString(R.string.chat_recall_failed))
                         }
                     }
                 }
@@ -1203,6 +1205,7 @@ fun ChatRoomScreen(
 
 @Composable
 private fun ChatTimeDivider(createdAt: Long) {
+    val context = LocalContext.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -1214,7 +1217,7 @@ private fun ChatTimeDivider(createdAt: Long) {
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
         ) {
             Text(
-                text = formatChatTime(createdAt),
+                text = formatChatTime(context, createdAt),
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1236,6 +1239,7 @@ private fun ChatMessageItem(
     onOpenProfile: (String, String) -> Unit,
     onCardAction: (MessageEntity, CardActionRequest) -> Unit
 ) {
+    val context = LocalContext.current
     if (message.deletedOnServer) {
         Box(
             modifier = Modifier
@@ -1248,7 +1252,7 @@ private fun ChatMessageItem(
                 color = MaterialTheme.colorScheme.surfaceVariant
             ) {
                 Text(
-                    text = "已撤回一条消息",
+                    text = stringResource(R.string.chat_recalled_one),
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1309,7 +1313,6 @@ private fun ChatMessageItem(
     val canOpenSenderProfile = message.senderId.isNotBlank() &&
         (message.senderType == "bot" || message.senderType == "user")
     val avatarModifier = Modifier
-        .clip(CircleShape)
         .then(
             if (canOpenSenderProfile) {
                 Modifier.clickable {
@@ -1341,7 +1344,7 @@ private fun ChatMessageItem(
             Box(modifier = avatarModifier) {
                 UserAvatar(
                     url = message.senderAvatarUrl,
-                    displayName = message.senderName.ifBlank { "好友" },
+                    displayName = message.senderName.ifBlank { stringResource(R.string.ui_friend) },
                     size = 38.dp
                 )
             }
@@ -1353,7 +1356,7 @@ private fun ChatMessageItem(
         ) {
             if (!isMine && isGroup) {
                 Text(
-                    text = message.senderName.ifBlank { "好友" },
+                    text = message.senderName.ifBlank { stringResource(R.string.ui_friend) },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(start = 4.dp, bottom = 2.dp)
@@ -1369,7 +1372,7 @@ private fun ChatMessageItem(
                         Text(
                             text = "${
                                 quotedMessage?.senderName
-                                    ?.takeIf { it.isNotBlank() } ?: "消息"
+                                    ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
                             }: ${messagePreviewText(quotedMessage)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1410,7 +1413,7 @@ private fun ChatMessageItem(
                     ) {
                         AuthImage(
                             model = imageModel,
-                            contentDescription = "图片消息",
+                            contentDescription = stringResource(R.string.chat_image_tab),
                             modifier = Modifier
                                 .width(thumbWidth.dp)
                                 .height(thumbHeight.dp),
@@ -1420,7 +1423,7 @@ private fun ChatMessageItem(
                     }
                 }
                 Text(
-                    text = formatChatTime(message.createdAt),
+                    text = formatChatTime(context, message.createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
                         alpha = 0.7f
@@ -1470,7 +1473,7 @@ private fun ChatMessageItem(
                                     Text(
                                         text = "${
                                             quotedMessage?.senderName
-                                                ?.takeIf { it.isNotBlank() } ?: "消息"
+                                                ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
                                         }: ${messagePreviewText(quotedMessage)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = quoteText,
@@ -1484,7 +1487,7 @@ private fun ChatMessageItem(
                                 "image" -> {
                                     AuthImage(
                                         model = imageModel,
-                                        contentDescription = "图片消息",
+                                        contentDescription = stringResource(R.string.chat_image_tab),
                                         modifier = Modifier
                                             .width(thumbWidth.dp)
                                             .height(thumbHeight.dp),
@@ -1542,7 +1545,7 @@ private fun ChatMessageItem(
             Box(modifier = avatarModifier) {
                 UserAvatar(
                     url = message.senderAvatarUrl,
-                    displayName = message.senderName.ifBlank { "我" },
+                    displayName = message.senderName.ifBlank { stringResource(R.string.chat_me) },
                     size = 38.dp
                 )
             }
@@ -1569,7 +1572,7 @@ private fun OutboxStatusIndicator(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Error,
-                    contentDescription = "重发消息",
+                    contentDescription = stringResource(R.string.chat_resend),
                     tint = MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(20.dp)
                 )
@@ -1595,7 +1598,7 @@ private fun MessageActionDialog(
         ((isMine && message.sendStatus == OutboxState.SENT) || isAdmin)
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("消息操作") },
+        title = { Text(stringResource(R.string.chat_msg_actions)) },
         text = {
             Column {
                 if (hasText) {
@@ -1603,20 +1606,20 @@ private fun MessageActionDialog(
                         onClick = onCopy,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("复制", modifier = Modifier.fillMaxWidth())
+                        Text(stringResource(R.string.chat_copy), modifier = Modifier.fillMaxWidth())
                     }
                 }
                 TextButton(
                     onClick = onReply,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("引用回复", modifier = Modifier.fillMaxWidth())
+                    Text(stringResource(R.string.chat_quote_reply), modifier = Modifier.fillMaxWidth())
                 }
                 TextButton(
                     onClick = onDeleteLocal,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("仅本地删除", modifier = Modifier.fillMaxWidth())
+                    Text(stringResource(R.string.chat_delete_local), modifier = Modifier.fillMaxWidth())
                 }
                 if (canRecall) {
                     TextButton(
@@ -1624,7 +1627,7 @@ private fun MessageActionDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "撤回",
+                            text = stringResource(R.string.chat_recall),
                             color = MaterialTheme.colorScheme.error,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1633,7 +1636,7 @@ private fun MessageActionDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
         }
     )
 }
@@ -1672,14 +1675,14 @@ private fun SlashReceiptCard(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "仅你可见",
+                    text = stringResource(R.string.chat_only_you),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    text = receipt.title.ifBlank { "指令回执" },
+                    text = receipt.title.ifBlank { stringResource(R.string.chat_cmd_receipt) },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -1692,7 +1695,7 @@ private fun SlashReceiptCard(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
-                        contentDescription = "关闭指令回执",
+                        contentDescription = stringResource(R.string.chat_close_receipt),
                         modifier = Modifier.size(16.dp)
                     )
                 }
@@ -1704,7 +1707,7 @@ private fun SlashReceiptCard(
                             "Bot：$it"
                         },
                         receipt.command.takeIf { it.isNotBlank() }?.let {
-                            "指令：$it"
+                            stringResource(R.string.chat_cmd_text, it)
                         }
                     ).filterNotNull().joinToString(" · "),
                     style = MaterialTheme.typography.labelSmall,
@@ -1725,9 +1728,9 @@ private fun SlashReceiptCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = if (remaining > 0) {
-                            "确认有效期剩余 ${remaining}s"
+                            stringResource(R.string.chat_confirm_ttl, remaining)
                         } else {
-                            "确认已过期，请重新发送 /reset"
+                            stringResource(R.string.chat_confirm_expired)
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (remaining > 0) {
@@ -1752,7 +1755,7 @@ private fun SlashReceiptCard(
                         )
                     ) {
                         Text(
-                            text = "确认重置对话上下文",
+                            text = stringResource(R.string.chat_confirm_reset),
                             style = MaterialTheme.typography.labelMedium
                         )
                     }
@@ -1844,7 +1847,7 @@ private fun ChatInputBar(
                     ) {
                         if (builtin.isNotEmpty()) {
                             Text(
-                                text = "内置指令",
+                                text = stringResource(R.string.chat_builtin_commands),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(vertical = 3.dp)
@@ -1860,7 +1863,7 @@ private fun ChatInputBar(
                         }
                         if (skills.isNotEmpty()) {
                             Text(
-                                text = "Bot 专属技能",
+                                text = stringResource(R.string.chat_bot_skills),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(vertical = 3.dp)
@@ -1891,17 +1894,17 @@ private fun ChatInputBar(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "选择要 @ 的成员",
+                        text = stringResource(R.string.chat_pick_mention),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     TextButton(onClick = onMentionButtonClick) {
-                        Text("收起")
+                        Text(stringResource(R.string.group_manage_collapse))
                     }
                 }
                 if (mentionCandidates.isEmpty()) {
                     Text(
-                        text = "群里还没有其他成员",
+                        text = stringResource(R.string.chat_group_no_members),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 6.dp)
@@ -1921,7 +1924,7 @@ private fun ChatInputBar(
                                     id = member.profile.id,
                                     type = member.type,
                                     displayName = member.profile.displayName
-                                        .ifBlank { "成员" },
+                                        .ifBlank { stringResource(R.string.chat_members) },
                                     avatarUrl = member.profile.avatarUrl,
                                     online = member.profile.online,
                                     bio = member.profile.bio
@@ -1944,7 +1947,7 @@ private fun ChatInputBar(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "回复 ${replyTarget.senderName.ifBlank { "好友" }}",
+                        text = stringResource(R.string.chat_replying, replyTarget.senderName.ifBlank { stringResource(R.string.ui_friend) }),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1962,7 +1965,7 @@ private fun ChatInputBar(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
-                        contentDescription = "取消引用"
+                        contentDescription = stringResource(R.string.chat_cancel_reply)
                     )
                 }
             }
@@ -1982,18 +1985,18 @@ private fun ChatInputBar(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "正在录音 ${formatRecordingElapsed(recordingElapsedMs)}",
+                    text = stringResource(R.string.chat_recording, formatRecordingElapsed(recordingElapsedMs)),
                     style = MaterialTheme.typography.bodyMedium,
                     modifier = Modifier.weight(1f)
                 )
                 TextButton(onClick = onCancelRecording) {
                     Text(
-                        text = "取消",
+                        text = stringResource(R.string.common_cancel),
                         color = MaterialTheme.colorScheme.error
                     )
                 }
                 Button(onClick = onSendRecording) {
-                    Text("发送")
+                    Text(stringResource(R.string.chat_send))
                 }
             }
         } else {
@@ -2016,7 +2019,7 @@ private fun ChatInputBar(
                     } else {
                         Icon(
                             imageVector = Icons.Filled.Add,
-                            contentDescription = "更多附件",
+                            contentDescription = stringResource(R.string.chat_more_attachments),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -2028,7 +2031,7 @@ private fun ChatInputBar(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.AlternateEmail,
-                            contentDescription = "提及成员",
+                            contentDescription = stringResource(R.string.chat_mention_desc),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -2049,7 +2052,7 @@ private fun ChatInputBar(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Mic,
-                        contentDescription = "录制语音",
+                        contentDescription = stringResource(R.string.chat_record_voice),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -2060,7 +2063,7 @@ private fun ChatInputBar(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Send,
-                        contentDescription = "发送",
+                        contentDescription = stringResource(R.string.chat_send),
                         tint = if (inputText.isNotBlank()) {
                             MaterialTheme.colorScheme.primary
                         } else {
@@ -2093,7 +2096,7 @@ private fun ChatInputBar(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("图片")
+                        Text(stringResource(R.string.chat_image_tab))
                     }
                     TextButton(
                         onClick = onPickFile,
@@ -2105,7 +2108,7 @@ private fun ChatInputBar(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(4.dp))
-                        Text("文件")
+                        Text(stringResource(R.string.chat_file_tab))
                     }
                 }
             }

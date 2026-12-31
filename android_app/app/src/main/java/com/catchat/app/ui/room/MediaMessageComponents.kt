@@ -1,4 +1,6 @@
 package com.catchat.app.ui.room
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -69,7 +71,7 @@ fun FileMessageCard(
         parseSingleAttachment(message.attachmentJson)
     }
     val fileName = attachment?.filename?.takeIf { it.isNotBlank() }
-        ?: "文件"
+        ?: context.getString(R.string.media_file)
     val sizeBytes = attachment?.sizeBytes ?: 0L
     val mimeType = attachment?.mimeType?.takeIf { it.isNotBlank() }
         ?: guessMimeType(fileName)
@@ -91,7 +93,7 @@ fun FileMessageCard(
             }
             val uploadId = attachment?.id.orEmpty()
             if (uploadId.isBlank()) {
-                showToast(context, "文件尚未上传完成")
+                showToast(context, context.getString(R.string.media_file_not_ready))
                 return@launch
             }
             downloading = true
@@ -103,7 +105,7 @@ fun FileMessageCard(
             if (file != null) {
                 openFileWithSystem(context, file, mimeType)
             } else {
-                showToast(context, "文件下载失败，请稍后重试")
+                showToast(context, context.getString(R.string.media_file_failed))
             }
         }
     }
@@ -163,7 +165,7 @@ fun FileMessageCard(
         } else {
             Icon(
                 imageVector = Icons.Filled.FileDownload,
-                contentDescription = "下载并打开文件",
+                contentDescription = context.getString(R.string.media_download_open),
                 tint = contentColor.copy(alpha = 0.85f),
                 modifier = Modifier.size(20.dp)
             )
@@ -208,7 +210,7 @@ fun AudioMessageBubble(
             if (path == null) {
                 val uploadId = attachment?.id.orEmpty()
                 if (uploadId.isBlank()) {
-                    showToast(context, "语音尚未上传完成")
+                    showToast(context, context.getString(R.string.media_voice_not_ready))
                     return@launch
                 }
                 downloading = true
@@ -219,7 +221,7 @@ fun AudioMessageBubble(
                 )
                 downloading = false
                 if (file == null) {
-                    showToast(context, "语音下载失败，请稍后重试")
+                    showToast(context, context.getString(R.string.media_voice_failed))
                     return@launch
                 }
                 localPath = file.absolutePath
@@ -227,7 +229,7 @@ fun AudioMessageBubble(
             }
             val ok = AudioPlayerController.toggle(message.id, File(path!!))
             if (!ok) {
-                showToast(context, "语音播放失败")
+                showToast(context, context.getString(R.string.media_voice_play_failed))
             }
         }
     }
@@ -260,7 +262,7 @@ fun AudioMessageBubble(
                         } else {
                             Icons.Filled.PlayArrow
                         },
-                        contentDescription = if (isPlaying) "暂停语音" else "播放语音",
+                        contentDescription = stringResource(if (isPlaying) R.string.media_voice_pause else R.string.media_voice_play),
                         tint = contentColor,
                         modifier = Modifier.size(20.dp)
                     )

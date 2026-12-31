@@ -2,6 +2,9 @@ package com.catchat.app.data.remote
 
 import android.content.Context
 import com.catchat.app.BuildConfig
+import com.catchat.app.ui.common.AppLanguage
+import com.catchat.app.ui.common.resolveDefaultLanguage
+import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,6 +73,23 @@ interface SessionStore {
     var notificationsEnabled: Boolean
         get() = true
         set(_) {}
+
+    var appLanguage: String
+        get() = AppLanguage.ZH_CN.tag
+        set(_) {}
+
+    val appLanguageFlow: StateFlow<String>
+        get() = MutableStateFlow(appLanguage)
+
+    var lastLoginAvatarPath: String?
+        get() = null
+        set(_) {}
+
+    var lastLoginAvatarUrl: String?
+        get() = null
+        set(_) {}
+
+    fun clearLastLoginAvatarCache() {}
 }
 
 class SessionPrefs(context: Context) : SessionStore {
@@ -86,6 +106,20 @@ class SessionPrefs(context: Context) : SessionStore {
     private val _currentUserFlow = MutableStateFlow(currentUser())
     val currentUserFlow: StateFlow<UserProfile?> =
         _currentUserFlow.asStateFlow()
+
+    private val _appLanguageFlow = MutableStateFlow(readAppLanguage())
+    override val appLanguageFlow: StateFlow<String> =
+        _appLanguageFlow.asStateFlow()
+
+    private fun readAppLanguage(): String {
+        val stored = prefs.getString(KEY_APP_LANGUAGE, null)
+            ?.takeIf { it.isNotBlank() }
+        return if (stored != null) {
+            AppLanguage.fromTag(stored).tag
+        } else {
+            resolveDefaultLanguage().tag
+        }
+    }
 
     private fun migrateLegacySessionIfNeeded() {
         val legacy = appContext.getSharedPreferences(
@@ -114,11 +148,21 @@ class SessionPrefs(context: Context) : SessionStore {
     }
 
     override var serverUrl: String
-        get() = ServerUrls.normalize(
-            prefs.getString(KEY_SERVER_URL, BuildConfig.DEFAULT_SERVER_URL)
-        )
+        get() {
+            val stored = prefs.getString(KEY_SERVER_URL, null)
+            if (stored != null) {
+                return if (stored.isBlank()) "" else ServerUrls.normalize(stored)
+            }
+            val buildDefault = BuildConfig.DEFAULT_SERVER_URL.trim()
+            return if (buildDefault.isEmpty()) {
+                ""
+            } else {
+                ServerUrls.normalize(buildDefault)
+            }
+        }
         set(value) {
-            prefs.edit().putString(KEY_SERVER_URL, ServerUrls.normalize(value)).apply()
+            val normalized = if (value.isBlank()) "" else ServerUrls.normalize(value)
+            prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
         }
 
     override var accessToken: String?
@@ -180,6 +224,50 @@ class SessionPrefs(context: Context) : SessionStore {
             prefs.edit().putBoolean(KEY_KEEPALIVE_ENABLED, value).apply()
         }
 
+    override var appLanguage: String
+        get() = readAppLanguage()
+        set(value) {
+            val normalized = AppLanguage.fromTag(value).tag
+            prefs.edit().putString(KEY_APP_LANGUAGE, normalized).apply()
+            _appLanguageFlow.value = normalized
+        }
+
+    override var lastLoginAvatarPath: String?
+        get() = prefs.getString(KEY_LAST_LOGIN_AVATAR_PATH, null)
+            ?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_LOGIN_AVATAR_PATH).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_LOGIN_AVATAR_PATH, value).apply()
+            }
+        }
+
+    override var lastLoginAvatarUrl: String?
+        get() = prefs.getString(KEY_LAST_LOGIN_AVATAR_URL, null)
+            ?.takeIf { it.isNotBlank() }
+        set(value) {
+            if (value.isNullOrBlank()) {
+                prefs.edit().remove(KEY_LAST_LOGIN_AVATAR_URL).apply()
+            } else {
+                prefs.edit().putString(KEY_LAST_LOGIN_AVATAR_URL, value).apply()
+            }
+        }
+
+    fun lastLoginAvatarFile(): File = File(
+        appContext.filesDir,
+        LAST_LOGIN_AVATAR_FILENAME
+    )
+
+    override fun clearLastLoginAvatarCache() {
+        lastLoginAvatarPath = null
+        lastLoginAvatarUrl = null
+        runCatching {
+            val file = lastLoginAvatarFile()
+            if (file.isFile) file.delete()
+        }
+    }
+
     fun webSocketUrl(): String = ServerUrls.webSocketUrl(serverUrl)
 
     fun resolveUrl(pathOrUrl: String): String =
@@ -193,6 +281,10 @@ class SessionPrefs(context: Context) : SessionStore {
         private const val KEY_CURRENT_USER = "current_user_json"
         private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
         private const val KEY_KEEPALIVE_ENABLED = "keepalive_enabled"
+        const val KEY_APP_LANGUAGE = "app_language"
+        const val KEY_LAST_LOGIN_AVATAR_PATH = "last_login_avatar_path"
+        const val KEY_LAST_LOGIN_AVATAR_URL = "last_login_avatar_url"
+        const val LAST_LOGIN_AVATAR_FILENAME = "last_login_avatar.img"
 
         fun shouldMigrateLegacySession(
             newAccessToken: String?,

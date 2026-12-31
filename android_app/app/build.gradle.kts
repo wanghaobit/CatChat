@@ -36,16 +36,49 @@ android {
             )
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: "http://10.0.2.2:8787"
+            ?: ""
         val escapedDefaultUrl = defaultServerUrl
             .replace("\\", "\\\\")
             .replace("\"", "\\\"")
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$escapedDefaultUrl\"")
     }
 
+    signingConfigs {
+        val keystorePath = (
+            (project.findProperty("CATCHAT_KEYSTORE_PATH") as String?)
+                ?: System.getenv("CATCHAT_KEYSTORE_PATH")
+            )?.trim().orEmpty()
+        val keystorePassword = (
+            (project.findProperty("CATCHAT_KEYSTORE_PASSWORD") as String?)
+                ?: System.getenv("CATCHAT_KEYSTORE_PASSWORD")
+            )?.trim().orEmpty()
+        val keyAlias = (
+            (project.findProperty("CATCHAT_KEY_ALIAS") as String?)
+                ?: System.getenv("CATCHAT_KEY_ALIAS")
+            )?.trim().orEmpty()
+        val keyPassword = (
+            (project.findProperty("CATCHAT_KEY_PASSWORD") as String?)
+                ?: System.getenv("CATCHAT_KEY_PASSWORD")
+            )?.trim().orEmpty()
+        if (
+            keystorePath.isNotEmpty() &&
+            keystorePassword.isNotEmpty() &&
+            keyAlias.isNotEmpty() &&
+            keyPassword.isNotEmpty()
+        ) {
+            create("release") {
+                storeFile = rootProject.file(keystorePath)
+                storePassword = keystorePassword
+                this.keyAlias = keyAlias
+                this.keyPassword = keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

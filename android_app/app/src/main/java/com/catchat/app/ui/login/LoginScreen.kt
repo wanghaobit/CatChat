@@ -2,6 +2,7 @@
 
 package com.catchat.app.ui.login
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,15 +19,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -37,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,26 +50,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.catchat.app.AppContainer
-import com.catchat.app.data.remote.ApiException
+import com.catchat.app.R
+import com.catchat.app.ui.common.AppLanguage
+import com.catchat.app.ui.common.localizedApiErrorMessage
+import java.io.File
 import kotlinx.coroutines.launch
-
-private fun loginErrorMessage(error: Throwable): String = when (error) {
-    is ApiException -> error.message.ifBlank { "请求失败（${error.statusCode}）" }
-    else -> error.message?.takeIf { it.isNotBlank() } ?: "网络异常，请检查服务器地址与网络连接"
-}
 
 @Composable
 fun LoginScreen(
     container: AppContainer,
     onLoggedIn: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var serverUrl by remember { mutableStateOf(container.prefs.serverUrl) }
     var username by remember { mutableStateOf("") }
@@ -76,18 +84,19 @@ fun LoginScreen(
     var healthMessage by remember { mutableStateOf<String?>(null) }
     var healthOk by remember { mutableStateOf<Boolean?>(null) }
     var loginError by remember { mutableStateOf<String?>(null) }
+    var showLanguageDialog by remember { mutableStateOf(false) }
 
     fun testConnection() {
         if (testing || loggingIn) return
         val raw = serverUrl.trim()
         if (raw.isEmpty()) {
             healthOk = false
-            healthMessage = "请输入服务器地址"
+            healthMessage = context.getString(R.string.login_enter_server)
             return
         }
         testing = true
         healthOk = null
-        healthMessage = "正在测试连接…"
+        healthMessage = context.getString(R.string.login_testing_connection)
         loginError = null
         scope.launch {
             try {
@@ -95,15 +104,26 @@ fun LoginScreen(
                 if (health.ok) {
                     healthOk = true
                     val service = health.service.ifBlank { "catchat" }
-                    val version = health.version.ifBlank { "未知版本" }
-                    healthMessage = "连接成功 · $service v$version"
+                    val version = health.version.ifBlank {
+                        context.getString(R.string.login_unknown_version)
+                    }
+                    healthMessage = context.getString(
+                        R.string.login_connected,
+                        service,
+                        version
+                    )
                 } else {
                     healthOk = false
-                    healthMessage = "服务器响应异常"
+                    healthMessage = context.getString(
+                        R.string.login_response_error
+                    )
                 }
             } catch (error: Exception) {
                 healthOk = false
-                healthMessage = "连接失败：${loginErrorMessage(error)}"
+                healthMessage = context.getString(
+                    R.string.login_connection_failed,
+                    localizedApiErrorMessage(context, error)
+                )
             } finally {
                 testing = false
             }
@@ -112,14 +132,18 @@ fun LoginScreen(
 
     fun submitLogin() {
         if (loggingIn || testing) return
+        if (serverUrl.trim().isEmpty()) {
+            loginError = context.getString(R.string.login_enter_server)
+            return
+        }
         val name = username.trim()
         val pwd = password
         if (name.isEmpty()) {
-            loginError = "请输入用户名"
+            loginError = context.getString(R.string.login_enter_username)
             return
         }
         if (pwd.isEmpty()) {
-            loginError = "请输入密码"
+            loginError = context.getString(R.string.login_enter_password)
             return
         }
         loggingIn = true
@@ -129,18 +153,35 @@ fun LoginScreen(
                 container.authRepository.login(serverUrl.trim(), name, pwd)
                 onLoggedIn()
             } catch (error: Exception) {
-                loginError = loginErrorMessage(error)
+                loginError = localizedApiErrorMessage(context, error)
             } finally {
                 loggingIn = false
             }
         }
     }
 
+    val cachedAvatarPath = container.prefs.lastLoginAvatarPath
+        ?.takeIf { it.isNotBlank() && File(it).isFile }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
+        IconButton(
+            onClick = { showLanguageDialog = true },
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .statusBarsPadding()
+                .padding(top = 8.dp, end = 8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Language,
+                contentDescription = stringResource(
+                    R.string.language_dialog_title
+                )
+            )
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -151,31 +192,47 @@ fun LoginScreen(
                 .padding(horizontal = 24.dp, vertical = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(36.dp))
             Box(
                 modifier = Modifier
-                    .size(76.dp)
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(MaterialTheme.colorScheme.primary),
+                    .size(88.dp)
+                    .clip(CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Chat,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(42.dp)
-                )
+                if (cachedAvatarPath != null) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(File(cachedAvatarPath))
+                            .crossfade(true)
+                            .build(),
+                        imageLoader = container.imageLoader,
+                        contentDescription = stringResource(
+                            R.string.login_avatar_desc
+                        ),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(88.dp)
+                            .clip(CircleShape)
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(
+                            R.drawable.default_admin_avatar
+                        ),
+                        contentDescription = stringResource(
+                            R.string.login_avatar_desc
+                        ),
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(88.dp)
+                            .clip(CircleShape)
+                    )
+                }
             }
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(10.dp))
             Text(
-                text = "CatChat",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Text(
-                text = "CatChat · 和朋友们在一起",
-                style = MaterialTheme.typography.bodyMedium,
+                text = stringResource(R.string.login_with_catchat),
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(26.dp))
@@ -193,7 +250,7 @@ fun LoginScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
-                        text = "服务器地址",
+                        text = stringResource(R.string.login_server_address),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -203,13 +260,20 @@ fun LoginScreen(
                             serverUrl = it
                             healthMessage = null
                             healthOk = null
+                            loginError = null
                         },
                         modifier = Modifier.fillMaxWidth(),
                         placeholder = {
-                            Text("http://192.168.1.x:8787 或 https://chat.example.com")
+                            Text(
+                                stringResource(
+                                    R.string.login_server_placeholder
+                                )
+                            )
                         },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri
+                        ),
                         shape = RoundedCornerShape(12.dp)
                     )
                     Row(
@@ -228,7 +292,15 @@ fun LoginScreen(
                                 )
                                 Spacer(Modifier.width(8.dp))
                             }
-                            Text(if (testing) "测试中…" else "测试连接")
+                            Text(
+                                if (testing) {
+                                    stringResource(R.string.login_testing)
+                                } else {
+                                    stringResource(
+                                        R.string.login_test_connection
+                                    )
+                                }
+                            )
                         }
                         if (healthMessage != null) {
                             Spacer(Modifier.width(12.dp))
@@ -245,10 +317,12 @@ fun LoginScreen(
                         }
                     }
 
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
 
                     Text(
-                        text = "账号登录",
+                        text = stringResource(R.string.login_account),
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -259,7 +333,9 @@ fun LoginScreen(
                             loginError = null
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("用户名") },
+                        label = {
+                            Text(stringResource(R.string.login_username))
+                        },
                         leadingIcon = {
                             Icon(Icons.Filled.Person, contentDescription = null)
                         },
@@ -273,19 +349,29 @@ fun LoginScreen(
                             loginError = null
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        label = { Text("密码") },
+                        label = {
+                            Text(stringResource(R.string.login_password))
+                        },
                         leadingIcon = {
                             Icon(Icons.Filled.Lock, contentDescription = null)
                         },
                         trailingIcon = {
-                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                            IconButton(
+                                onClick = { passwordVisible = !passwordVisible }
+                            ) {
                                 Icon(
                                     imageVector = if (passwordVisible) {
                                         Icons.Filled.VisibilityOff
                                     } else {
                                         Icons.Filled.Visibility
                                     },
-                                    contentDescription = if (passwordVisible) "隐藏密码" else "显示密码"
+                                    contentDescription = stringResource(
+                                        if (passwordVisible) {
+                                            R.string.login_hide_password
+                                        } else {
+                                            R.string.login_show_password
+                                        }
+                                    )
                                 )
                             }
                         },
@@ -295,7 +381,9 @@ fun LoginScreen(
                         } else {
                             PasswordVisualTransformation()
                         },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password
+                        ),
                         shape = RoundedCornerShape(12.dp)
                     )
                     if (loginError != null) {
@@ -320,10 +408,10 @@ fun LoginScreen(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("登录中…")
+                            Text(stringResource(R.string.login_signing_in))
                         } else {
                             Text(
-                                text = "登录",
+                                text = stringResource(R.string.login_button),
                                 style = MaterialTheme.typography.titleMedium
                             )
                         }
@@ -332,11 +420,59 @@ fun LoginScreen(
             }
             Spacer(Modifier.height(18.dp))
             Text(
-                text = "支持局域网 HTTP 与公网 HTTPS 接入",
+                text = stringResource(R.string.login_support_hint),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
             )
         }
     }
+    if (showLanguageDialog) {
+        LanguageSelectionDialog(
+            currentTag = container.prefs.appLanguage,
+            onSelect = { language ->
+                container.prefs.appLanguage = language.tag
+                showLanguageDialog = false
+            },
+            onDismiss = { showLanguageDialog = false }
+        )
+    }
+}
+
+@Composable
+fun LanguageSelectionDialog(
+    currentTag: String,
+    onSelect: (AppLanguage) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(stringResource(R.string.language_dialog_title))
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AppLanguage.values().forEach { language ->
+                    TextButton(
+                        onClick = { onSelect(language) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = language.nativeLabel,
+                            color = if (language.tag == currentTag) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.common_cancel))
+            }
+        }
+    )
 }

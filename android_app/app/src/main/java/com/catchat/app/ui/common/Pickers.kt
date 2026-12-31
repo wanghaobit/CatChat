@@ -1,6 +1,8 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.common
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -76,7 +78,7 @@ fun FriendRow(
 fun SingleFriendPickerDialog(
     title: String,
     friends: List<FriendItem>,
-    emptyHint: String = "还没有好友",
+    emptyHint: String = stringResource(R.string.ui_no_friends),
     onDismiss: () -> Unit,
     onSelect: (FriendItem) -> Unit
 ) {
@@ -98,7 +100,7 @@ fun SingleFriendPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
         }
     )
 }
@@ -112,7 +114,7 @@ fun MultiFriendSelectionList(
 ) {
     if (friends.isEmpty()) {
         Text(
-            text = "没有可选的好友",
+            text = stringResource(R.string.ui_no_selectable_friends),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = modifier.padding(8.dp)
         )

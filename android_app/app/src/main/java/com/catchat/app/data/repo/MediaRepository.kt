@@ -132,6 +132,48 @@ class MediaRepository(
     fun imageLoaderFactory(): ImageLoaderFactory =
         AuthenticatedImageLoaderFactory(context) { prefs.accessToken }
 
+    /** Downloads/copies the logged-in user's avatar into filesDir/last_login_avatar.img. */
+    suspend fun cacheLoginAvatar(imageUrlOrLocalPath: String?): String? =
+        withContext(Dispatchers.IO) {
+            val trimmed = imageUrlOrLocalPath?.trim().orEmpty()
+            if (trimmed.isEmpty()) return@withContext null
+            val target = File(context.filesDir, SessionPrefs.LAST_LOGIN_AVATAR_FILENAME)
+            val bytes = try {
+                val resolved = when {
+                    trimmed.startsWith("http://") ||
+                        trimmed.startsWith("https://") -> trimmed
+                    trimmed.startsWith("content://") -> null
+                    else -> prefs.resolveUrl(trimmed)
+                } ?: return@withContext null
+                val request = Request.Builder().url(resolved).build()
+                authClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("HTTP ${response.code} downloading avatar")
+                    }
+                    response.body?.bytes() ?: ByteArray(0)
+                }
+            } catch (_: Exception) {
+                return@withContext null
+            }
+            if (bytes.isEmpty()) return@withContext null
+            val tmp = File(target.parentFile, ".last_login_avatar.tmp")
+            runCatching {
+                target.parentFile?.mkdirs()
+                tmp.writeBytes(bytes)
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(bytes)
+                    tmp.delete()
+                }
+            }.getOrDefault(false)
+            if (target.isFile && target.length() > 0L) {
+                target.absolutePath
+            } else {
+                runCatching { tmp.delete() }
+                null
+            }
+        }
+
     fun createImageLoader(): ImageLoader = imageLoaderFactory().newImageLoader()
 
     fun cachedMediaFile(source: String): File {

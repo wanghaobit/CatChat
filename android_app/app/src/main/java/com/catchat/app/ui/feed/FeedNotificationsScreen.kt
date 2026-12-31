@@ -1,6 +1,9 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.feed
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -51,6 +54,7 @@ import com.catchat.app.AppContainer
 import com.catchat.app.data.remote.FeedNotification
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.feedNotificationActionText
+import com.catchat.app.ui.common.languageTagFor
 import com.catchat.app.ui.common.formatRelativeTime
 import com.catchat.app.ui.common.showToast
 import kotlinx.coroutines.launch
@@ -61,6 +65,7 @@ fun FeedNotificationsScreen(
     onBack: () -> Unit,
     onOpenPost: (String, String?) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val unreadCount by container.feedRepository.unreadNotificationCount
         .collectAsState(initial = 0)
@@ -78,7 +83,7 @@ fun FeedNotificationsScreen(
             notifications = response.notifications
             hasMore = response.hasMore
         } else {
-            errorText = "加载通知失败，请检查网络后重试"
+            errorText = context.getString(R.string.notif_load_failed)
         }
         loading = false
     }
@@ -94,7 +99,7 @@ fun FeedNotificationsScreen(
             if (ok) {
                 notifications = notifications.map { it.copy(read = true) }
             } else {
-                showToast(container.appContext, "标记已读失败，请稍后重试")
+                showToast(context, context.getString(R.string.notif_mark_failed))
             }
         }
     }
@@ -144,7 +149,7 @@ fun FeedNotificationsScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "互动通知",
+                        text = stringResource(R.string.notif_title),
                         fontWeight = FontWeight.SemiBold
                     )
                 },
@@ -152,7 +157,7 @@ fun FeedNotificationsScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = stringResource(R.string.common_back)
                         )
                     }
                 },
@@ -161,7 +166,7 @@ fun FeedNotificationsScreen(
                         onClick = { markAllRead() },
                         enabled = unreadCount > 0 || notifications.any { !it.read }
                     ) {
-                        Text("全部已读")
+                        Text(stringResource(R.string.notif_mark_all))
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -187,12 +192,12 @@ fun FeedNotificationsScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = errorText ?: "加载失败",
+                            text = errorText ?: stringResource(R.string.profile_load_failed),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(8.dp))
                         TextButton(onClick = { scope.launch { loadInitial() } }) {
-                            Text("重试")
+                            Text(stringResource(R.string.common_retry))
                         }
                     }
                 }
@@ -202,11 +207,11 @@ fun FeedNotificationsScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "还没有互动通知",
+                            text = stringResource(R.string.notif_empty),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "有人点赞、回复或提到你时会出现在这里",
+                            text = stringResource(R.string.notif_empty_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
                                 alpha = 0.75f
@@ -247,7 +252,7 @@ fun FeedNotificationsScreen(
                                         )
                                     } else {
                                         TextButton(onClick = { loadMore() }) {
-                                            Text("加载更多")
+                                            Text(stringResource(R.string.feed_load_more))
                                         }
                                     }
                                 }
@@ -265,6 +270,7 @@ private fun NotificationRow(
     notification: FeedNotification,
     onClick: () -> Unit
 ) {
+    val context = LocalContext.current
     val unread = !notification.read
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -285,7 +291,7 @@ private fun NotificationRow(
         ) {
             UserAvatar(
                 url = notification.actor.avatarUrl,
-                displayName = notification.actor.displayName.ifBlank { "朋友" },
+                displayName = notification.actor.displayName.ifBlank { stringResource(R.string.feed_friend) },
                 size = 42.dp,
                 online = notification.actor.online
             )
@@ -295,7 +301,8 @@ private fun NotificationRow(
                     text = feedNotificationActionText(
                         kind = notification.kind,
                         actorName = notification.actor.displayName,
-                        preview = notification.preview
+                        preview = notification.preview,
+                        languageTag = languageTagFor(context)
                     ),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal,
@@ -304,7 +311,7 @@ private fun NotificationRow(
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(
-                    text = formatRelativeTime(notification.createdAt),
+                    text = formatRelativeTime(context, notification.createdAt),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

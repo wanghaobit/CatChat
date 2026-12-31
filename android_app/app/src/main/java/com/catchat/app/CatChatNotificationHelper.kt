@@ -34,17 +34,17 @@ object CatChatNotificationHelper {
             ?: return
         val messages = NotificationChannel(
             CHANNEL_MESSAGES,
-            "CatChat 消息通知",
+            context.getString(R.string.notif_channel_messages_name),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "收到好友或 Bot 新消息时的系统通知"
+            description = context.getString(R.string.notif_channel_messages_desc)
         }
         val keepalive = NotificationChannel(
             CHANNEL_KEEPALIVE,
-            "CatChat 后台保活",
+            context.getString(R.string.notif_channel_keepalive_name),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "后台常驻连接保活通知"
+            description = context.getString(R.string.notif_channel_keepalive_desc)
             setSound(null, null)
             enableVibration(false)
         }
@@ -52,13 +52,13 @@ object CatChatNotificationHelper {
         manager.createNotificationChannel(keepalive)
     }
 
-    private fun previewFor(message: MessageEntity): String {
+    private fun previewFor(context: Context, message: MessageEntity): String {
         val text = message.text?.trim().orEmpty()
         return when (message.messageType) {
-            "image" -> if (text.isNotEmpty()) text else "[图片]"
-            "file" -> "[文件]"
-            "audio" -> "[语音]"
-            else -> text.ifEmpty { "[新消息]" }
+            "image" -> if (text.isNotEmpty()) text else context.getString(R.string.notif_preview_image)
+            "file" -> context.getString(R.string.notif_preview_file)
+            "audio" -> context.getString(R.string.notif_preview_audio)
+            else -> text.ifEmpty { context.getString(R.string.notif_preview_new) }
         }
     }
 
@@ -75,11 +75,11 @@ object CatChatNotificationHelper {
         }
         if (message.deletedOnServer) return false
         ensureChannels(context)
-        val senderName = message.senderName.ifBlank { "好友" }
+        val senderName = message.senderName.ifBlank { context.getString(R.string.notif_sender_friend) }
         val title = conversationTitle
             ?.takeIf { it.isNotBlank() && it != senderName }
             ?: senderName
-        val preview = previewFor(message)
+        val preview = previewFor(context, message)
         val contentText = if (title == senderName) {
             preview
         } else {
@@ -125,8 +125,8 @@ object CatChatNotificationHelper {
         )
         return Notification.Builder(context, CHANNEL_KEEPALIVE)
             .setSmallIcon(R.drawable.ic_stat_catchat)
-            .setContentTitle("CatChat 后台保持连接")
-            .setContentText("保持与好友和 Bot 的实时消息连接")
+            .setContentTitle(context.getString(R.string.notif_keepalive_title))
+            .setContentText(context.getString(R.string.notif_keepalive_text))
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .build()

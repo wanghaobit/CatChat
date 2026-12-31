@@ -1,6 +1,10 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.admin
+import com.catchat.app.ui.common.localizedApiErrorMessage
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
+import android.content.Context
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -73,15 +77,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private fun runtimeErrorMessage(error: Throwable): String {
+private fun runtimeErrorMessage(context: Context, error: Throwable): String {
     if (error is ApiException) {
         if (error.statusCode == 503 || error.code == "RUNTIME_OFFLINE") {
-            return "Bot 运行时未在线，请先启动网关"
+            return context.getString(R.string.admin_runtime_offline_gateway)
         }
-        return error.message.ifBlank { "请求失败（${error.statusCode}）" }
+        return error.message.ifBlank {
+            context.getString(R.string.admin_request_failed_code, error.statusCode)
+        }
     }
     return error.message?.takeIf { it.isNotBlank() }
-        ?: "网络异常，请检查服务器连接"
+        ?: context.getString(R.string.admin_net_error)
 }
 
 private suspend fun uploadPickedImage(
@@ -191,7 +197,7 @@ private fun RuntimeErrorState(
                 color = MaterialTheme.colorScheme.error,
                 style = MaterialTheme.typography.bodyMedium
             )
-            Button(onClick = onRetry) { Text("重试") }
+            Button(onClick = onRetry) { Text(stringResource(R.string.common_retry)) }
         }
     }
 }
@@ -332,17 +338,17 @@ fun AdminBotConfigScreen(
             val serverBots = try {
                 container.apiClient.getBots()
             } catch (error: Exception) {
-                serverError = runtimeErrorMessage(error)
+                serverError = runtimeErrorMessage(context, error)
                 null
             }
             val runtimeConfig = try {
                 container.apiClient.getRuntimeConfig()
             } catch (error: Exception) {
-                runtimeError = runtimeErrorMessage(error)
+                runtimeError = runtimeErrorMessage(context, error)
                 null
             }
             if (serverBots == null) {
-                loadError = serverError ?: "无法加载 Bot 资料"
+                loadError = serverError ?: context.getString(R.string.admin_bot_profile_load_failed)
                 loading = false
                 return@launch
             }
@@ -352,15 +358,15 @@ fun AdminBotConfigScreen(
                 routeBotId = botId
             )
             if (matched == null) {
-                loadError = "未找到该 Bot 配置"
+                loadError = context.getString(R.string.admin_bot_config_missing)
                 loading = false
                 return@launch
             }
             match = matched
             runtimeOfflineMessage = when {
-                runtimeConfig == null -> "运行时离线，仅可编辑基础资料"
+                runtimeConfig == null -> context.getString(R.string.admin_runtime_offline_edit)
                 matched.runtimeBot == null ->
-                    "运行时暂未返回该 Bot 配置，仅可编辑基础资料"
+                    context.getString(R.string.admin_runtime_no_config)
                 else -> null
             }
             runtimeErrorDetail = runtimeError
@@ -382,19 +388,19 @@ fun AdminBotConfigScreen(
                 try {
                     val uploadId = uploadPickedImage(container, context, uri)
                     if (uploadId == null) {
-                        showToast(context, "读取图片失败")
+                        showToast(context, context.getString(R.string.drawer_image_read_failed))
                     } else {
                         val updatedBot = container.apiClient.adminUpdateBot(
                             target.serverBotId,
                             AdminUpdateBotRequest(avatarUploadId = uploadId)
                         )
                         match = target.copy(serverBot = updatedBot)
-                        showToast(context, "头像已更新")
+                        showToast(context, context.getString(R.string.drawer_avatar_updated))
                     }
                 } catch (error: Exception) {
                     showToast(
                         context,
-                        "头像更新失败：${runtimeErrorMessage(error)}"
+                        context.getString(R.string.drawer_avatar_failed, runtimeErrorMessage(context, error))
                     )
                 } finally {
                     uploadingAvatar = false
@@ -408,7 +414,7 @@ fun AdminBotConfigScreen(
         if (saving || currentMatch == null) return
         val name = displayName.trim()
         if (name.isEmpty()) {
-            saveError = "昵称不能为空"
+            saveError = context.getString(R.string.drawer_nickname_empty)
             return
         }
         saving = true
@@ -481,7 +487,7 @@ fun AdminBotConfigScreen(
                         match = updatedMatch
                         runtimeOfflineMessage = null
                         apiKey = ""
-                        showToast(context, "已保存并即时生效")
+                        showToast(context, context.getString(R.string.admin_saved_live))
                     } catch (error: Exception) {
                         if (
                             error is ApiException &&
@@ -491,22 +497,22 @@ fun AdminBotConfigScreen(
                                 )
                         ) {
                             runtimeOfflineMessage =
-                                "运行时离线，仅可编辑基础资料"
+                                context.getString(R.string.admin_runtime_offline_edit)
                         }
                         saveError =
                             "基础资料已保存，运行时配置更新失败：${
-                                runtimeErrorMessage(error)
+                                runtimeErrorMessage(context, error)
                             }"
                     }
                 } else {
                     apiKey = ""
                     showToast(
                         context,
-                        "基础资料已保存（运行时离线，运行时配置未同步）"
+                        context.getString(R.string.admin_saved_runtime_offline)
                     )
                 }
             } catch (error: Exception) {
-                saveError = runtimeErrorMessage(error)
+                saveError = runtimeErrorMessage(context, error)
             } finally {
                 saving = false
             }
@@ -519,7 +525,7 @@ fun AdminBotConfigScreen(
             return
         }
         testing = true
-        testMessage = "正在测试连接…"
+        testMessage = context.getString(R.string.admin_test_connecting)
         testOk = null
         scope.launch {
             try {
@@ -534,13 +540,13 @@ fun AdminBotConfigScreen(
                 )
                 testOk = response.ok
                 testMessage = if (response.ok) {
-                    "连接成功 · ${response.latencyMs} ms · ${response.model}"
+                    context.getString(R.string.admin_test_success, response.latencyMs, response.model)
                 } else {
-                    "连接失败：${response.message}"
+                    context.getString(R.string.admin_test_failed, response.message)
                 }
             } catch (error: Exception) {
                 testOk = false
-                testMessage = "连接失败：${runtimeErrorMessage(error)}"
+                testMessage = context.getString(R.string.admin_test_failed, runtimeErrorMessage(context, error))
             } finally {
                 testing = false
             }
@@ -554,7 +560,7 @@ fun AdminBotConfigScreen(
             TopAppBar(
                 title = {
                     Text(
-                        text = "编辑 Bot${match?.serverBot?.displayName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()}",
+                        text = context.getString(R.string.admin_edit_bot, match?.serverBot?.displayName?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()),
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
                     )
@@ -563,7 +569,7 @@ fun AdminBotConfigScreen(
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = context.getString(R.string.common_back)
                         )
                     }
                 },
@@ -582,7 +588,7 @@ fun AdminBotConfigScreen(
                         .padding(innerPadding),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("仅管理员可访问 Bot 配置")
+                    Text(context.getString(R.string.admin_only_admin_bot))
                 }
             }
             loading && activeMatch == null -> {
@@ -613,9 +619,9 @@ fun AdminBotConfigScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("未找到该 Bot 配置")
+                        Text(context.getString(R.string.admin_bot_config_missing))
                         TextButton(onClick = { loadConfig() }) {
-                            Text("刷新")
+                            Text(context.getString(R.string.admin_refresh))
                         }
                     }
                 }
@@ -634,7 +640,7 @@ fun AdminBotConfigScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    ConfigSection(title = "基础资料") {
+                    ConfigSection(title = context.getString(R.string.admin_basic_info)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             UserAvatar(
                                 url = activeMatch.serverBot.avatarUrl,
@@ -664,18 +670,18 @@ fun AdminBotConfigScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text("更换头像")
+                                Text(context.getString(R.string.contacts_change_avatar))
                             }
                         }
                         OutlinedTextField(
                             value = displayName,
                             onValueChange = { displayName = it },
-                            label = { Text("昵称") },
+                            label = { Text(context.getString(R.string.profile_nickname)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "个性签名（由 Bot 自主维护）",
+                            text = context.getString(R.string.admin_bot_bio_placeholder),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -688,7 +694,7 @@ fun AdminBotConfigScreen(
                             val botBio = activeMatch.serverBot.bio.trim()
                             Text(
                                 text = botBio.ifEmpty {
-                                    "暂未设置，由 Bot 按心情自行维护"
+                                    context.getString(R.string.admin_bot_bio_empty)
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = if (botBio.isEmpty()) {
@@ -705,10 +711,10 @@ fun AdminBotConfigScreen(
                     }
 
                     if (runtimeUnavailable) {
-                        ConfigSection(title = "运行时配置") {
+                        ConfigSection(title = context.getString(R.string.admin_runtime_config)) {
                             Text(
                                 text = runtimeOfflineMessage
-                                    ?: "运行时离线，仅可编辑基础资料",
+                                    ?: context.getString(R.string.admin_runtime_offline_edit),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -721,42 +727,42 @@ fun AdminBotConfigScreen(
                             }
                         }
                     } else {
-                    ConfigSection(title = "社交驱动参数") {
+                    ConfigSection(title = context.getString(R.string.admin_social_drive)) {
                         LabeledSlider(
-                            label = "群聊回复门槛",
+                            label = context.getString(R.string.admin_group_reply_threshold),
                             value = groupThreshold,
                             onChange = { groupThreshold = it }
                         )
                         LabeledSlider(
-                            label = "广场互动门槛",
+                            label = context.getString(R.string.admin_feed_interaction_threshold),
                             value = feedThreshold,
                             onChange = { feedThreshold = it }
                         )
                         LabeledSlider(
-                            label = "群聊续话 / 抛球欲望",
+                            label = context.getString(R.string.admin_group_continue_desire),
                             value = continuationDrive,
                             onChange = { continuationDrive = it },
-                            hint = "越低越不爱在句尾抛球拉人"
+                            hint = context.getString(R.string.admin_group_continue_hint)
                         )
                         LabeledSlider(
-                            label = "主动发帖欲望",
+                            label = context.getString(R.string.admin_proactive_post_desire),
                             value = proactivePostDrive,
                             onChange = { proactivePostDrive = it }
                         )
                         LabeledSlider(
-                            label = "主动私聊欲望",
+                            label = context.getString(R.string.admin_proactive_dm_desire),
                             value = proactiveDmDrive,
                             onChange = { proactiveDmDrive = it }
                         )
                     }
 
-                    ConfigSection(title = "自主心跳设置") {
+                    ConfigSection(title = context.getString(R.string.admin_heartbeat_settings)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "启用自主心跳",
+                                text = context.getString(R.string.admin_enable_heartbeat),
                                 modifier = Modifier.weight(1f)
                             )
                             Switch(
@@ -768,7 +774,7 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = minInterval,
                                 onValueChange = { minInterval = it },
-                                label = { Text("最小间隔(分钟)") },
+                                label = { Text(context.getString(R.string.admin_min_interval)) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -778,7 +784,7 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = maxInterval,
                                 onValueChange = { maxInterval = it },
-                                label = { Text("最大间隔(分钟)") },
+                                label = { Text(context.getString(R.string.admin_max_interval)) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -790,14 +796,14 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = quietStart,
                                 onValueChange = { quietStart = it },
-                                label = { Text("免打扰开始 HH:MM") },
+                                label = { Text(context.getString(R.string.admin_dnd_start)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedTextField(
                                 value = quietEnd,
                                 onValueChange = { quietEnd = it },
-                                label = { Text("免打扰结束 HH:MM") },
+                                label = { Text(context.getString(R.string.admin_dnd_end)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
@@ -806,7 +812,7 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = maxDailyPosts,
                                 onValueChange = { maxDailyPosts = it },
-                                label = { Text("每日主动发帖上限") },
+                                label = { Text(context.getString(R.string.admin_daily_post_limit)) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -816,7 +822,7 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = maxDailyDms,
                                 onValueChange = { maxDailyDms = it },
-                                label = { Text("每日主动私聊上限") },
+                                label = { Text(context.getString(R.string.admin_daily_dm_limit)) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number
@@ -826,15 +832,15 @@ fun AdminBotConfigScreen(
                         }
                     }
 
-                    ConfigSection(title = "工具权限") {
+                    ConfigSection(title = context.getString(R.string.admin_tools_permissions)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("启用 Shell 与后台异步长任务")
+                                Text(context.getString(R.string.admin_enable_shell))
                                 Text(
-                                    text = "关闭后将隐藏 run_shell 与 start_background_job 工具",
+                                    text = context.getString(R.string.admin_enable_shell_hint),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -849,9 +855,9 @@ fun AdminBotConfigScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("启用联网搜索与网页阅读")
+                                Text(context.getString(R.string.admin_enable_web))
                                 Text(
-                                    text = "关闭后将隐藏 web_search 与 fetch_url 工具",
+                                    text = context.getString(R.string.admin_enable_web_hint),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -863,13 +869,13 @@ fun AdminBotConfigScreen(
                         }
                     }
 
-                    ConfigSection(title = "个人专属 LLM") {
+                    ConfigSection(title = context.getString(R.string.admin_personal_llm)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "使用个人独立 LLM",
+                                text = context.getString(R.string.admin_use_personal_llm),
                                 modifier = Modifier.weight(1f)
                             )
                             Switch(
@@ -880,9 +886,9 @@ fun AdminBotConfigScreen(
                         if (!useCustomLlm) {
                             Text(
                                 text = "当前跟随全局默认：${
-                                    configBot.resolvedLlm.provider.ifBlank { "默认" }
+                                    configBot.resolvedLlm.provider.ifBlank { context.getString(R.string.admin_default) }
                                 } / ${
-                                    configBot.resolvedLlm.model.ifBlank { "默认模型" }
+                                    configBot.resolvedLlm.model.ifBlank { context.getString(R.string.admin_default_model) }
                                 }",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -891,7 +897,7 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = provider,
                                 onValueChange = { provider = it },
-                                label = { Text("提供商名称") },
+                                label = { Text(context.getString(R.string.admin_provider_name)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -905,21 +911,21 @@ fun AdminBotConfigScreen(
                             OutlinedTextField(
                                 value = model,
                                 onValueChange = { model = it },
-                                label = { Text("主模型") },
+                                label = { Text(context.getString(R.string.admin_primary_model)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
                                 value = triageModel,
                                 onValueChange = { triageModel = it },
-                                label = { Text("Triage 模型") },
+                                label = { Text(context.getString(R.string.admin_triage_model)) },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
                                 value = apiKey,
                                 onValueChange = { apiKey = it },
-                                label = { Text("API Key（留空保留已存密钥）") },
+                                label = { Text(context.getString(R.string.admin_api_key_label)) },
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 modifier = Modifier.fillMaxWidth()
@@ -928,7 +934,7 @@ fun AdminBotConfigScreen(
                                 ?: configBot.resolvedLlm.apiKeyMasked
                             if (!masked.isNullOrBlank()) {
                                 Text(
-                                    text = "当前已存密钥：$masked",
+                                    text = context.getString(R.string.admin_stored_key, masked),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -945,7 +951,7 @@ fun AdminBotConfigScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text(if (testing) "测试中…" else "测试连接")
+                                Text(context.getString(if (testing) R.string.admin_testing_short else R.string.admin_test_connection))
                             }
                             if (testMessage != null) {
                                 Text(
@@ -983,13 +989,13 @@ fun AdminBotConfigScreen(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("保存中…")
+                            Text(context.getString(R.string.admin_saving))
                         } else {
                             Text(
                                 if (runtimeUnavailable) {
-                                    "保存基础资料"
+                                    context.getString(R.string.admin_save_basic)
                                 } else {
-                                    "保存并热生效"
+                                    context.getString(R.string.admin_save_hot)
                                 }
                             )
                         }
@@ -1070,7 +1076,7 @@ fun AdminGlobalLlmScreen(
             try {
                 applyConfig(container.apiClient.getRuntimeConfig())
             } catch (error: Exception) {
-                loadError = runtimeErrorMessage(error)
+                loadError = runtimeErrorMessage(context, error)
             } finally {
                 loading = false
             }
@@ -1084,11 +1090,11 @@ fun AdminGlobalLlmScreen(
     fun addProvider() {
         val name = newProviderName.trim()
         if (name.isEmpty()) {
-            showToast(context, "请输入提供商名称")
+            showToast(context, context.getString(R.string.admin_enter_provider_name))
             return
         }
         if (newProviderBaseUrl.isBlank()) {
-            showToast(context, "请输入 Base URL")
+            showToast(context, context.getString(R.string.admin_enter_base_url))
             return
         }
         providers = providers + (
@@ -1102,7 +1108,7 @@ fun AdminGlobalLlmScreen(
         newProviderBaseUrl = ""
         newProviderModel = ""
         newProviderApiKey = ""
-        showToast(context, "已添加提供商 $name（保存后生效）")
+        showToast(context, context.getString(R.string.admin_provider_added, name))
     }
 
     fun updateProvider(
@@ -1149,9 +1155,9 @@ fun AdminGlobalLlmScreen(
                 )
                 val updated = container.apiClient.updateRuntimeGlobal(payload)
                 applyConfig(updated, force = true)
-                showToast(context, "全局配置已保存并热生效")
+                showToast(context, context.getString(R.string.admin_global_saved_live))
             } catch (error: Exception) {
-                saveError = runtimeErrorMessage(error)
+                saveError = runtimeErrorMessage(context, error)
             } finally {
                 saving = false
             }
@@ -1161,7 +1167,7 @@ fun AdminGlobalLlmScreen(
     fun runTest() {
         if (testing || config == null) return
         testing = true
-        testMessage = "正在测试连接…"
+        testMessage = context.getString(R.string.admin_test_connecting)
         testOk = null
         scope.launch {
             try {
@@ -1179,13 +1185,13 @@ fun AdminGlobalLlmScreen(
                 )
                 testOk = response.ok
                 testMessage = if (response.ok) {
-                    "连接成功 · ${response.latencyMs} ms · ${response.model}"
+                    context.getString(R.string.admin_test_success, response.latencyMs, response.model)
                 } else {
-                    "连接失败：${response.message}"
+                    context.getString(R.string.admin_test_failed, response.message)
                 }
             } catch (error: Exception) {
                 testOk = false
-                testMessage = "连接失败：${runtimeErrorMessage(error)}"
+                testMessage = context.getString(R.string.admin_test_failed, runtimeErrorMessage(context, error))
             } finally {
                 testing = false
             }
@@ -1198,13 +1204,13 @@ fun AdminGlobalLlmScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text("全局模型与提供商设置", fontWeight = FontWeight.SemiBold)
+                    Text(context.getString(R.string.admin_global_title), fontWeight = FontWeight.SemiBold)
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "返回"
+                            contentDescription = context.getString(R.string.common_back)
                         )
                     }
                 },
@@ -1221,7 +1227,7 @@ fun AdminGlobalLlmScreen(
                         .fillMaxSize()
                         .padding(innerPadding),
                     contentAlignment = Alignment.Center
-                ) { Text("仅管理员可访问全局设置") }
+                ) { Text(context.getString(R.string.admin_only_admin_global)) }
             }
             loading && config == null -> {
                 Box(
@@ -1252,11 +1258,11 @@ fun AdminGlobalLlmScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    ConfigSection(title = "全局默认时区") {
+                    ConfigSection(title = context.getString(R.string.admin_global_timezone)) {
                         OutlinedTextField(
                             value = timezone,
                             onValueChange = { timezone = it },
-                            label = { Text("IANA 时区（如 Asia/Shanghai / UTC）") },
+                            label = { Text(context.getString(R.string.admin_iana_timezone_hint)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1273,10 +1279,10 @@ fun AdminGlobalLlmScreen(
                         }
                     }
 
-                    ConfigSection(title = "提供商池") {
+                    ConfigSection(title = context.getString(R.string.admin_provider_pool)) {
                         if (providers.isEmpty()) {
                             Text(
-                                text = "暂无命名提供商，请在下方添加",
+                                text = context.getString(R.string.admin_no_providers),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1327,7 +1333,7 @@ fun AdminGlobalLlmScreen(
                                                 it.copy(defaultModel = value)
                                             }
                                         },
-                                        label = { Text("默认模型") },
+                                        label = { Text(context.getString(R.string.admin_default_model)) },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
@@ -1338,7 +1344,7 @@ fun AdminGlobalLlmScreen(
                                                 it.copy(apiKey = value)
                                             }
                                         },
-                                        label = { Text("API Key（留空保留已存密钥）") },
+                                        label = { Text(context.getString(R.string.admin_api_key_label)) },
                                         singleLine = true,
                                         visualTransformation = PasswordVisualTransformation(),
                                         modifier = Modifier.fillMaxWidth()
@@ -1348,14 +1354,14 @@ fun AdminGlobalLlmScreen(
                         }
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "新增命名提供商",
+                            text = context.getString(R.string.admin_new_provider),
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         OutlinedTextField(
                             value = newProviderName,
                             onValueChange = { newProviderName = it },
-                            label = { Text("名称（如 deepseek / local）") },
+                            label = { Text(context.getString(R.string.admin_provider_name_example)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1369,14 +1375,14 @@ fun AdminGlobalLlmScreen(
                         OutlinedTextField(
                             value = newProviderModel,
                             onValueChange = { newProviderModel = it },
-                            label = { Text("默认模型") },
+                            label = { Text(context.getString(R.string.admin_default_model)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = newProviderApiKey,
                             onValueChange = { newProviderApiKey = it },
-                            label = { Text("API Key（可选）") },
+                            label = { Text(context.getString(R.string.admin_api_key_optional)) },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
@@ -1385,15 +1391,15 @@ fun AdminGlobalLlmScreen(
                             onClick = { addProvider() },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("添加提供商")
+                            Text(context.getString(R.string.admin_add_provider))
                         }
                     }
 
-                    ConfigSection(title = "全局默认 LLM") {
+                    ConfigSection(title = context.getString(R.string.admin_global_default_llm)) {
                         OutlinedTextField(
                             value = llmProvider,
                             onValueChange = { llmProvider = it },
-                            label = { Text("提供商名称") },
+                            label = { Text(context.getString(R.string.admin_provider_name)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -1407,21 +1413,21 @@ fun AdminGlobalLlmScreen(
                         OutlinedTextField(
                             value = llmModel,
                             onValueChange = { llmModel = it },
-                            label = { Text("主模型") },
+                            label = { Text(context.getString(R.string.admin_primary_model)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = llmTriageModel,
                             onValueChange = { llmTriageModel = it },
-                            label = { Text("Triage 模型") },
+                            label = { Text(context.getString(R.string.admin_triage_model)) },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                         OutlinedTextField(
                             value = llmContextWindowTokens,
                             onValueChange = { llmContextWindowTokens = it },
-                            label = { Text("上下文窗口 Tokens（可选）") },
+                            label = { Text(context.getString(R.string.admin_context_tokens)) },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(
                                 keyboardType = KeyboardType.Number
@@ -1431,7 +1437,7 @@ fun AdminGlobalLlmScreen(
                         OutlinedTextField(
                             value = llmApiKey,
                             onValueChange = { llmApiKey = it },
-                            label = { Text("API Key（留空保留已存密钥）") },
+                            label = { Text(context.getString(R.string.admin_api_key_label)) },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
@@ -1439,7 +1445,7 @@ fun AdminGlobalLlmScreen(
                         val masked = config?.defaultLlm?.apiKeyMasked
                         if (!masked.isNullOrBlank()) {
                             Text(
-                                text = "当前已存密钥：$masked",
+                                text = context.getString(R.string.admin_stored_key, masked),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1456,7 +1462,7 @@ fun AdminGlobalLlmScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                             }
-                            Text(if (testing) "测试中…" else "测试连接")
+                            Text(context.getString(if (testing) R.string.admin_testing_short else R.string.admin_test_connection))
                         }
                         if (testMessage != null) {
                             Text(
@@ -1492,9 +1498,9 @@ fun AdminGlobalLlmScreen(
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("保存中…")
+                            Text(context.getString(R.string.admin_saving))
                         } else {
-                            Text("保存并热生效")
+                            Text(context.getString(R.string.admin_save_hot))
                         }
                     }
                     Spacer(Modifier.height(12.dp))

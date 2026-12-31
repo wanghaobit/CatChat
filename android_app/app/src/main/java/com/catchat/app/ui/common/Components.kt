@@ -1,4 +1,6 @@
 package com.catchat.app.ui.common
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import android.content.Context
 import android.net.Uri
@@ -147,6 +149,118 @@ fun formatChatTime(epochMs: Long, nowMs: Long = System.currentTimeMillis()): Str
         )
     }
 }
+
+private fun formatLocalizedRelativeTime(
+    epochMs: Long,
+    nowMs: Long,
+    languageTag: String,
+    includeTimeForOlderYears: Boolean
+): String {
+    if (epochMs <= 0L) return ""
+    val language = AppLanguage.fromTag(languageTag)
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(epochMs).atZone(zone)
+    val nowDateTime = Instant.ofEpochMilli(nowMs).atZone(zone)
+    val date = dateTime.toLocalDate()
+    val today = nowDateTime.toLocalDate()
+    val hhmm = String.format(
+        Locale.US,
+        "%02d:%02d",
+        dateTime.hour,
+        dateTime.minute
+    )
+    val deltaMs = nowMs - epochMs
+    if (deltaMs in 0..59_999L) {
+        return when (language) {
+            AppLanguage.ZH_CN -> "刚刚"
+            AppLanguage.ZH_TW -> "剛剛"
+            AppLanguage.EN -> "Just now"
+        }
+    }
+    if (deltaMs in 60_000L..3_599_999L) {
+        val minutes = (deltaMs / 60_000L).coerceAtLeast(1L)
+        return when (language) {
+            AppLanguage.ZH_CN -> "$minutes 分钟前"
+            AppLanguage.ZH_TW -> "$minutes 分鐘前"
+            AppLanguage.EN -> "${minutes}m ago"
+        }
+    }
+    return when {
+        date == today -> hhmm
+        date == today.minusDays(1) -> when (language) {
+            AppLanguage.EN -> "Yesterday $hhmm"
+            else -> "昨天 $hhmm"
+        }
+        date.year == today.year -> String.format(
+            Locale.US,
+            "%02d-%02d %s",
+            dateTime.monthValue,
+            dateTime.dayOfMonth,
+            hhmm
+        )
+        includeTimeForOlderYears -> String.format(
+            Locale.US,
+            "%04d-%02d-%02d %s",
+            dateTime.year,
+            dateTime.monthValue,
+            dateTime.dayOfMonth,
+            hhmm
+        )
+        else -> String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            dateTime.year,
+            dateTime.monthValue,
+            dateTime.dayOfMonth
+        )
+    }
+}
+
+fun formatRelativeTime(
+    epochMs: Long,
+    nowMs: Long,
+    languageTag: String
+): String = formatLocalizedRelativeTime(
+    epochMs,
+    nowMs,
+    languageTag,
+    includeTimeForOlderYears = false
+)
+
+fun formatRelativeTime(
+    epochMs: Long,
+    languageTag: String,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatRelativeTime(epochMs, nowMs, languageTag)
+
+fun formatRelativeTime(
+    context: Context,
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatRelativeTime(epochMs, nowMs, languageTagFor(context))
+
+fun formatChatTime(
+    epochMs: Long,
+    nowMs: Long,
+    languageTag: String
+): String = formatLocalizedRelativeTime(
+    epochMs,
+    nowMs,
+    languageTag,
+    includeTimeForOlderYears = true
+)
+
+fun formatChatTime(
+    epochMs: Long,
+    languageTag: String,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatChatTime(epochMs, nowMs, languageTag)
+
+fun formatChatTime(
+    context: Context,
+    epochMs: Long,
+    nowMs: Long = System.currentTimeMillis()
+): String = formatChatTime(epochMs, nowMs, languageTagFor(context))
 
 fun showToast(context: Context, message: String) {
     Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
@@ -392,10 +506,12 @@ fun UserAvatar(
             }
         }
         if (online) {
-            val dotSize = maxOf(9.dp, size * 0.28f)
+            val dotSize = (size * 0.28f).coerceIn(9.dp, 18.dp)
+            val dotInset = if (size >= 72.dp) 3.dp else 0.dp
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
+                    .padding(end = dotInset, bottom = dotInset)
                     .size(dotSize)
                     .clip(CircleShape)
                     .background(OnlineGreen)
@@ -426,7 +542,7 @@ fun GroupAvatar(
     ) {
         if (shown.isEmpty()) {
             Text(
-                text = title.trim().take(1).ifEmpty { "群" },
+                text = title.trim().take(1).ifEmpty { stringResource(R.string.component_group) },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = (size.value * 0.4f).sp
@@ -735,7 +851,7 @@ fun FullscreenImageViewerDialog(
                         .crossfade(true)
                         .build(),
                     imageLoader = container.imageLoader,
-                    contentDescription = filename ?: "查看图片",
+                    contentDescription = filename ?: stringResource(R.string.component_fullscreen_image),
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .fillMaxSize()
@@ -749,7 +865,7 @@ fun FullscreenImageViewerDialog(
                 )
             } else {
                 Text(
-                    text = if (failed) "图片加载失败" else "暂无图片",
+                    text = stringResource(if (failed) R.string.ui_image_load_failed else R.string.ui_no_image),
                     color = Color.White.copy(alpha = 0.8f),
                     style = MaterialTheme.typography.bodyLarge
                 )
@@ -766,7 +882,7 @@ fun FullscreenImageViewerDialog(
             ) {
                 Icon(
                     imageVector = Icons.Filled.Close,
-                    contentDescription = "关闭",
+                    contentDescription = stringResource(R.string.common_close),
                     tint = Color.White
                 )
             }
@@ -789,7 +905,7 @@ fun FullscreenImageViewerDialog(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(6.dp))
-                        Text("定位到聊天")
+                        Text(stringResource(R.string.component_locate_chat))
                     }
                 }
                 Button(
@@ -807,10 +923,10 @@ fun FullscreenImageViewerDialog(
                             if (saved != null) {
                                 showToast(
                                     context,
-                                    "已保存到相册 Pictures/CatChat"
+                                    context.getString(R.string.ui_saved_gallery)
                                 )
                             } else {
-                                showToast(context, "保存失败，请稍后重试")
+                                showToast(context, context.getString(R.string.ui_save_failed))
                             }
                         }
                     },
@@ -823,7 +939,7 @@ fun FullscreenImageViewerDialog(
                             color = MaterialTheme.colorScheme.onPrimary
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("保存中…")
+                        Text(context.getString(R.string.ui_saving))
                     } else {
                         Icon(
                             imageVector = Icons.Filled.Download,
@@ -831,13 +947,13 @@ fun FullscreenImageViewerDialog(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("保存到相册")
+                        Text(context.getString(R.string.ui_save_gallery))
                     }
                 }
             }
 
             Text(
-                text = "双指缩放 · 拖动查看",
+                text = stringResource(R.string.ui_pinch_zoom),
                 color = Color.White.copy(alpha = 0.6f),
                 style = MaterialTheme.typography.labelSmall,
                 textAlign = TextAlign.Center,

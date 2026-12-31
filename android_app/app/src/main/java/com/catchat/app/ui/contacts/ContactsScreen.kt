@@ -1,6 +1,9 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 
 package com.catchat.app.ui.contacts
+import com.catchat.app.ui.common.localizedApiErrorMessage
+import com.catchat.app.R
+import androidx.compose.ui.res.stringResource
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -99,7 +102,7 @@ fun ContactsScreen(
                 container.chatRepository.refreshBotsAndUsers()
             }
             if (result.isFailure) {
-                showToast(context, "刷新失败，请检查网络连接")
+                showToast(context, context.getString(R.string.contacts_refresh_failed))
             }
             refreshing = false
         }
@@ -120,7 +123,7 @@ fun ContactsScreen(
                 try {
                     val payload = readPickedImagePayload(context, uri)
                     if (payload == null) {
-                        showToast(context, "读取图片失败")
+                        showToast(context, context.getString(R.string.drawer_image_read_failed))
                     } else {
                         val attachment = container.apiClient.upload(
                             kind = "image",
@@ -134,11 +137,11 @@ fun ContactsScreen(
                         )
                         showToast(
                             context,
-                            "已更新 ${updated.displayName.ifBlank { target.displayName }} 的头像"
+                            context.getString(R.string.contacts_avatar_updated, updated.displayName.ifBlank { target.displayName })
                         )
                     }
                 } catch (error: Exception) {
-                    showToast(context, "头像更新失败：${error.message ?: "请检查网络"}")
+                    showToast(context, context.getString(R.string.contacts_avatar_failed, localizedApiErrorMessage(context, error)))
                 } finally {
                     updatingBotAvatarId = null
                 }
@@ -164,7 +167,7 @@ fun ContactsScreen(
                 )
                 onOpenChat(conversation.id)
             } catch (error: Exception) {
-                showToast(context, "打开聊天失败：${error.message ?: "请检查网络"}")
+                showToast(context, context.getString(R.string.contacts_open_chat_failed, localizedApiErrorMessage(context, error)))
             } finally {
                 openingFriendKey = null
             }
@@ -179,9 +182,9 @@ fun ContactsScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("好友", fontWeight = FontWeight.Bold)
+                        Text(stringResource(R.string.ui_friend), fontWeight = FontWeight.Bold)
                         Text(
-                            text = "好友与伙伴",
+                            text = stringResource(R.string.contacts_title),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -213,13 +216,13 @@ fun ContactsScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "好友与伙伴（${friends.size}）",
+                            text = stringResource(R.string.contacts_title_count, friends.size),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "点击发起聊天",
+                            text = stringResource(R.string.contacts_tap_to_chat),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -235,7 +238,7 @@ fun ContactsScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "还没有好友，请检查网络连接或稍后下拉刷新",
+                                text = stringResource(R.string.contacts_empty),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -307,7 +310,6 @@ private fun ContactFriendRow(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .clip(CircleShape)
                     .clickable { onOpenProfile() }
             ) {
                 UserAvatar(
@@ -364,7 +366,7 @@ private fun ContactFriendRow(
                 } else if (friend.type == "bot") {
                     Spacer(Modifier.size(2.dp))
                     Text(
-                        text = "她还没有写下个性签名",
+                        text = stringResource(R.string.contacts_no_bio),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
                             alpha = 0.75f
@@ -388,7 +390,7 @@ private fun ContactFriendRow(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.MoreVert,
-                            contentDescription = "管理 / 编辑 Bot",
+                            contentDescription = stringResource(R.string.contacts_manage_bot),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -401,7 +403,7 @@ private fun ContactFriendRow(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.MoreVert,
-                                contentDescription = "更多操作",
+                                contentDescription = stringResource(R.string.contacts_more),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -410,7 +412,7 @@ private fun ContactFriendRow(
                             onDismissRequest = { menuExpanded = false }
                         ) {
                             DropdownMenuItem(
-                                text = { Text("更换头像") },
+                                text = { Text(stringResource(R.string.contacts_change_avatar)) },
                                 onClick = {
                                     menuExpanded = false
                                     onPickAvatar()
