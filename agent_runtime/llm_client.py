@@ -87,6 +87,7 @@ class LLMProvider(Protocol):
         tools: list[dict[str, Any]] | None = None,
         json_mode: bool = False,
         model_override: str | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse: ...
 
 
@@ -249,12 +250,15 @@ class OpenAICompatibleClient:
         tools: list[dict[str, Any]] | None = None,
         json_mode: bool = False,
         model_override: str | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         payload: dict[str, Any] = {
             "model": model_override or self.model,
             "messages": messages,
             "stream": False,
         }
+        if max_tokens is not None:
+            payload["max_tokens"] = int(max_tokens)
         if tools:
             payload["tools"] = [_normalize_tool_schema(t) for t in tools]
             payload["tool_choice"] = "auto"
@@ -322,6 +326,7 @@ class OpenAICompatibleClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         model_override: str | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         """Convenience wrapper forcing OpenAI JSON Object mode."""
 
@@ -330,6 +335,7 @@ class OpenAICompatibleClient:
             tools=tools,
             json_mode=True,
             model_override=model_override,
+            max_tokens=max_tokens,
         )
 
 

@@ -1,0 +1,1131 @@
+"""Default-No world-state tools bound to a bot actor (Stage 2)."""
+
+from __future__ import annotations
+
+import inspect
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from ..channels.base import is_chat_channel
+from .chat_tools import ChatTools
+
+_TIER_DEFAULT_TTL = {"transient": 15, "activity": 90, "stable": 240}
+_PRIVACY_PATTERN = re.compile(
+    r"(上厕所|厕所|洗手间|卫生间|浴室|洗澡|冲澡|淋浴|如厕|补妆|换衣服|沐浴)"
+)
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_USER_ALIASES = {
+    "",
+    "用户",
+    "user",
+    "current",
+    "我",
+    "me",
+    "self",
+    "主人",
+    "owner",
+}
+
+
+def _field(obj: Any, name: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        if name in obj:
+            return obj.get(name)
+        camel = re.sub(r"_([a-z])", lambda m: m.group(1).upper(), name)
+        return obj.get(camel, default)
+    if hasattr(obj, name):
+        return getattr(obj, name)
+    return default
+
+
+def _clean_text(value: Any) -> str:
+    return " ".join(str(value or "").replace("\r", " ").replace("\n", " ").split())
+
+
+def _with_snake_aliases(fields: dict[str, Any]) -> dict[str, Any]:
+    """Keep camelCase canonical keys but also expose snake_case aliases.
+
+    Adapters and test doubles disagree on which spelling they inspect; the
+    CatChatAdapter normalizes both into the same wire camelCase body.
+    """
+
+    result = dict(fields)
+    for key, value in list(fields.items()):
+        if not any(ch.isupper() for ch in key):
+            continue
+        snake = re.sub(
+            r"([A-Z])", lambda m: "_" + m.group(1).lower(), key
+        )
+        result.setdefault(snake, value)
+    return result
+
+
+class WorldTools:
+    """Four Default-No world tools with alias resolution and audit logging."""
+
+    def __init__(
+        self,
+        actor: Any | None = None,
+        *,
+        workspace: Any | None = None,
+        store: Any | None = None,
+        bot_config: Any | None = None,
+        adapters: dict[str, Any] | None = None,
+        get_adapter: Any | None = None,
+        runtime_config: Any | None = None,
+        chat_tools: Any | None = None,
+        clock: Any | None = None,
+    ) -> None:
+        self.actor = actor
+        self._workspace_override = workspace
+        self._store_override = store
+        self._bot_config_override = bot_config
+        self._adapters_override = adapters
+        self._get_adapter_cb = get_adapter
+        self.runtime_config = runtime_config or getattr(
+            actor, "runtime_config", None
+        )
+        self.chat_tools = chat_tools or getattr(actor, "chat_tools", None)
+        self._clock = clock
+
+    # ------------------------------------------------------------------
+    # Dependency helpers
+    # ------------------------------------------------------------------
+    @property
+    def store(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "store"):
+            return self.actor.store
+        return self._store_override
+
+    @property
+    def bot_config(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "bot_config"):
+            return self.actor.bot_config
+        return self._bot_config_override
+
+    @property
+    def workspace(self) -> Any:
+        if self.actor is not None and hasattr(self.actor, "workspace"):
+            return self.actor.workspace
+        return self._workspace_override
+
+    def _display_name(self) -> str:
+        cfg = self.bot_config
+        return str(
+            getattr(cfg, "display_name", None)
+            or getattr(cfg, "id", None)
+            or "Bot"
+        )
+
+    def _timezone(self, ctx: Any = None) -> str:
+        actor_tz = ""
+        if self.actor is not None:
+            effective = getattr(self.actor, "effective_timezone", None)
+            if callable(effective):
+                try:
+                    actor_tz = str(effective() or "").strip()
+                except Exception:  # noqa: BLE001
+                    actor_tz = ""
+            if not actor_tz:
+                actor_tz = str(
+                    getattr(self.actor, "timezone", "") or ""
+                ).strip()
+        if actor_tz:
+            return actor_tz
+        if self.runtime_config is not None:
+            tz = str(
+                getattr(self.runtime_config, "timezone", "") or ""
+            ).strip()
+            if tz:
+                return tz
+        social = getattr(ctx, "social_context", None)
+        if isinstance(social, Mapping):
+            tz = str(social.get("timezone") or "").strip()
+            if tz:
+                return tz
+        return ""
+
+    def _all_adapters(self) -> list[Any]:
+        found: list[Any] = []
+        seen: set[int] = set()
+
+        def add(adapter: Any) -> None:
+            if adapter is not None and id(adapter) not in seen:
+                seen.add(id(adapter))
+                found.append(adapter)
+
+        if self.actor is not None:
+            for adapter in (getattr(self.actor, "adapters", None) or {}).values():
+                add(adapter)
+        if self._adapters_override:
+            for adapter in self._adapters_override.values():
+                add(adapter)
+        if self._get_adapter_cb is not None:
+            for key in ("catchat", "clawchat"):
+                try:
+                    add(self._get_adapter_cb(key, None))
+                except Exception:  # noqa: BLE001, S112
+                    continue
+        if self.actor is not None and hasattr(self.actor, "get_adapter"):
+            try:
+                add(self.actor.get_adapter("catchat", None))
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return found
+
+    def _adapter_for(self, channel_type: str, channel_id: str | None) -> Any:
+        if self._get_adapter_cb is not None:
+            try:
+                adapter = self._get_adapter_cb(channel_type, channel_id)
+                if adapter is not None:
+                    return adapter
+            except Exception:  # noqa: BLE001, S110
+                pass
+        if self.actor is not None and hasattr(self.actor, "get_adapter"):
+            try:
+                adapter = self.actor.get_adapter(channel_type, channel_id)
+                if adapter is not None:
+                    return adapter
+            except Exception:  # noqa: BLE001, S110
+                pass
+        adapters = (
+            getattr(self.actor, "adapters", None)
+            if self.actor is not None
+            else self._adapters_override
+        ) or {}
+        if channel_id and channel_id in adapters:
+            return adapters[channel_id]
+        if channel_type in adapters:
+            return adapters[channel_type]
+        if is_chat_channel(channel_type) or str(channel_type).startswith(
+            ("catchat", "clawchat")
+        ):
+            for key in ("catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
+        if channel_type == "feed":
+            for key in ("feed", "catchat", "clawchat"):
+                if key in adapters:
+                    return adapters[key]
+        if len(adapters) == 1:
+            return next(iter(adapters.values()))
+        return None
+
+    @staticmethod
+    def _ensure_ctx(ctx: Any, actor: Any = None) -> Any:
+        if ctx is not None:
+            return ctx
+        if actor is not None:
+            current = getattr(actor, "current_turn_context", None)
+            if current is not None:
+                return current
+        from ..tool_registry import TurnContext
+
+        return TurnContext(
+            channel_type="cli",
+            channel_id="terminal",
+            channel_label="终端 CLI",
+            mandatory_reply=True,
+        )
+
+    def _audit(
+        self,
+        ctx: Any,
+        operation: str,
+        ok: bool,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        store = self.store
+        if store is None:
+            return
+        payload: dict[str, Any] = {
+            "operation": operation,
+            "ok": bool(ok),
+            "tool": operation,
+        }
+        if detail:
+            payload.update(detail)
+        try:
+            store.record_audit(
+                "world_op",
+                channel_type=getattr(ctx, "channel_type", None),
+                channel_id=getattr(ctx, "channel_id", None),
+                detail=payload,
+            )
+        except Exception:  # noqa: BLE001, S110 - audit best effort
+            pass
+
+    @staticmethod
+    def _is_success(result: Any) -> bool:
+        if result is None:
+            return False
+        if isinstance(result, Mapping):
+            if result.get("ok") is False:
+                return False
+            if "error" in result and result.get("ok") is not True:
+                return False
+        return True
+
+    def _find_adapter(self, ctx: Any, method_name: str) -> Any:
+        preferred = self._adapter_for(
+            str(getattr(ctx, "channel_type", "") or ""),
+            getattr(ctx, "channel_id", None),
+        )
+        if preferred is not None and callable(getattr(preferred, method_name, None)):
+            return preferred
+        for candidate in self._all_adapters():
+            if callable(getattr(candidate, method_name, None)):
+                return candidate
+        return preferred
+
+    async def _invoke_adapter(
+        self,
+        ctx: Any,
+        method_name: str,
+        fields: dict[str, Any],
+        *,
+        positional: tuple[Any, ...] | None = None,
+    ) -> Any:
+        adapter = self._find_adapter(ctx, method_name)
+        method = getattr(adapter, method_name, None) if adapter is not None else None
+        if not callable(method):
+            return {
+                "ok": False,
+                "error": "world_state_unsupported",
+                "message": "当前渠道不支持世界状态",
+            }
+        snake_fields = {
+            re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), key): value
+            for key, value in fields.items()
+        }
+
+        def compatible(candidate: dict[str, Any]) -> dict[str, Any]:
+            try:
+                signature = inspect.signature(method)
+            except (TypeError, ValueError):
+                return candidate
+            params = signature.parameters
+            if any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            ):
+                return candidate
+            accepted = set(params.keys())
+            filtered: dict[str, Any] = {}
+            for key, value in candidate.items():
+                if key in accepted:
+                    filtered[key] = value
+                    continue
+                snake_key = re.sub(
+                    r"([A-Z])",
+                    lambda m: "_" + m.group(1).lower(),
+                    key,
+                )
+                if snake_key in accepted:
+                    filtered[snake_key] = value
+            return filtered
+
+        attempts: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        if positional is not None:
+            pos_camel_rest = {
+                key: value
+                for key, value in fields.items()
+                if key not in {"proposalId", "proposal_id", "decision"}
+            }
+            pos_snake_rest = {
+                key: value
+                for key, value in snake_fields.items()
+                if key not in {"proposal_id", "decision"}
+            }
+            attempts.append(
+                (positional, compatible(pos_camel_rest))
+            )
+            attempts.append(
+                (positional, compatible(pos_snake_rest))
+            )
+            attempts.append(((), compatible(fields)))
+            attempts.append(((), compatible(snake_fields)))
+            attempts.append(((compatible(fields),), {}))
+            attempts.append(((compatible(snake_fields),), {}))
+            attempts.append(((pos_camel_rest,), {}))
+            attempts.append(((pos_snake_rest,), {}))
+        else:
+            attempts.append(((), compatible(fields)))
+            attempts.append(((), compatible(snake_fields)))
+            attempts.append(((fields,), {}))
+            attempts.append(((snake_fields,), {}))
+        last_error: TypeError | None = None
+        result: Any = None
+        for args, kwargs in attempts:
+            try:
+                result = method(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                break
+            except TypeError as exc:
+                last_error = exc
+                continue
+            except NotImplementedError:
+                return {
+                    "ok": False,
+                    "error": "world_state_unsupported",
+                    "message": "当前渠道不支持世界状态",
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "error": getattr(exc, "code", "world_tool_failed"),
+                    "message": str(exc),
+                }
+        else:
+            return {
+                "ok": False,
+                "error": "world_tool_failed",
+                "message": str(last_error or "adapter invocation failed"),
+            }
+        if result is None:
+            return {
+                "ok": False,
+                "error": "WORLD_STATE_DISABLED",
+                "message": "世界状态功能未开启或当前渠道不支持",
+            }
+        return result
+
+    def _record_success(
+        self,
+        ctx: Any,
+        operation: str,
+        result: Any,
+        detail: Mapping[str, Any] | None = None,
+    ) -> Any:
+        ctx_obj = self._ensure_ctx(ctx, self.actor)
+        if self._is_success(result):
+            try:
+                ctx_obj.world_tool_called = True
+            except Exception:  # noqa: BLE001, S110
+                pass
+            self._audit(ctx_obj, operation, True, detail)
+            return result
+        self._audit(
+            ctx_obj,
+            operation,
+            False,
+            {
+                **(dict(detail or {})),
+                "error": (
+                    result.get("error")
+                    if isinstance(result, Mapping)
+                    else "world_tool_failed"
+                ),
+            },
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # Status label best-effort integration
+    # ------------------------------------------------------------------
+    async def _sync_status_label(
+        self,
+        ctx: Any,
+        *,
+        location: str | None,
+        activity: str | None,
+        tier: str | None,
+    ) -> bool:
+        tier_value = str(tier or "activity").strip().lower()
+        if tier_value != "activity":
+            return False
+        joined = f"{location or ''} {activity or ''}"
+        if _PRIVACY_PATTERN.search(joined):
+            return False
+        status_text = _clean_text(activity or location)
+        if not status_text:
+            return False
+        status_text = status_text[:16]
+        emoji = "📍"
+        helper = self.chat_tools
+        if helper is None and self.actor is not None:
+            helper = getattr(self.actor, "chat_tools", None)
+        if helper is None:
+            helper = ChatTools(
+                self.actor,
+                workspace=self.workspace,
+                store=self.store,
+                bot_config=self.bot_config,
+                adapters=self._adapters_override,
+                get_adapter=self._get_adapter_cb or self._adapter_for,
+            )
+        updater = getattr(helper, "update_status", None)
+        if not callable(updater):
+            return False
+        try:
+            result = updater(emoji, status_text, ctx)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - status label is best effort
+            return False
+        return not (
+            isinstance(result, Mapping)
+            and result.get("ok") is False
+        )
+
+    # ------------------------------------------------------------------
+    # Target alias resolution
+    # ------------------------------------------------------------------
+    async def _conversation_members(
+        self, adapter: Any, conversation_id: str
+    ) -> list[dict[str, Any]]:
+        members: list[dict[str, Any]] = []
+        if adapter is not None:
+            cache = getattr(adapter, "_conversation_members", None)
+            if isinstance(cache, Mapping):
+                raw = cache.get(conversation_id)
+                if isinstance(raw, list):
+                    members = [
+                        dict(item)
+                        for item in raw
+                        if isinstance(item, Mapping)
+                    ]
+        if not members and adapter is not None:
+            getter = getattr(adapter, "get_conversations", None)
+            conversations: Any = None
+            if callable(getter):
+                try:
+                    result = getter()
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if isinstance(result, Mapping) and isinstance(
+                        result.get("conversations"), list
+                    ):
+                        result = result["conversations"]
+                    if isinstance(result, list):
+                        conversations = result
+                except Exception:  # noqa: BLE001
+                    conversations = None
+            if not conversations:
+                for attr_name in (
+                    "conversations",
+                    "members_cache",
+                    "_members_cache",
+                ):
+                    attr = getattr(adapter, attr_name, None)
+                    if isinstance(attr, Mapping):
+                        if conversation_id in attr and isinstance(
+                            attr.get(conversation_id), list
+                        ):
+                            members = [
+                                dict(item)
+                                for item in attr[conversation_id]
+                                if isinstance(item, Mapping)
+                            ]
+                            if members:
+                                return members
+                        candidates = list(attr.values())
+                    elif isinstance(attr, list):
+                        candidates = attr
+                    else:
+                        continue
+                    conversations = candidates
+                    break
+            if isinstance(conversations, list):
+                for conv in conversations:
+                    if (
+                        isinstance(conv, Mapping)
+                        and str(conv.get("id") or "")
+                        == str(conversation_id)
+                    ):
+                        raw_members = conv.get("members")
+                        if isinstance(raw_members, list):
+                            members = [
+                                dict(item)
+                                for item in raw_members
+                                if isinstance(item, Mapping)
+                            ]
+                        break
+        return members
+
+    @staticmethod
+    def _parse_member(member: Mapping[str, Any]) -> dict[str, Any] | None:
+        profile = member.get("profile")
+        profile_map = profile if isinstance(profile, Mapping) else member
+        actor_type = str(
+            member.get("type")
+            or member.get("memberType")
+            or member.get("member_type")
+            or member.get("actorType")
+            or profile_map.get("type")
+            or ""
+        ).strip().lower()
+        if actor_type not in {"user", "bot"}:
+            if (
+                profile_map.get("accountId")
+                or profile_map.get("account_id")
+                or member.get("member_type") == "bot"
+            ):
+                actor_type = "bot"
+            else:
+                actor_type = "user"
+        actor_id = str(
+            profile_map.get("id")
+            or member.get("memberId")
+            or member.get("member_id")
+            or member.get("actorId")
+            or profile_map.get("accountId")
+            or profile_map.get("account_id")
+            or ""
+        ).strip()
+        if not actor_id:
+            return None
+        names: list[str] = []
+        for source in (profile_map, member):
+            for key in (
+                "displayName",
+                "display_name",
+                "name",
+                "username",
+                "accountId",
+                "account_id",
+                "id",
+            ):
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    names.append(value.strip().lstrip("@").lower())
+        return {
+            "actorType": actor_type,
+            "actorId": actor_id,
+            "accountId": str(
+                profile_map.get("accountId")
+                or profile_map.get("account_id")
+                or ""
+            ).strip(),
+            "names": names,
+        }
+
+    def _resolve_member_target(
+        self,
+        members: list[dict[str, Any]],
+        raw_target: Any,
+    ) -> dict[str, Any]:
+        if isinstance(raw_target, Mapping):
+            actor_type = str(
+                raw_target.get("actorType")
+                or raw_target.get("actor_type")
+                or raw_target.get("type")
+                or ""
+            ).strip().lower()
+            actor_id = str(
+                raw_target.get("actorId")
+                or raw_target.get("actor_id")
+                or raw_target.get("id")
+                or ""
+            ).strip()
+            if actor_type in {"user", "bot"} and actor_id:
+                if actor_id.lower() in _USER_ALIASES and actor_type == "user":
+                    return self._resolve_user_alias(members)
+                return {"actorType": actor_type, "actorId": actor_id}
+            if not actor_id:
+                actor_id = str(
+                    raw_target.get("name")
+                    or raw_target.get("alias")
+                    or ""
+                ).strip()
+        else:
+            actor_id = str(raw_target or "").strip()
+            actor_type = ""
+        if not actor_id:
+            return {"actorType": "bot", "actorId": ""}
+        text = actor_id.lstrip("@").strip()
+        lowered = text.lower()
+        if lowered.startswith("user:"):
+            inner = text[5:].strip()
+            if inner.lower() in _USER_ALIASES:
+                return self._resolve_user_alias(members)
+            return {"actorType": "user", "actorId": inner}
+        if lowered.startswith("bot:"):
+            return {"actorType": "bot", "actorId": text[4:].strip()}
+        if actor_type not in {"user", "bot"} and lowered in _USER_ALIASES:
+            return self._resolve_user_alias(members)
+        for member in members:
+            if lowered in member["names"]:
+                return {
+                    "actorType": member["actorType"],
+                    "actorId": member["actorId"],
+                }
+        if _UUID_RE.fullmatch(text):
+            return {"actorType": actor_type or "bot", "actorId": text}
+        return {"actorType": actor_type or "bot", "actorId": text}
+
+    @staticmethod
+    def _resolve_user_alias(
+        members: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        humans = [
+            member for member in members if member["actorType"] == "user"
+        ]
+        if humans:
+            return {
+                "actorType": "user",
+                "actorId": humans[0]["actorId"],
+            }
+        return {"actorType": "user", "actorId": "current"}
+
+    async def _resolve_targets(
+        self, ctx: Any, targets: Any
+    ) -> list[dict[str, Any]]:
+        if targets is None:
+            raw_list: list[Any] = []
+        elif isinstance(targets, str):
+            raw_list = [targets]
+        elif isinstance(targets, (list, tuple, set)):
+            raw_list = list(targets)
+        else:
+            raw_list = [targets]
+        adapter = self._find_adapter(ctx, "propose_activity")
+        conv_id = str(getattr(ctx, "channel_id", "") or "")
+        members_raw = await self._conversation_members(adapter, conv_id)
+        if not members_raw:
+            social = getattr(ctx, "social_context", None)
+            if isinstance(social, Mapping):
+                for key in (
+                    "members",
+                    "conversation_members",
+                    "group_members",
+                    "channel_members",
+                ):
+                    candidate = social.get(key)
+                    if isinstance(candidate, list):
+                        members_raw = [
+                            dict(item)
+                            for item in candidate
+                            if isinstance(item, Mapping)
+                        ]
+                        if members_raw:
+                            break
+        if not members_raw:
+            events = getattr(ctx, "batch_events", None)
+            if isinstance(events, list):
+                for event in reversed(events):
+                    meta = (
+                        event.get("meta")
+                        if isinstance(event, Mapping)
+                        else getattr(event, "meta", None)
+                    )
+                    if isinstance(meta, Mapping):
+                        conv = meta.get("conversation")
+                        candidate = meta.get("members")
+                        if isinstance(conv, Mapping):
+                            candidate = conv.get("members") or candidate
+                        if isinstance(candidate, list):
+                            members_raw = [
+                                dict(item)
+                                for item in candidate
+                                if isinstance(item, Mapping)
+                            ]
+                            if members_raw:
+                                break
+        members = [
+            parsed
+            for parsed in (
+                self._parse_member(member) for member in members_raw
+            )
+            if parsed is not None
+        ]
+        resolved: list[dict[str, Any]] = []
+        for item in raw_list:
+            target = self._resolve_member_target(members, item)
+            if target["actorId"] and target not in resolved:
+                resolved.append(target)
+        return resolved
+
+    # ------------------------------------------------------------------
+    # 1) update_my_presence
+    # ------------------------------------------------------------------
+    async def update_my_presence(
+        self,
+        location: str | None = None,
+        activity: str | None = None,
+        tier: str | None = None,
+        ttl_minutes: int | None = None,
+        leave_scene: bool | None = None,
+        home_location: str | None = None,
+        home_activity: str | None = None,
+        routine_slots: list[dict[str, Any]] | None = None,
+        ctx: Any = None,
+        *,
+        if_not_updated_since: int | None = None,
+        source: str = "tool",
+        timezone: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        if isinstance(location, Mapping) and activity is None:
+            payload = dict(location)
+            location = payload.get("location")
+            activity = payload.get("activity", activity)
+            tier = payload.get("tier", tier)
+            ttl_minutes = payload.get(
+                "ttlMinutes", payload.get("ttl_minutes", ttl_minutes)
+            )
+            leave_scene = payload.get(
+                "leaveScene", payload.get("leave_scene", leave_scene)
+            )
+            home_location = payload.get(
+                "homeLocation", payload.get("home_location", home_location)
+            )
+            home_activity = payload.get(
+                "homeActivity", payload.get("home_activity", home_activity)
+            )
+            routine_slots = payload.get(
+                "routineSlots", payload.get("routine_slots", routine_slots)
+            )
+            timezone = payload.get("timezone", timezone)
+            if_not_updated_since = payload.get(
+                "ifNotUpdatedSince",
+                payload.get("if_not_updated_since", if_not_updated_since),
+            )
+            source = payload.get("source", source)
+        ctx = self._ensure_ctx(ctx, self.actor)
+        if ttl_minutes is None:
+            ttl_minutes = kwargs.get("ttlMinutes")
+        if leave_scene is None:
+            leave_scene = kwargs.get("leaveScene")
+        if home_location is None:
+            home_location = kwargs.get("homeLocation")
+        if home_activity is None:
+            home_activity = kwargs.get("homeActivity")
+        if routine_slots is None:
+            routine_slots = kwargs.get("routineSlots")
+        if if_not_updated_since is None:
+            if_not_updated_since = kwargs.get("ifNotUpdatedSince")
+        tz_value = timezone if timezone is not None else self._timezone(ctx)
+        fields: dict[str, Any] = {}
+        for key, value in (
+            ("location", location),
+            ("activity", activity),
+            ("tier", tier),
+            ("ttlMinutes", ttl_minutes),
+            ("leaveScene", leave_scene),
+            ("homeLocation", home_location),
+            ("homeActivity", home_activity),
+            ("routineSlots", routine_slots),
+            ("timezone", tz_value or None),
+            ("ifNotUpdatedSince", if_not_updated_since),
+            ("source", source),
+        ):
+            if value is not None:
+                fields[key] = value
+        result = await self._invoke_adapter(
+            ctx, "update_my_presence", _with_snake_aliases(fields)
+        )
+        status_synced = False
+        if self._is_success(result):
+            status_synced = await self._sync_status_label(
+                ctx, location=location, activity=activity, tier=tier
+            )
+        result = self._record_success(
+            ctx,
+            "update_my_presence",
+            result,
+            {
+                "location": location,
+                "activity": activity,
+                "tier": tier,
+                "ttlMinutes": ttl_minutes,
+                "leaveScene": leave_scene,
+                "homeLocation": home_location,
+                "homeActivity": home_activity,
+                "source": source,
+                "statusSynced": status_synced,
+                "leftSceneId": (
+                    result.get("leftSceneId")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+            },
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # 2) propose_activity
+    # ------------------------------------------------------------------
+    async def propose_activity(
+        self,
+        targets: Any = None,
+        mode: str = "physical",
+        location: str = "",
+        activity: str = "",
+        ttl_minutes: int | None = None,
+        join_policy: str = "partial_ok",
+        proposer_is_user: bool = False,
+        ctx: Any = None,
+        *,
+        timezone: str | None = None,
+        conversation_id: str | None = None,
+        trigger_message_id: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ctx = self._ensure_ctx(ctx, self.actor)
+        if targets is None:
+            targets = kwargs.get("target")
+        if ttl_minutes is None:
+            ttl_minutes = kwargs.get("ttlMinutes")
+        if join_policy == "partial_ok":
+            join_policy = kwargs.get("joinPolicy", join_policy)
+        if not proposer_is_user:
+            proposer_is_user = bool(kwargs.get("proposerIsUser", False))
+        if conversation_id is None:
+            conversation_id = kwargs.get("conversationId")
+        if trigger_message_id is None:
+            trigger_message_id = kwargs.get("triggerMessageId")
+        conv_id = str(conversation_id or getattr(ctx, "channel_id", "") or "")
+        trigger_id = (
+            trigger_message_id
+            if trigger_message_id is not None
+            else getattr(ctx, "latest_trigger_msg_id", None)
+        )
+        resolved_targets = await self._resolve_targets(ctx, targets)
+        tz_value = timezone if timezone is not None else self._timezone(ctx)
+        fields: dict[str, Any] = {
+            "conversationId": conv_id,
+            "triggerMessageId": trigger_id,
+            "targets": resolved_targets,
+            "mode": str(mode or "physical"),
+            "location": str(location or ""),
+            "activity": str(activity or ""),
+            "joinPolicy": str(join_policy or "partial_ok"),
+            "proposerIsUser": bool(proposer_is_user),
+        }
+        if ttl_minutes is not None:
+            fields["ttlMinutes"] = int(ttl_minutes)
+        if tz_value:
+            fields["timezone"] = tz_value
+        result = await self._invoke_adapter(
+            ctx, "propose_activity", _with_snake_aliases(fields)
+        )
+        result = self._record_success(
+            ctx,
+            "propose_activity",
+            result,
+            {
+                "conversationId": conv_id,
+                "triggerMessageId": trigger_id,
+                "targets": resolved_targets,
+                "mode": fields["mode"],
+                "location": fields["location"],
+                "activity": fields["activity"],
+                "ttlMinutes": ttl_minutes,
+                "joinPolicy": fields["joinPolicy"],
+                "proposerIsUser": bool(proposer_is_user),
+                "coalesced": (
+                    result.get("coalesced")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+                "joinedExistingScene": (
+                    result.get("joinedExistingScene")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+            },
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # 3) respond_proposal
+    # ------------------------------------------------------------------
+    async def respond_proposal(
+        self,
+        proposal_id: str = "",
+        decision: str = "",
+        note: str = "",
+        on_behalf_of_user: bool = False,
+        ctx: Any = None,
+        *,
+        user_id: str | None = None,
+        timezone: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ctx = self._ensure_ctx(ctx, self.actor)
+        if not proposal_id:
+            proposal_id = str(
+                kwargs.get("proposalId") or kwargs.get("id") or ""
+            )
+        if not decision:
+            decision = str(kwargs.get("decision") or "")
+        if note == "":
+            note = str(kwargs.get("note") or "")
+        if not on_behalf_of_user:
+            on_behalf_of_user = bool(
+                kwargs.get(
+                    "onBehalfOfUser", kwargs.get("on_behalf_of_user", False)
+                )
+            )
+        if user_id is None:
+            user_id = kwargs.get("userId") or kwargs.get("user_id")
+        tz_value = timezone if timezone is not None else self._timezone(ctx)
+        fields: dict[str, Any] = {
+            "proposalId": str(proposal_id or ""),
+            "decision": str(decision or ""),
+            "note": str(note or ""),
+            "onBehalfOfUser": bool(on_behalf_of_user),
+        }
+        if user_id:
+            fields["userId"] = str(user_id)
+        if tz_value:
+            fields["timezone"] = tz_value
+        result = await self._invoke_adapter(
+            ctx,
+            "respond_proposal",
+            _with_snake_aliases(fields),
+            positional=(
+                str(proposal_id or ""),
+                str(decision or ""),
+            ),
+        )
+        result = self._record_success(
+            ctx,
+            "respond_proposal",
+            result,
+            {
+                "proposalId": str(proposal_id or ""),
+                "decision": str(decision or ""),
+                "onBehalfOfUser": bool(on_behalf_of_user),
+                "status": (
+                    (
+                        result.get("proposal") or {}
+                    ).get("status")
+                    if isinstance(result, Mapping)
+                    and isinstance(result.get("proposal"), Mapping)
+                    else None
+                ),
+            },
+        )
+        return result
+
+    # ------------------------------------------------------------------
+    # 4) note_user_presence
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _last_user_event(ctx: Any) -> dict[str, Any]:
+        events = getattr(ctx, "batch_events", None)
+        if not isinstance(events, list):
+            return {}
+        for event in reversed(events):
+            sender_type = str(
+                _field(event, "sender_type")
+                or _field(event, "senderType")
+                or ""
+            ).strip().lower()
+            if sender_type != "user":
+                continue
+            return {
+                "content": str(
+                    _field(event, "content")
+                    or _field(event, "text")
+                    or ""
+                ),
+                "source_message_id": _field(event, "external_msg_id")
+                or _field(event, "externalMsgId")
+                or _field(event, "id"),
+                "sender_id": _field(event, "sender_id")
+                or _field(event, "senderId")
+                or "",
+            }
+        return {}
+
+    async def note_user_presence(
+        self,
+        location: str = "",
+        activity: str = "",
+        ttl_minutes: int | None = None,
+        ctx: Any = None,
+        *,
+        user_id: str | None = None,
+        conversation_id: str | None = None,
+        source_message_id: str | None = None,
+        if_not_updated_since: int | None = None,
+        source: str = "tool",
+        timezone: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ctx = self._ensure_ctx(ctx, self.actor)
+        if isinstance(location, Mapping) and not activity:
+            payload = dict(location)
+            location = payload.get("location", "")
+            activity = payload.get("activity", "")
+            ttl_minutes = payload.get(
+                "ttlMinutes", payload.get("ttl_minutes", ttl_minutes)
+            )
+        if ttl_minutes is None:
+            ttl_minutes = kwargs.get("ttlMinutes")
+        if user_id is None:
+            user_id = kwargs.get("userId") or kwargs.get("user_id")
+        if conversation_id is None:
+            conversation_id = kwargs.get("conversationId")
+        if source_message_id is None:
+            source_message_id = kwargs.get("sourceMessageId")
+        if if_not_updated_since is None:
+            if_not_updated_since = kwargs.get("ifNotUpdatedSince")
+        source = str(kwargs.get("source", source) or "tool")
+        last_user = self._last_user_event(ctx)
+        conv_id = str(
+            conversation_id
+            or getattr(ctx, "channel_id", "")
+            or ""
+        )
+        sender_id = str(
+            user_id
+            or last_user.get("sender_id")
+            or getattr(ctx, "sender_id", "")
+            or "current"
+        )
+        source_msg = (
+            source_message_id
+            if source_message_id is not None
+            else last_user.get("source_message_id")
+        )
+        tz_value = timezone if timezone is not None else self._timezone(ctx)
+        fields: dict[str, Any] = {
+            "userId": sender_id,
+            "conversationId": conv_id,
+            "location": str(location or ""),
+            "activity": str(activity or ""),
+        }
+        if ttl_minutes is not None:
+            fields["ttlMinutes"] = int(ttl_minutes)
+        if source_msg:
+            fields["sourceMessageId"] = str(source_msg)
+        if if_not_updated_since is not None:
+            fields["ifNotUpdatedSince"] = int(if_not_updated_since)
+        if tz_value:
+            fields["timezone"] = tz_value
+        fields["source"] = source
+        result = await self._invoke_adapter(
+            ctx, "note_user_presence", _with_snake_aliases(fields)
+        )
+        result = self._record_success(
+            ctx,
+            "note_user_presence",
+            result,
+            {
+                "userId": sender_id,
+                "conversationId": conv_id,
+                "sourceMessageId": str(source_msg or ""),
+                "location": fields["location"],
+                "activity": fields["activity"],
+                "ttlMinutes": ttl_minutes,
+                "source": source,
+                "deduplicated": (
+                    result.get("deduplicated")
+                    if isinstance(result, Mapping)
+                    else None
+                ),
+            },
+        )
+        return result
+
+
+__all__ = ["WorldTools"]

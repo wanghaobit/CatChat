@@ -516,6 +516,191 @@ def _render_running_jobs(running_jobs: Any) -> str:
     return "\n".join(lines)
 
 
+def _mapping_get(value: Any, *names: str, default: Any = None) -> Any:
+    if not isinstance(value, Mapping):
+        return default
+    for name in names:
+        if name in value and value.get(name) is not None:
+            return value.get(name)
+    return default
+
+
+def render_world_anchor(
+    world_view: Any,
+    *,
+    world_state_enabled: bool = True,
+) -> str:
+    """Render the minimal Zone C subjective world-state anchor."""
+
+    if not world_state_enabled or not isinstance(world_view, Mapping):
+        return ""
+    self_view = _mapping_get(world_view, "self")
+    if not isinstance(self_view, Mapping):
+        return ""
+    scene = _mapping_get(world_view, "scene")
+    scene_map = scene if isinstance(scene, Mapping) else {}
+    mode = str(
+        _mapping_get(scene_map, "mode") or "physical"
+    ).strip().lower()
+    personal_location = str(
+        _mapping_get(
+            self_view, "personalLocation", "personal_location"
+        )
+        or _mapping_get(self_view, "location")
+        or "unknown"
+    ).strip()
+    location = str(
+        _mapping_get(self_view, "location")
+        or personal_location
+        or "unknown"
+    ).strip()
+    activity = str(
+        _mapping_get(self_view, "activity") or "unknown"
+    ).strip()
+    companions_raw = _mapping_get(scene_map, "companions")
+    companion_names: list[str] = []
+    if isinstance(companions_raw, list):
+        for item in companions_raw:
+            if isinstance(item, Mapping):
+                name = str(
+                    _mapping_get(
+                        item, "displayName", "display_name", "actorId", "actor_id"
+                    )
+                    or ""
+                ).strip()
+            else:
+                name = str(item or "").strip()
+            if name and name not in companion_names:
+                companion_names.append(name)
+    if not companion_names:
+        # Fall back to scene members if a caller passed an unfiltered view.
+        members_raw = _mapping_get(scene_map, "members")
+        if isinstance(members_raw, list):
+            self_id = str(
+                _mapping_get(self_view, "actorId", "actor_id") or ""
+            )
+            for item in members_raw:
+                if not isinstance(item, Mapping):
+                    continue
+                member_id = str(
+                    _mapping_get(item, "actorId", "actor_id") or ""
+                )
+                if self_id and member_id == self_id:
+                    continue
+                name = str(
+                    _mapping_get(
+                        item, "displayName", "display_name", "actorId", "actor_id"
+                    )
+                    or ""
+                ).strip()
+                if name and name not in companion_names:
+                    companion_names.append(name)
+    companions_text = "、".join(companion_names) if companion_names else "无"
+    note = str(
+        _mapping_get(
+            self_view, "lastTransitionNote", "last_transition_note"
+        )
+        or ""
+    ).strip()
+    if mode == "virtual":
+        display_location = personal_location or location
+        activity_text = (
+            activity
+            if "线上同玩" in activity
+            else f"{activity}（线上同玩）"
+        )
+    else:
+        display_location = location
+        activity_text = activity
+    main_line = (
+        "[此刻个人状态（仅你本人视野，未知他人勿臆测，日常聊天勿刻意播报）] "
+        f"位置：{display_location}｜动作：{activity_text}｜"
+        f"同处：{companions_text}｜近期过渡：{note or '无'}"
+        "（仅作你的客观事实背景，日常聊天不要刻意播报位置或动作）"
+    )
+    lines = [main_line]
+    if bool(
+        _mapping_get(self_view, "needsHomeSetup", "needs_home_setup")
+    ):
+        lines.append(
+            "[提示] 你尚未设定日常常驻点与作息，可按自己人设用 "
+            "update_my_presence 设一次（非必须，顺手即可）。"
+        )
+    pending_raw = _mapping_get(
+        world_view, "pendingProposals", "pending_proposals"
+    )
+    if isinstance(pending_raw, list):
+        for proposal in pending_raw:
+            if not isinstance(proposal, Mapping):
+                continue
+            proposer = str(
+                _mapping_get(
+                    proposal,
+                    "proposerName",
+                    "proposer_name",
+                    "proposerId",
+                    "proposer_id",
+                )
+                or "伙伴"
+            ).strip()
+            proposal_mode = str(
+                _mapping_get(proposal, "mode") or "physical"
+            ).strip().lower()
+            mode_label = "线上" if proposal_mode == "virtual" else "线下"
+            proposal_location = str(
+                _mapping_get(proposal, "location") or "某处"
+            ).strip()
+            proposal_activity = str(
+                _mapping_get(proposal, "activity") or "一起活动"
+            ).strip()
+            proposal_id = str(
+                _mapping_get(
+                    proposal, "id", "proposalId", "proposal_id"
+                )
+                or ""
+            ).strip()
+            lines.append(
+                f"[待回应邀请] {proposer}邀你（{mode_label}）去"
+                f"「{proposal_location}」{proposal_activity}"
+                f"（proposal_id={proposal_id}），"
+                "聊天回应时顺手用 respond_proposal 确认即可。"
+            )
+    return "\n".join(lines)
+
+
+format_world_anchor = render_world_anchor
+build_world_anchor = render_world_anchor
+
+
+def _inject_world_anchor(turn_directive: Any, anchor: str) -> Any:
+    if not anchor:
+        return turn_directive
+    if isinstance(turn_directive, Mapping):
+        inner = " | ".join(
+            f"{key}={_directive_value(value)}"
+            for key, value in turn_directive.items()
+            if value is not None
+        )
+        return f"{inner}\n{anchor}" if inner else anchor
+    if turn_directive is None:
+        return anchor
+    text = str(turn_directive).strip()
+    if not text:
+        return anchor
+    if text.startswith("<turn_directive>") and text.endswith(
+        "</turn_directive>"
+    ):
+        inner = text[
+            len("<turn_directive>") : -len("</turn_directive>")
+        ].strip()
+        return (
+            f"<turn_directive>\n{inner}\n{anchor}\n</turn_directive>"
+            if inner
+            else anchor
+        )
+    return f"{text}\n{anchor}"
+
+
 class PromptBuilder:
     """Builds the unique-system, prefix-stable message list for one LLM call."""
 
@@ -608,6 +793,9 @@ class PromptBuilder:
         timezone: str = "",
         running_jobs: list[dict[str, Any]] | None = None,
         turn_continuation_drive: int = 25,
+        world_view: Any = None,
+        world_state_enabled: bool = True,
+        world_anchor: str | None = None,
     ) -> list[dict[str, Any]]:
         batch_events = list(current_batch_events or [])
         timestamp = _now_ms() if now_ms is None else int(now_ms)
@@ -711,9 +899,19 @@ class PromptBuilder:
                 or "type=group" in lowered_blob
                 or "群聊" in directive_blob
             )
+        anchor = ""
+        if world_anchor is not None:
+            anchor = str(world_anchor or "").strip()
+        elif world_view is not None and world_state_enabled:
+            anchor = render_world_anchor(world_view, world_state_enabled=True)
+        rendered_turn_directive = (
+            _inject_world_anchor(turn_directive, anchor)
+            if anchor
+            else turn_directive
+        )
         zone_c_sections.append(
             _render_turn_directive(
-                turn_directive,
+                rendered_turn_directive,
                 turn_continuation_drive=turn_continuation_drive,
                 group_chat=group_turn,
             )
@@ -753,8 +951,11 @@ __all__ = [
     "PromptBuilder",
     "_repair_tool_call_pairing",
     "build_messages",
+    "build_world_anchor",
     "build_zone_a",
     "format_event_line",
+    "format_world_anchor",
     "render_event_message",
+    "render_world_anchor",
     "turn_continuation_instruction",
 ]

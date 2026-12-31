@@ -20,6 +20,7 @@ from .tools.shell import ShellTools
 from .tools.skill_tools import SkillTools
 from .tools.subagent_tools import SubagentTools
 from .tools.web_tools import WebTools, WebToolsConfig, _coerce_web_config
+from .tools.world_tools import WorldTools
 
 
 @dataclass
@@ -38,6 +39,7 @@ class TurnContext:
     freshness_checker: Callable[..., Any] | None = None
     batch_events: list[Any] = field(default_factory=list)
     social_context: dict[str, Any] = field(default_factory=dict)
+    world_tool_called: bool = False
 
     @property
     def channel(self) -> str:
@@ -536,6 +538,116 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             ["job_id"],
         ),
     ),
+    "update_my_presence": (
+        (
+            "更新你自己的当前位置/动作，或设定自己的常驻点与分时段作息。"
+            "Default-No：只有你真实发生位置/动作变化或需要维护常驻点时调用，"
+            "日常闲聊不要调用；transient（上厕所、洗澡等隐私瞬时动作）"
+            "绝不会被同步到公开状态小标签。"
+        ),
+        _schema_object(
+            {
+                "location": _str_prop("当前位置（去换行，<=40 字）"),
+                "activity": _str_prop("当前动作（去换行，<=40 字）"),
+                "tier": {
+                    "type": "string",
+                    "enum": ["transient", "activity", "stable"],
+                    "description": "动作时长档位：transient/activity/stable",
+                },
+                "ttl_minutes": _int_prop("可选：有效分钟数，受档位上限限制"),
+                "leave_scene": _bool_prop(
+                    "可选：是否离开当前共享场景", True
+                ),
+                "home_location": _str_prop("可选：常驻位置"),
+                "home_activity": _str_prop("可选：常驻默认动作"),
+                "routine_slots": {
+                    "type": "array",
+                    "description": (
+                        "可选：0-6 条分时段作息槽 {start,end,location,activity}，"
+                        "HH:MM，支持跨午夜"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "start": {"type": "string"},
+                            "end": {"type": "string"},
+                            "location": {"type": "string"},
+                            "activity": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        ),
+    ),
+    "propose_activity": (
+        (
+            "向一位或多位伙伴或用户发起实时线下同处或线上同玩邀请。"
+            "Default-No：仅用于此刻即将发生/正在出发的实时活动；"
+            "明天、周末等远期约定请改用 create_reminder 设置提醒，"
+            "不要写进世界状态。targets 支持好友昵称、accountId、UUID、"
+            "“用户”/“我”。"
+        ),
+        _schema_object(
+            {
+                "targets": _array_str_prop(
+                    "受邀对象列表：昵称、accountId、UUID 或 用户/我"
+                ),
+                "mode": {
+                    "type": "string",
+                    "enum": ["physical", "virtual"],
+                    "description": "physical 线下同处 / virtual 线上同玩",
+                },
+                "location": _str_prop("活动地点"),
+                "activity": _str_prop("活动内容"),
+                "ttl_minutes": _int_prop("可选：有效分钟数"),
+                "join_policy": {
+                    "type": "string",
+                    "enum": ["partial_ok", "all_required"],
+                    "description": "成行规则：partial_ok / all_required",
+                },
+                "proposer_is_user": _bool_prop(
+                    "可选：是否由用户主动发起", False
+                ),
+            },
+            ["targets", "mode", "location", "activity"],
+        ),
+    ),
+    "respond_proposal": (
+        (
+            "同意或婉拒一份待回应邀约，或在用户口头答应/拒绝后替用户落锤确认。"
+            "Default-No：只在你或用户真实回应邀约时调用。"
+        ),
+        _schema_object(
+            {
+                "proposal_id": _str_prop("提案 ID"),
+                "decision": {
+                    "type": "string",
+                    "enum": ["accept", "decline"],
+                    "description": "accept 同意 / decline 婉拒",
+                },
+                "note": _str_prop("可选：自愿附言，拒绝时只传这句"),
+                "on_behalf_of_user": _bool_prop(
+                    "可选：是否替用户确认", False
+                ),
+            },
+            ["proposal_id", "decision"],
+        ),
+    ),
+    "note_user_presence": (
+        (
+            "记录用户亲口透露的当前近况（短时效推断）。"
+            "Default-No：只有用户明说自己正在哪/在干嘛时调用，"
+            "不要猜测或替用户编造。"
+        ),
+        _schema_object(
+            {
+                "location": _str_prop("用户当前所在地点"),
+                "activity": _str_prop("用户当前动作"),
+                "ttl_minutes": _int_prop("可选：有效分钟数，默认 120"),
+            },
+            ["location", "activity"],
+        ),
+    ),
 }
 
 TOOL_ORDER = list(TOOL_SCHEMAS.keys())
@@ -560,6 +672,8 @@ class ToolRegistry:
         skill_manager: Any | None = None,
         adapters: dict[str, Any] | None = None,
         get_adapter: Callable[[str, str | None], Any] | None = None,
+        enable_world_state: bool = False,
+        world_tools: Any | None = None,
         auto_register: bool = True,
     ) -> None:
         self.actor = actor
@@ -596,6 +710,9 @@ class ToolRegistry:
                 getattr(self.bot_config, "enable_web", True)
             )
         self.enable_web = bool(enable_web)
+        self.enable_world_state = bool(enable_world_state)
+        self.world_tools = world_tools
+        self._world_tools_instance = world_tools
         self._tools: dict[str, dict[str, Any]] = {}
         if auto_register:
             self._register_builtin_tools()
@@ -674,11 +791,23 @@ class ToolRegistry:
             "list_jobs": self._tool_list_jobs,
             "get_job_output": self._tool_get_job_output,
             "cancel_job": self._tool_cancel_job,
+            "update_my_presence": self._tool_update_my_presence,
+            "propose_activity": self._tool_propose_activity,
+            "respond_proposal": self._tool_respond_proposal,
+            "note_user_presence": self._tool_note_user_presence,
+        }
+        world_names = {
+            "update_my_presence",
+            "propose_activity",
+            "respond_proposal",
+            "note_user_presence",
         }
         for name in TOOL_ORDER:
             if name in {"run_shell", "start_background_job"} and not self.enable_shell:
                 continue
             if name in {"web_search", "fetch_url"} and not self.enable_web:
+                continue
+            if name in world_names and not self.enable_world_state:
                 continue
             description, parameters = TOOL_SCHEMAS[name]
             self._tools[name] = self._make_tool(
@@ -702,6 +831,8 @@ class ToolRegistry:
                 getattr(self.bot_config, "enable_web", self.enable_web)
             )
         self.set_enable_web(self.enable_web)
+        if self.enable_world_state:
+            self.set_enable_world_state(True)
 
     def set_enable_shell(self, enabled: bool) -> None:
         self.enable_shell = bool(enabled)
@@ -735,6 +866,25 @@ class ToolRegistry:
                     )
         else:
             for name in web_tools:
+                self._tools.pop(name, None)
+
+    def set_enable_world_state(self, enabled: bool) -> None:
+        self.enable_world_state = bool(enabled)
+        world_names = {
+            "update_my_presence": self._tool_update_my_presence,
+            "propose_activity": self._tool_propose_activity,
+            "respond_proposal": self._tool_respond_proposal,
+            "note_user_presence": self._tool_note_user_presence,
+        }
+        if self.enable_world_state:
+            for name, handler in world_names.items():
+                if name not in self._tools:
+                    description, parameters = TOOL_SCHEMAS[name]
+                    self._tools[name] = self._make_tool(
+                        name, description, parameters, handler
+                    )
+        else:
+            for name in world_names:
                 self._tools.pop(name, None)
 
     set_actor = bind_actor
@@ -840,6 +990,30 @@ class ToolRegistry:
             adapters=self._adapters_override,
             get_adapter=self._get_adapter_cb or self.get_adapter,
         )
+
+    def _world_tools(self) -> WorldTools:
+        if self._world_tools_instance is not None:
+            return self._world_tools_instance
+        if self.actor is not None:
+            existing = getattr(self.actor, "world_tools", None)
+            if existing is not None:
+                self._world_tools_instance = existing
+                return existing
+        runtime_config = (
+            getattr(self.actor, "runtime_config", None)
+            if self.actor is not None
+            else None
+        )
+        self._world_tools_instance = WorldTools(
+            self.actor,
+            workspace=self.workspace,
+            store=self.store,
+            bot_config=self.bot_config,
+            adapters=self._adapters_override,
+            get_adapter=self._get_adapter_cb or self.get_adapter,
+            runtime_config=runtime_config,
+        )
+        return self._world_tools_instance
 
     def _feed_tools(self) -> FeedTools:
         return FeedTools(
@@ -1118,6 +1292,57 @@ class ToolRegistry:
             args.get("emoji", ""),
             args.get("text", ""),
             ctx,
+        )
+
+
+    async def _tool_update_my_presence(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._world_tools().update_my_presence(
+            location=args.get("location"),
+            activity=args.get("activity"),
+            tier=args.get("tier"),
+            ttl_minutes=args.get("ttl_minutes"),
+            leave_scene=args.get("leave_scene"),
+            home_location=args.get("home_location"),
+            home_activity=args.get("home_activity"),
+            routine_slots=args.get("routine_slots"),
+            ctx=ctx,
+        )
+
+    async def _tool_propose_activity(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._world_tools().propose_activity(
+            targets=args.get("targets"),
+            mode=args.get("mode", "physical"),
+            location=args.get("location", ""),
+            activity=args.get("activity", ""),
+            ttl_minutes=args.get("ttl_minutes"),
+            join_policy=args.get("join_policy", "partial_ok"),
+            proposer_is_user=bool(args.get("proposer_is_user", False)),
+            ctx=ctx,
+        )
+
+    async def _tool_respond_proposal(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._world_tools().respond_proposal(
+            proposal_id=args.get("proposal_id", ""),
+            decision=args.get("decision", ""),
+            note=args.get("note", ""),
+            on_behalf_of_user=bool(args.get("on_behalf_of_user", False)),
+            ctx=ctx,
+        )
+
+    async def _tool_note_user_presence(
+        self, args: dict[str, Any], ctx: TurnContext
+    ) -> Any:
+        return await self._world_tools().note_user_presence(
+            location=args.get("location", ""),
+            activity=args.get("activity", ""),
+            ttl_minutes=args.get("ttl_minutes"),
+            ctx=ctx,
         )
 
     async def _tool_list_skills(self, args: dict[str, Any], ctx: TurnContext) -> Any:

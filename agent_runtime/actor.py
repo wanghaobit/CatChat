@@ -37,6 +37,8 @@ from .reminder_scheduler import ReminderScheduler
 from .think_scrubber import scrub_outbound_text
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
+from .tools.world_tools import WorldTools
+from .world_fallback import WorldFallbackExtractor
 
 
 def _now_ms() -> int:
@@ -237,6 +239,21 @@ class BotActor:
         self.timezone = str(
             getattr(self.runtime_config, "timezone", "") or ""
         )
+        self.world_state_enabled = bool(
+            kwargs.get(
+                "world_state_enabled",
+                getattr(self.runtime_config, "world_state_enabled", False),
+            )
+        )
+        self.world_fallback_enabled = bool(
+            kwargs.get(
+                "world_fallback_enabled",
+                getattr(
+                    self.runtime_config, "world_fallback_enabled", True
+                ),
+            )
+        )
+        self.triage_llm = kwargs.get("triage_llm") or llm_client
         resolved_web_config = kwargs.get("web_config")
         if resolved_web_config is None and self.runtime_config is not None:
             defaults = getattr(self.runtime_config, "defaults", None)
@@ -418,13 +435,42 @@ class BotActor:
                 bot_config=bot_config,
                 enable_web=self.enable_web,
                 web_config=self.web_config,
+                enable_world_state=self.world_state_enabled,
             )
         else:
             binder = getattr(tool_registry, "bind_actor", None)
             if callable(binder) and getattr(tool_registry, "actor", None) is None:
                 binder(self)
+            if self.world_state_enabled:
+                enabler = getattr(
+                    tool_registry, "set_enable_world_state", None
+                )
+                if callable(enabler):
+                    enabler(True)
         self.tool_registry = tool_registry
         self.chat_tools = ChatTools(self, get_adapter=self.get_adapter)
+        injected_world_tools = kwargs.get("world_tools")
+        self.world_tools = (
+            injected_world_tools
+            if injected_world_tools is not None
+            else WorldTools(
+                self,
+                runtime_config=self.runtime_config,
+                chat_tools=self.chat_tools,
+            )
+        )
+        injected_fallback = kwargs.get("world_fallback_extractor")
+        if injected_fallback is not None:
+            self.world_fallback_extractor: Any = injected_fallback
+        else:
+            self.world_fallback_extractor = WorldFallbackExtractor(
+                self,
+                store=store,
+                runtime_config=self.runtime_config,
+                enabled=self.world_state_enabled,
+                fallback_enabled=self.world_fallback_enabled,
+            )
+        self.world_fallback = self.world_fallback_extractor
         self.current_turn_context: TurnContext | None = None
 
         self.wake_event = asyncio.Event()
@@ -464,6 +510,12 @@ class BotActor:
     @property
     def timezone_name(self) -> str:
         return self.effective_timezone()
+
+    @property
+    def world_fallback_tasks(self) -> list[Any]:
+        extractor = getattr(self, "world_fallback_extractor", None)
+        tasks = getattr(extractor, "pending_tasks", None)
+        return list(tasks) if isinstance(tasks, list) else []
 
     async def _running_jobs_snapshot(self) -> list[dict[str, Any]]:
         manager = getattr(self, "job_manager", None)
@@ -989,6 +1041,56 @@ class BotActor:
             else:
                 others.append(speaker)
         return others
+
+    async def _safe_get_world_view(self, adapter: Any) -> dict[str, Any] | None:
+        if not self.world_state_enabled or adapter is None:
+            return None
+        getter = getattr(adapter, "get_world_view", None)
+        if not callable(getter):
+            return None
+        tz = self.effective_timezone()
+        try:
+            try:
+                result = getter(timezone=tz) if tz else getter()
+            except TypeError:
+                try:
+                    result = getter(tz) if tz else getter()
+                except TypeError:
+                    result = getter()
+            if inspect.isawaitable(result):
+                result = await result
+            return dict(result) if isinstance(result, Mapping) else None
+        except NotImplementedError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - anchor is best effort
+            self._record_audit_error("world_view", exc)
+            return None
+
+    @staticmethod
+    def _last_user_turn_info(batch: list[Any]) -> dict[str, Any]:
+        for event in reversed(batch or []):
+            sender_type = str(
+                _event_attr(event, "sender_type", "") or ""
+            ).lower()
+            if sender_type != "user":
+                continue
+            return {
+                "text": str(
+                    _event_attr(event, "content", "")
+                    or _event_attr(event, "text", "")
+                    or ""
+                ),
+                "sender_id": str(
+                    _event_attr(event, "sender_id", "")
+                    or _event_attr(event, "senderId", "")
+                    or ""
+                ),
+                "source_message_id": (
+                    _event_attr(event, "external_msg_id")
+                    or _event_attr(event, "externalMsgId")
+                ),
+            }
+        return {"text": "", "sender_id": "", "source_message_id": None}
 
     async def _safe_get_channel_state(
         self, adapter: Any, channel_id: str
@@ -1863,6 +1965,7 @@ class BotActor:
         adapter: Any,
         trigger: str,
     ) -> dict[str, Any]:
+        turn_start_ms = _now_ms()
         self._ensure_initial_epoch()
         self.store.increment_turns()
         typing_attempted = False
@@ -1917,6 +2020,7 @@ class BotActor:
                 )
             except (TypeError, ValueError):
                 turn_drive = 25
+            world_view = await self._safe_get_world_view(adapter)
             messages = PromptBuilder.build_messages(
                 self.store,
                 batch,
@@ -1925,6 +2029,8 @@ class BotActor:
                 timezone=self.effective_timezone(),
                 running_jobs=running_jobs,
                 turn_continuation_drive=turn_drive,
+                world_view=world_view,
+                world_state_enabled=self.world_state_enabled,
             )
             tools = self.tool_registry.export_tools()
             usage = LLMUsage()
@@ -2138,6 +2244,32 @@ class BotActor:
                         },
                     )
                     reply_text = ""
+            if (
+                self.world_state_enabled
+                and self.world_fallback_enabled
+                and self.world_fallback_extractor is not None
+            ):
+                try:
+                    user_info = self._last_user_turn_info(batch)
+                    self.world_fallback_extractor.maybe_schedule(
+                        ctx=ctx,
+                        bot_text=reply_text,
+                        user_text=user_info.get("text", ""),
+                        turn_start_ms=turn_start_ms,
+                        user_id=user_info.get("sender_id") or None,
+                        source_message_id=user_info.get(
+                            "source_message_id"
+                        ),
+                        conversation_id=ctx.channel_id,
+                        channel_type=ctx.channel_type,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fallback is best effort
+                    self._record_audit_error(
+                        "world_fallback",
+                        exc,
+                        channel_type=ctx.channel_type,
+                        channel_id=ctx.channel_id,
+                    )
             return {
                 "status": "spoke" if (ctx.sent_count > 0 or reply_text) else (
                     "silent" if ctx.declined or not reply_text else "spoke"

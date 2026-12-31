@@ -38,6 +38,137 @@ def _is_loopback_url(base_url: str) -> bool:
 
 _UNSET = object()
 
+_WORLD_FIELD_ALIASES: dict[str, str] = {
+    "ttl_minutes": "ttlMinutes",
+    "leave_scene": "leaveScene",
+    "home_location": "homeLocation",
+    "home_activity": "homeActivity",
+    "routine_slots": "routineSlots",
+    "if_not_updated_since": "ifNotUpdatedSince",
+    "conversation_id": "conversationId",
+    "trigger_message_id": "triggerMessageId",
+    "join_policy": "joinPolicy",
+    "proposer_is_user": "proposerIsUser",
+    "on_behalf_of_user": "onBehalfOfUser",
+    "user_id": "userId",
+    "source_message_id": "sourceMessageId",
+    "proposal_id": "proposalId",
+    "actor_type": "actorType",
+    "actor_id": "actorId",
+}
+
+
+def _camelize_world_fields(
+    payload: Any = None, kwargs: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    raw: dict[str, Any] = {}
+    if isinstance(payload, Mapping):
+        raw.update(payload)
+    elif payload is not None:
+        raw["payload"] = payload
+    if kwargs:
+        raw.update(kwargs)
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key == "payload":
+            continue
+        mapped = _WORLD_FIELD_ALIASES.get(str(key), str(key))
+        if value is None:
+            continue
+        result[mapped] = value
+    return result
+
+
+def _world_event_summary(
+    event_type: str, frame: Mapping[str, Any]
+) -> str:
+    if event_type == "world.proposal.received":
+        proposal = frame.get("proposal")
+        data = proposal if isinstance(proposal, Mapping) else frame
+        proposer = str(
+            data.get("proposerName")
+            or data.get("proposer_name")
+            or frame.get("proposerName")
+            or "伙伴"
+        ).strip() or "伙伴"
+        mode = str(data.get("mode") or frame.get("mode") or "physical")
+        mode_label = "线上" if mode == "virtual" else "线下"
+        location = str(data.get("location") or "").strip() or "某处"
+        activity = str(data.get("activity") or "").strip() or "一起活动"
+        proposal_id = str(
+            frame.get("proposalId")
+            or data.get("id")
+            or data.get("proposalId")
+            or ""
+        ).strip()
+        suffix = f"（proposal_id={proposal_id}）" if proposal_id else ""
+        return (
+            f"[世界邀请] {proposer}邀你（{mode_label}）去"
+            f"「{location}」{activity}{suffix}"
+        )
+    if event_type == "world.scene.updated":
+        raw_message = str(frame.get("message") or "").strip()
+        if raw_message:
+            return raw_message
+        reason = str(frame.get("reason") or "").strip()
+        actor_name = str(
+            frame.get("actorName") or frame.get("actor_name") or ""
+        ).strip()
+        location = str(frame.get("location") or "").strip()
+        activity = str(frame.get("activity") or "").strip()
+        status = str(frame.get("status") or "active").strip()
+        if reason == "scene_expired" or status == "ended":
+            if location and activity:
+                return f"[场景变化] {location}的{activity}活动已结束"
+            return f"[场景变化] {location or activity or '同处场景'}已结束"
+        if actor_name:
+            if reason in {"scene_leave", "presence_update"} or "离开" in reason:
+                return f"[场景变化] {actor_name}先离开{location}了"
+            return (
+                f"[场景变化] {actor_name}也来到{location}了"
+                if location
+                else f"[场景变化] {actor_name}加入了同处场景"
+            )
+        if location or activity:
+            return f"[场景变化] {location}｜{activity}".strip("｜")
+        return "[场景变化] 同处场景有更新"
+    if event_type == "world.proposal.resolved":
+        status = str(frame.get("status") or "").strip().lower()
+        label = {
+            "rejected": "被婉拒",
+            "expired": "已超时过期",
+            "cancelled": "已取消",
+            "committed": "已达成",
+        }.get(status, status or "已结束")
+        notes_parts: list[str] = []
+        raw_notes = frame.get("notes")
+        raw_note = frame.get("note")
+        if isinstance(raw_notes, list):
+            for item in raw_notes:
+                if isinstance(item, Mapping):
+                    name = str(
+                        item.get("displayName")
+                        or item.get("display_name")
+                        or item.get("actorId")
+                        or "伙伴"
+                    ).strip() or "伙伴"
+                    note = str(item.get("note") or "").strip()
+                    if note:
+                        notes_parts.append(f"{name}：{note}")
+                elif isinstance(item, str) and item.strip():
+                    notes_parts.append(item.strip())
+        elif isinstance(raw_note, str) and raw_note.strip():
+            notes_parts.append(raw_note.strip())
+        proposal_id = str(
+            frame.get("proposalId")
+            or frame.get("proposal_id")
+            or ""
+        ).strip()
+        suffix = f"（proposal_id={proposal_id}）" if proposal_id else ""
+        note_text = f"：{'；'.join(notes_parts)}" if notes_parts else ""
+        return f"[提案结果] 你发起的提案{label}{note_text}{suffix}"
+    return "[世界状态] 同处状态有更新"
+
 
 def _summarize_card_update(
     card: Mapping[str, Any], actor: Mapping[str, Any]
@@ -208,6 +339,9 @@ class CatChatAdapter(ChannelAdapter):
         self._conversation_types: dict[str, str] = {}
         self._conversation_labels: dict[str, str] = {}
         self._conversation_members: dict[str, list[dict[str, Any]]] = {}
+        self._world_view_cache: dict[str, Any] | None = None
+        self._world_view_cache_timezone: str | None = None
+        self.world_view: dict[str, Any] | None = None
         self.status_emoji = str(
             getattr(bot_config, "status_emoji", "") or ""
         )
@@ -516,6 +650,12 @@ class CatChatAdapter(ChannelAdapter):
                 await self._handle_feed_reply_created(frame)
             elif frame_type == "bot.updated":
                 await self._handle_bot_updated(frame)
+            elif frame_type in {
+                "world.proposal.received",
+                "world.scene.updated",
+                "world.proposal.resolved",
+            }:
+                await self._handle_world_event(frame)
         except Exception as exc:  # noqa: BLE001 - malformed frame must not kill ws
             self._audit(
                 "error",
@@ -726,6 +866,118 @@ class CatChatAdapter(ChannelAdapter):
             self._apply_status(
                 emoji_value, text_value, updated_value
             )
+
+    def invalidate_world_view_cache(self) -> None:
+        self._world_view_cache = None
+        self._world_view_cache_timezone = None
+        self.world_view = None
+
+    invalidate_world_view = invalidate_world_view_cache
+
+    async def _handle_world_event(self, frame: Mapping[str, Any]) -> None:
+        event_type = str(frame.get("type") or "").strip()
+        if event_type not in {
+            "world.proposal.received",
+            "world.scene.updated",
+            "world.proposal.resolved",
+        }:
+            return
+        # Any world mutation invalidates the lightweight in-memory view cache.
+        self.invalidate_world_view_cache()
+        proposal = frame.get("proposal")
+        proposal_data = proposal if isinstance(proposal, Mapping) else {}
+        conv_id = str(
+            frame.get("conversationId")
+            or frame.get("conversation_id")
+            or proposal_data.get("conversationId")
+            or proposal_data.get("conversation_id")
+            or "world"
+        )
+        channel_type = self._conversation_types.get(conv_id)
+        if channel_type is None:
+            raw_type = str(
+                frame.get("conversationType")
+                or frame.get("conversation_type")
+                or ""
+            ).lower()
+            channel_type = (
+                CHANNEL_DIRECT if raw_type in {"direct", "dm"} else CHANNEL_GROUP
+            )
+        channel_label = self._conversation_labels.get(
+            conv_id, "群聊" if channel_type == CHANNEL_GROUP else "私聊"
+        )
+        summary = _world_event_summary(event_type, frame)
+        proposal_id = str(
+            frame.get("proposalId")
+            or frame.get("proposal_id")
+            or proposal_data.get("id")
+            or ""
+        )
+        scene_id = str(
+            frame.get("sceneId")
+            or frame.get("scene_id")
+            or proposal_data.get("committedSceneId")
+            or ""
+        )
+        status = str(frame.get("status") or proposal_data.get("status") or "")
+        digest = hashlib.sha1(
+            json.dumps(dict(frame), ensure_ascii=False, sort_keys=True, default=str).encode(
+                "utf-8"
+            )
+        ).hexdigest()[:12]
+        external_id = (
+            f"world:{event_type}:{proposal_id or scene_id or digest}"
+        )
+        meta: dict[str, Any] = {
+            "event": event_type,
+            "event_type": event_type,
+            "world_event": event_type,
+            "passive_only": True,
+            "was_mentioned": False,
+            "is_mandatory_reply": False,
+            "conversation_id": conv_id,
+            "proposal_id": proposal_id or None,
+            "scene_id": scene_id or None,
+            "status": status or None,
+            "reason": frame.get("reason"),
+            "notes": frame.get("notes"),
+            "world": dict(frame),
+        }
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=conv_id,
+            channel_label=channel_label,
+            external_msg_id=external_id,
+            sender_type="system",
+            sender_id="world",
+            sender_name="世界状态",
+            text=summary,
+            was_mentioned=False,
+            is_mandatory_reply=False,
+            meta=meta,
+        )
+        await self._emit(envelope)
+
+    async def _handle_world_proposal_received(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        await self._handle_world_event(
+            {"type": "world.proposal.received", **dict(frame)}
+        )
+
+    async def _handle_world_scene_updated(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        await self._handle_world_event(
+            {"type": "world.scene.updated", **dict(frame)}
+        )
+
+    async def _handle_world_proposal_resolved(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        await self._handle_world_event(
+            {"type": "world.proposal.resolved", **dict(frame)}
+        )
 
     async def _emit(self, envelope: InboundEnvelope) -> None:
         sink = None
@@ -1634,6 +1886,170 @@ class CatChatAdapter(ChannelAdapter):
             "title": title,
             "label": label,
         }
+
+    # ------------------------------------------------------------------
+    # World state REST methods (Stage 2)
+    # ------------------------------------------------------------------
+    async def _world_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: Any = None,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        try:
+            return await self._request(
+                method,
+                path,
+                json_body=json_body,
+                params=params,
+                retries=0,
+            )
+        except AdapterError as exc:
+            if exc.code == "WORLD_STATE_DISABLED":
+                self._audit(
+                    "world_disabled",
+                    {"path": path, "code": exc.code, "status": exc.status_code},
+                )
+                return None
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": str(exc),
+                "status": exc.status_code,
+            }
+        except Exception as exc:  # noqa: BLE001 - world API is best effort
+            self._audit(
+                "error",
+                {"kind": "world_request", "path": path, "error": str(exc)},
+            )
+            return {
+                "ok": False,
+                "error": "world_request_failed",
+                "message": str(exc),
+            }
+
+    async def get_world_view(
+        self, timezone: str | None = None
+    ) -> Any:
+        tz = str(timezone).strip() if timezone else None
+        if (
+            self._world_view_cache is not None
+            and self._world_view_cache_timezone == tz
+        ):
+            return dict(self._world_view_cache)
+        params = {"timezone": tz} if tz else None
+        result = await self._world_request(
+            "GET", "/internal/world/view", params=params
+        )
+        if result is None:
+            self.invalidate_world_view_cache()
+            return None
+        if isinstance(result, Mapping):
+            if result.get("ok") is False:
+                return result
+            cache = dict(result)
+            self._world_view_cache = cache
+            self._world_view_cache_timezone = tz
+            self.world_view = cache
+            return dict(cache)
+        return result
+
+    async def update_my_presence(
+        self, payload: Any = None, **kwargs: Any
+    ) -> Any:
+        fields = _camelize_world_fields(payload, kwargs)
+        if isinstance(payload, str) and "location" not in fields:
+            fields["location"] = payload
+        elif isinstance(payload, Mapping) and "location" in payload:
+            pass
+        result = await self._world_request(
+            "PUT", "/internal/world/me", json_body=fields
+        )
+        self.invalidate_world_view_cache()
+        return result
+
+    async def propose_activity(
+        self, payload: Any = None, **kwargs: Any
+    ) -> Any:
+        fields: dict[str, Any] = {}
+        if isinstance(payload, Mapping):
+            fields.update(payload)
+        elif isinstance(payload, (list, tuple)):
+            fields["targets"] = list(payload)
+        elif payload is not None:
+            fields["targets"] = [payload]
+        fields.update(kwargs)
+        body = _camelize_world_fields(fields)
+        result = await self._world_request(
+            "POST", "/internal/world/proposals", json_body=body
+        )
+        self.invalidate_world_view_cache()
+        return result
+
+    async def respond_proposal(
+        self,
+        proposal_id: Any = None,
+        decision: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        fields: dict[str, Any] = {}
+        if isinstance(proposal_id, Mapping):
+            fields.update(proposal_id)
+        else:
+            if proposal_id is not None:
+                fields["proposalId"] = proposal_id
+            if decision is not None:
+                fields["decision"] = decision
+        if decision is not None and "decision" not in fields:
+            fields["decision"] = decision
+        fields.update(kwargs)
+        normalized = _camelize_world_fields(fields)
+        target_id = str(
+            normalized.get("proposalId")
+            or normalized.get("proposal_id")
+            or normalized.get("id")
+            or ""
+        ).strip()
+        normalized.pop("proposalId", None)
+        normalized.pop("proposal_id", None)
+        normalized.pop("id", None)
+        if "decision" not in normalized:
+            normalized["decision"] = str(decision or "")
+        if not target_id:
+            return {
+                "ok": False,
+                "error": "validation_error",
+                "message": "proposalId 不能为空",
+            }
+        result = await self._world_request(
+            "POST",
+            f"/internal/world/proposals/{target_id}/respond",
+            json_body=normalized,
+        )
+        self.invalidate_world_view_cache()
+        return result
+
+    async def note_user_presence(
+        self, payload: Any = None, activity: Any = None, **kwargs: Any
+    ) -> Any:
+        fields: dict[str, Any] = {}
+        if isinstance(payload, Mapping):
+            fields.update(payload)
+        elif isinstance(payload, str):
+            fields["location"] = payload
+            if isinstance(activity, str):
+                fields["activity"] = activity
+        elif payload is not None:
+            fields["payload"] = payload
+        fields.update(kwargs)
+        body = _camelize_world_fields(fields)
+        result = await self._world_request(
+            "POST", "/internal/world/user-note", json_body=body
+        )
+        self.invalidate_world_view_cache()
+        return result
 
     # ------------------------------------------------------------------
     # Feed REST methods

@@ -20,6 +20,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -86,6 +87,19 @@ def _positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return number if number > 0 else default
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    return default
 
 
 @dataclass
@@ -813,11 +827,23 @@ class RuntimeConfig(BaseModel):
     chat_server_url: str = "http://127.0.0.1:8787"
     bots_dir: Path = Field(default_factory=lambda: Path("./bots"))
     timezone: str = ""
+    world_state_enabled: bool = False
+    world_fallback_enabled: bool = True
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
 
     _source_path: Path | None = PrivateAttr(default=None)
+
+    @field_validator(
+        "world_state_enabled", "world_fallback_enabled", mode="before"
+    )
+    @classmethod
+    def _coerce_world_bool(
+        cls, value: Any, info: ValidationInfo
+    ) -> bool:
+        default = info.field_name == "world_fallback_enabled"
+        return _parse_bool(value, default)
 
     @field_validator("bots_dir", mode="before")
     @classmethod
@@ -851,6 +877,29 @@ class RuntimeConfig(BaseModel):
         for bot in self.bots:
             bot._llm_defaults = self.defaults.llm
             bot._providers = dict(self.providers)
+        fields_set = set(self.model_fields_set)
+        if "world_state_enabled" not in fields_set:
+            raw_enabled = env_first(
+                None,
+                "CATCHAT_WORLD_STATE_ENABLED",
+                "CLAWCHAT_WORLD_STATE_ENABLED",
+                "",
+            )
+            if raw_enabled != "":
+                self.world_state_enabled = _parse_bool(
+                    raw_enabled, False
+                )
+        if "world_fallback_enabled" not in fields_set:
+            raw_fallback = env_first(
+                None,
+                "CATCHAT_WORLD_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_FALLBACK_ENABLED",
+                "",
+            )
+            if raw_fallback != "":
+                self.world_fallback_enabled = _parse_bool(
+                    raw_fallback, True
+                )
         return self
 
     def refresh_links(self) -> RuntimeConfig:
@@ -905,6 +954,56 @@ class RuntimeConfig(BaseModel):
             raise TypeError("providers section must be a mapping")
 
         merged: dict[str, Any] = dict(runtime_section)
+        # Normalize camelCase aliases for the two world switches.
+        if (
+            "world_state_enabled" not in runtime_section
+            and "worldStateEnabled" in runtime_section
+        ):
+            merged["world_state_enabled"] = runtime_section.get(
+                "worldStateEnabled"
+            )
+        if (
+            "world_fallback_enabled" not in runtime_section
+            and "worldFallbackEnabled" in runtime_section
+        ):
+            merged["world_fallback_enabled"] = runtime_section.get(
+                "worldFallbackEnabled"
+            )
+        raw_state_yaml = merged.get("world_state_enabled")
+        if "world_state_enabled" not in merged or raw_state_yaml is None:
+            raw_state = env_first(
+                source_env,
+                "CATCHAT_WORLD_STATE_ENABLED",
+                "CLAWCHAT_WORLD_STATE_ENABLED",
+                "",
+            )
+            merged["world_state_enabled"] = _parse_bool(
+                raw_state, False
+            )
+        else:
+            merged["world_state_enabled"] = _parse_bool(
+                raw_state_yaml, False
+            )
+        raw_fallback_yaml = merged.get("world_fallback_enabled")
+        if (
+            "world_fallback_enabled" not in merged
+            or raw_fallback_yaml is None
+        ):
+            raw_fallback = env_first(
+                source_env,
+                "CATCHAT_WORLD_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_FALLBACK_ENABLED",
+                "",
+            )
+            merged["world_fallback_enabled"] = (
+                _parse_bool(raw_fallback, True)
+                if raw_fallback != ""
+                else True
+            )
+        else:
+            merged["world_fallback_enabled"] = _parse_bool(
+                raw_fallback_yaml, True
+            )
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section
         merged["providers"] = providers_section

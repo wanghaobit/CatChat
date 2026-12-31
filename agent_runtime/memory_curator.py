@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -136,8 +137,10 @@ class MemoryCurator:
         poll_interval_seconds: float | None = None,
         now_func: Any = None,
         timezone: str | None = None,
+        world_tools: Any | None = None,
     ) -> None:
         self.actor = actor
+        self._world_tools_override = world_tools
         self.store = (
             store
             if store is not None
@@ -371,6 +374,173 @@ class MemoryCurator:
         start = datetime.combine(date_value, dt_time.min, tzinfo=tz)
         end = start + timedelta(days=1)
         return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+    def _world_state_enabled(self) -> bool:
+        if self.runtime_config is not None and hasattr(
+            self.runtime_config, "world_state_enabled"
+        ):
+            return bool(
+                getattr(self.runtime_config, "world_state_enabled", False)
+            )
+        if self.actor is not None:
+            return bool(getattr(self.actor, "world_state_enabled", False))
+        return False
+
+    @staticmethod
+    def _normalize_world_home_update(
+        update: Any,
+    ) -> dict[str, Any]:
+        if not isinstance(update, Mapping):
+            return {}
+        home_location = update.get(
+            "home_location", update.get("homeLocation")
+        )
+        home_activity = update.get(
+            "home_activity", update.get("homeActivity")
+        )
+        routine_raw = update.get(
+            "routine_slots", update.get("routineSlots")
+        )
+        result: dict[str, Any] = {}
+        if home_location is not None:
+            cleaned_loc = " ".join(str(home_location).split()).strip()
+            if cleaned_loc:
+                result["home_location"] = cleaned_loc[:40]
+        if home_activity is not None:
+            cleaned_act = " ".join(str(home_activity).split()).strip()
+            if cleaned_act:
+                result["home_activity"] = cleaned_act[:40]
+        if isinstance(routine_raw, list) and routine_raw:
+            normalized_slots: list[dict[str, Any]] = []
+            for item in routine_raw[:6]:
+                if not isinstance(item, Mapping):
+                    continue
+                slot = {
+                    "start": str(item.get("start") or "").strip(),
+                    "end": str(item.get("end") or "").strip(),
+                    "location": str(
+                        item.get("location") or ""
+                    ).strip()[:40],
+                    "activity": str(
+                        item.get("activity") or ""
+                    ).strip()[:40],
+                }
+                if (
+                    slot["start"]
+                    and slot["end"]
+                    and slot["location"]
+                    and slot["activity"]
+                ):
+                    normalized_slots.append(slot)
+            if normalized_slots:
+                result["routine_slots"] = normalized_slots
+        return result
+
+    async def _apply_world_home_update(
+        self, update: Any, date_text: str = ""
+    ) -> bool:
+        if not self._world_state_enabled():
+            return False
+        normalized = self._normalize_world_home_update(update)
+        if not normalized:
+            return False
+        world_tools = self._world_tools_override or (
+            getattr(self.actor, "world_tools", None)
+            if self.actor is not None
+            else None
+        )
+        method: Any = None
+        target: Any = None
+        if world_tools is not None:
+            method = getattr(world_tools, "update_my_presence", None)
+            target = world_tools
+        if not callable(method) and self.actor is not None:
+            method = getattr(self.actor, "update_my_presence", None)
+            target = self.actor
+        if not callable(method) and self.actor is not None:
+            registry = getattr(self.actor, "tool_registry", None)
+            executor = getattr(registry, "execute", None)
+            if callable(executor) and callable(
+                getattr(registry, "has_tool", None)
+            ) and registry.has_tool("update_my_presence"):
+                try:
+                    from .tool_registry import TurnContext
+
+                    ctx = getattr(self.actor, "current_turn_context", None)
+                    if ctx is None:
+                        ctx = TurnContext(
+                            channel_type="cli",
+                            channel_id="terminal",
+                            channel_label="夜间记忆整理",
+                            mandatory_reply=False,
+                        )
+                    result = executor(
+                        "update_my_presence",
+                        json.dumps(normalized, ensure_ascii=False),
+                        ctx,
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception:  # noqa: BLE001 - curator must not fail
+                    return False
+                if isinstance(result, Mapping) and (
+                    result.get("ok") is False or result.get("ignored")
+                ):
+                    return False
+                return result is not None
+        if not callable(method) and self.actor is not None:
+            from .tools.world_tools import WorldTools
+
+            world_tools = WorldTools(
+                self.actor,
+                get_adapter=getattr(self.actor, "get_adapter", None),
+                chat_tools=getattr(self.actor, "chat_tools", None),
+            )
+            self._world_tools_override = world_tools
+            method = getattr(world_tools, "update_my_presence", None)
+            target = world_tools
+        if not callable(method):
+            return False
+        try:
+            from .tool_registry import TurnContext
+
+            ctx = getattr(self.actor, "current_turn_context", None)
+            if ctx is None:
+                ctx = TurnContext(
+                    channel_type="cli",
+                    channel_id="terminal",
+                    channel_label="夜间记忆整理",
+                    mandatory_reply=False,
+                )
+        except Exception:  # noqa: BLE001
+            ctx = None
+        kwargs = {**normalized, "ctx": ctx}
+        try:
+            signature = inspect.signature(method)
+            params = signature.parameters
+            if not any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in params.values()
+            ):
+                accepted = set(params.keys())
+                kwargs = {
+                    key: value
+                    for key, value in kwargs.items()
+                    if key in accepted
+                }
+        except (TypeError, ValueError):
+            pass
+        try:
+            result = method(**kwargs)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - curator must not fail
+            return False
+        _ = target
+        return not (
+            isinstance(result, Mapping)
+            and (result.get("ok") is False or result.get("ignored"))
+        )
 
     def _events_for_date(
         self, date_text: str
@@ -644,18 +814,34 @@ class MemoryCurator:
             and hasattr(self.workspace, "read_user_md")
             else ""
         )
+        world_enabled = self._world_state_enabled()
+        world_schema_suffix = (
+            ', "world_home_update": null' if world_enabled else ""
+        )
+        world_prompt_hint = ""
+        if world_enabled:
+            world_prompt_hint = (
+                "\n## 世界状态常驻点维护（可选）\n"
+                "若当天对话/日记中出现搬家、换工作、长期作息变动，或你尚未设定"
+                "常驻点，可在 JSON 中额外返回可选字段 world_home_update："
+                '{"home_location": "...", "home_activity": "...", '
+                '"routine_slots": [{"start": "HH:MM", "end": "HH:MM", '
+                '"location": "...", "activity": "..."}]}；'
+                "没有变化时请省略或留空，严格 Default-No，不要编造。\n"
+            )
         user_prompt = (
             f"整理日期（{self._effective_timezone() or '本地时区'}）：{date_text}\n\n"
             "请只输出严格 JSON：\n"
             '{"shouldWriteDiary": true, "diaryBullets": ["..."], '
             '"rememberedDetails": ["..."], "memoryAdditions": ["..."], '
-            '"userProfileUpdates": ["..."]}\n'
+            f'"userProfileUpdates": ["..."]{world_schema_suffix}}}\n'
             "没有内容时对应数组返回空数组，不要编造未出现的事实。\n\n"
             f"## 当前 MEMORY.md\n{memory_md[:6000]}\n\n"
             f"## 当前 USER.md\n{user_md[:4000]}\n\n"
             f"## 当日已有日记\n{existing_diary[:3000]}\n\n"
             f"## 当日有效对话（最多 {MAX_TRANSCRIPT_CHARS} 字符）\n"
             f"{transcript}"
+            f"{world_prompt_hint}"
         )
         messages = [
             {
@@ -820,6 +1006,19 @@ class MemoryCurator:
                     except Exception:  # noqa: BLE001, S110
                         pass
         user_applied = self._merge_user_profile(user_updates)
+        world_home_updated = 0
+        if world_enabled:
+            raw_world_update = payload.get(
+                "world_home_update", payload.get("worldHomeUpdate")
+            )
+            if isinstance(raw_world_update, Mapping):
+                try:
+                    applied_world = await self._apply_world_home_update(
+                        raw_world_update, date_text
+                    )
+                except Exception:  # noqa: BLE001 - curation must not fail
+                    applied_world = False
+                world_home_updated = 1 if applied_world else 0
         self._set_last_curated(date_text)
         duration_ms = int((time.monotonic() - started) * 1000)
         detail = {
@@ -838,12 +1037,14 @@ class MemoryCurator:
             "truncated": diary_truncated,
             "ok": True,
         }
+        if world_enabled:
+            detail["world_home_updated"] = world_home_updated
         self._record_audit(
             detail,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
         )
-        return {
+        result = {
             "ok": True,
             "status": "curated",
             "date": date_text,
@@ -856,6 +1057,9 @@ class MemoryCurator:
             "llmCalls": llm_called,
             "truncated": diary_truncated,
         }
+        if world_enabled:
+            result["worldHomeUpdated"] = world_home_updated
+        return result
 
     curate = curate_date
 

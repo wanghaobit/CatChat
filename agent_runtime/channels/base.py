@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -177,6 +178,31 @@ class ChannelAdapter(ABC):
 
     async def resolve_channel_alias(self, alias: str) -> Any:
         return None
+
+    # Stage 2 world-state contract.  Concrete adapters opt in by overriding
+    # these; unsupported channels simply raise NotImplementedError.
+    async def get_world_view(self, timezone: str | None = None) -> Any:
+        raise NotImplementedError
+
+    async def update_my_presence(
+        self, payload: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> Any:
+        raise NotImplementedError
+
+    async def propose_activity(
+        self, payload: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> Any:
+        raise NotImplementedError
+
+    async def respond_proposal(
+        self, proposal_id: Any = None, decision: Any = None, **kwargs: Any
+    ) -> Any:
+        raise NotImplementedError
+
+    async def note_user_presence(
+        self, payload: Mapping[str, Any] | None = None, **kwargs: Any
+    ) -> Any:
+        raise NotImplementedError
 
 
 class CLIChannelAdapter(ChannelAdapter):
