@@ -257,7 +257,7 @@ async def test_v22_release_smoke(tmp_path: Path) -> None:
         # 1) /health version.
         health = await http.get("/health")
         assert health.status_code == 200
-        assert health.json()["version"] == "2.3.0"
+        assert health.json()["version"] == "2.4.0"
 
         admin_login = await http.post(
             "/api/auth/login",

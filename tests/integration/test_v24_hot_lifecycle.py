@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sqlite3
+import tarfile
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import uvicorn
+import yaml
 
+from agent_runtime import backup as backup_module
+from agent_runtime import bot_cli, cli_utils, onboarding
+from agent_runtime import doctor as doctor_module
 from agent_runtime.config import (
     LlmConfig,
     RuntimeConfig,
@@ -31,6 +38,18 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _scripted_input(answers: list[str]) -> Any:
+    iterator = iter(answers)
+
+    def _input(_prompt: str) -> str:
+        try:
+            return next(iterator)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    return _input
 
 
 async def _wait_until(
@@ -113,6 +132,11 @@ async def test_v24_hot_add_stop_start_remove_trash_revive_e2e(
     control_http: httpx.AsyncClient | None = None
     manager: AgentRuntimeManager | None = None
     try:
+        health_resp = await http.get("/health")
+        assert health_resp.status_code == 200
+        health_body = health_resp.json()
+        assert health_body["service"] == "catchat"
+        assert health_body["version"] == "2.4.0"
         admin_login = await http.post(
             "/api/auth/login",
             json={"username": "admin", "password": "admin-pass"},
@@ -417,3 +441,273 @@ async def test_v24_hot_add_stop_start_remove_trash_revive_e2e(
         except Exception:  # noqa: BLE001, S110
             pass
         await _stop_uvicorn(server, server_task)
+
+
+def test_v24_release_smoke_init_doctor_backup_and_bot_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        bot_cli, "_local_bus_online", lambda _url: False
+    )
+    monkeypatch.setattr(
+        doctor_module, "_probe_health", lambda _url: False
+    )
+    monkeypatch.setattr(
+        doctor_module, "_port_open", lambda _port: False
+    )
+    home = tmp_path / "release-home"
+
+    # 1) Interactive zh-TW init with multi-select coexisting addresses.
+    init_answers = [
+        "twadmin",  # admin username
+        "secret123",  # admin password
+        "Asia/Taipei",  # timezone
+        "2",  # deepseek provider
+        "",  # default base url
+        "sk-tw-smoke-key",  # api key
+        "",  # default model
+        "n",  # skip live LLM test
+        "1,3",  # LAN + public URL coexisting
+        "http://192.168.50.12:19001",  # LAN URL
+        "https://chat.example.com",  # public URL
+        "",  # tavily blank
+        "",  # brave blank
+        "",  # default Bot display name
+        "",  # default Bot id
+        "",  # default bio
+        "",  # default preset
+        "",  # shell off default
+        "",  # web on default
+        "",  # no more bots
+    ]
+    init_outputs: list[str] = []
+    init_code = onboarding.run_init(
+        home,
+        args=["--lang", "zh-TW", "--no-start"],
+        input_fn=_scripted_input(init_answers),
+        print_fn=init_outputs.append,
+    )
+    assert init_code == 0, "\n".join(init_outputs)
+    env = cli_utils.read_env_file(home / ".env")
+    assert env["CATCHAT_LANGUAGE"] == "zh-TW"
+    assert env["CATCHAT_LAN_URL"] == "http://192.168.50.12:19001"
+    assert env["CATCHAT_PUBLIC_URL"] == "https://chat.example.com"
+    assert (home / ".env").stat().st_mode & 0o777 == 0o600
+    tw_soul_path = home / "bots" / "xiaohe" / "SOUL.md"
+    tw_agent_path = home / "bots" / "xiaohe" / "AGENT.md"
+    tw_soul = tw_soul_path.read_text(encoding="utf-8")
+    tw_agent = tw_agent_path.read_text(encoding="utf-8")
+    assert "小禾" in tw_soul
+    assert "說話" in tw_agent or "記憶" in tw_agent
+    assert "说话" not in tw_agent
+
+    # 2) Doctor --skip-llm passes with zero FAIL results.
+    doctor_lines: list[str] = []
+    doctor_code = doctor_module.run_doctor(
+        home,
+        args=["--skip-llm"],
+        print_fn=doctor_lines.append,
+    )
+    doctor_text = "\n".join(doctor_lines)
+    assert doctor_code == 0, doctor_text
+    assert "[FAIL]" not in doctor_text
+    assert "[OK]" in doctor_text
+    assert "CatChat" in doctor_text
+
+    # 3) Backup produces a 0o600 consistent archive with readable DB +
+    # zh-TW SOUL.md.
+    backup_lines: list[str] = []
+    backup_code = backup_module.run_backup(
+        home,
+        print_fn=backup_lines.append,
+    )
+    assert backup_code == 0, "\n".join(backup_lines)
+    archives = sorted(
+        (home / "backups").glob("catchat-backup-*.tar.gz")
+    )
+    assert len(archives) == 1
+    archive_path = archives[0]
+    assert archive_path.stat().st_mode & 0o777 == 0o600
+    with tarfile.open(archive_path, "r:gz") as archive:
+        names = archive.getnames()
+        assert "data/chat.sqlite" in names
+        assert "bots/xiaohe/SOUL.md" in names
+        sqlite_member = archive.extractfile("data/chat.sqlite")
+        soul_member = archive.extractfile("bots/xiaohe/SOUL.md")
+        assert sqlite_member is not None
+        assert soul_member is not None
+        sqlite_bytes = sqlite_member.read()
+        archived_soul = soul_member.read().decode("utf-8")
+    assert "小禾" in archived_soul
+    assert "性格底色" in archived_soul or "說話" in archived_soul
+    extracted_db = tmp_path / "extracted-chat.sqlite"
+    extracted_db.write_bytes(sqlite_bytes)
+    conn = sqlite3.connect(str(extracted_db))
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] >= 1
+        assert conn.execute("SELECT COUNT(*) FROM bots").fetchone()[0] >= 1
+    finally:
+        conn.close()
+
+    # 4) Full Bot lifecycle: addbot -> stopbot -> startbot -> delbot -y ->
+    # trash -> revivebot, preserving memories and config snapshot.
+    add_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "addbot",
+            [
+                "Nova",
+                "--id",
+                "nova",
+                "--preset",
+                "tech_friend",
+                "--lang",
+                "zh-TW",
+                "--non-interactive",
+            ],
+            home=home,
+            print_fn=add_out.append,
+        )
+        == 0
+    )
+    nova_dir = home / "bots" / "nova"
+    assert nova_dir.is_dir()
+    soul_path = nova_dir / "SOUL.md"
+    agent_path = nova_dir / "AGENT.md"
+    memory_path = nova_dir / "MEMORY.md"
+    assert soul_path.is_file() and agent_path.is_file()
+    original_soul = soul_path.read_bytes()
+    original_agent = agent_path.read_bytes()
+    memory_path.write_text(
+        "# MEMORY\n\n## 長期記憶\n- 復活後必須保留的 2.4.0 記憶\n",
+        encoding="utf-8",
+    )
+    original_memory = memory_path.read_bytes()
+    keepsake = nova_dir / "workspace" / "release-keepsake.txt"
+    keepsake.parent.mkdir(parents=True, exist_ok=True)
+    keepsake.write_text("release-smoke-keep", encoding="utf-8")
+    store = SessionStore(nova_dir)
+    try:
+        store.set_state("release_smoke_marker", "保留-2.4.0")
+    finally:
+        store.close()
+
+    def read_yaml_doc() -> dict[str, Any]:
+        return yaml.safe_load(
+            (home / "bots.yaml").read_text(encoding="utf-8")
+        )
+
+    def nova_entry() -> dict[str, Any]:
+        return next(
+            bot
+            for bot in read_yaml_doc()["bots"]
+            if bot.get("id") == "nova"
+        )
+
+    assert nova_entry()["enabled"] is True
+    stop_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "stopbot",
+            ["Nova"],
+            home=home,
+            print_fn=stop_out.append,
+        )
+        == 0
+    )
+    assert nova_entry()["enabled"] is False
+    assert memory_path.read_bytes() == original_memory
+    assert soul_path.read_bytes() == original_soul
+
+    start_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "startbot",
+            ["nova"],
+            home=home,
+            print_fn=start_out.append,
+        )
+        == 0
+    )
+    assert nova_entry()["enabled"] is True
+
+    del_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "delbot",
+            ["nova", "-y"],
+            home=home,
+            print_fn=del_out.append,
+        )
+        == 0
+    )
+    assert not nova_dir.exists()
+    assert all(
+        bot.get("id") != "nova"
+        for bot in read_yaml_doc()["bots"]
+    )
+    trashed_entries = list_trashed_bots(home)
+    assert len(trashed_entries) == 1
+    assert trashed_entries[0]["botId"] == "nova"
+    trash_meta = (
+        Path(trashed_entries[0]["trashDir"]) / TRASH_META_FILENAME
+    )
+    assert trash_meta.stat().st_mode & 0o777 == 0o600
+
+    trash_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "trash",
+            [],
+            home=home,
+            print_fn=trash_out.append,
+        )
+        == 0
+    )
+    trash_text = "\n".join(trash_out)
+    assert "nova" in trash_text
+    assert "30" in trash_text
+
+    revive_out: list[str] = []
+    assert (
+        bot_cli.run_bot_command(
+            "revivebot",
+            ["nova"],
+            home=home,
+            print_fn=revive_out.append,
+        )
+        == 0
+    )
+    assert nova_dir.is_dir()
+    assert not (nova_dir / TRASH_META_FILENAME).exists()
+    assert soul_path.read_bytes() == original_soul
+    assert agent_path.read_bytes() == original_agent
+    assert memory_path.read_bytes() == original_memory
+    assert keepsake.read_text(encoding="utf-8") == "release-smoke-keep"
+    restored_store = SessionStore(nova_dir)
+    try:
+        assert (
+            restored_store.get_state("release_smoke_marker")
+            == "保留-2.4.0"
+        )
+    finally:
+        restored_store.close()
+    revived_entry = nova_entry()
+    assert revived_entry["enabled"] is True
+    assert revived_entry["language"] == "zh-TW"
+    assert revived_entry["display_name"] == "Nova"
+    assert revived_entry["persona_template"] == "tech_friend"
+    assert revived_entry["bot_token"]
+    db = cli_utils.open_home_db(home)
+    try:
+        row = db.get_bot_by_account("nova")
+        assert row is not None and bool(row["enabled"]) is True
+        from chat_server.auth import verify_bot_token
+
+        assert verify_bot_token(
+            revived_entry["bot_token"], row["token_hash"]
+        )
+    finally:
+        db.close()

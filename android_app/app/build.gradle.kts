@@ -27,8 +27,8 @@ android {
 
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "2.3.0"
+        versionCode = 5
+        versionName = "2.4.0"
 
         val defaultServerUrl = (
             (project.findProperty("catchat.defaultServerUrl") as String?)
