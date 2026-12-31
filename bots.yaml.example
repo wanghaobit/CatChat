@@ -17,6 +17,9 @@ runtime:
   world_state_enabled: false
   # Fallback extractor defaults off for first rollout; set true to enable / 兜底默认关闭，可按需置 true 开启
   world_fallback_enabled: false
+  # 现场括号动作旁路提取（默认开启，需世界状态总开关开启）
+  # Parenthetical onsite action extraction (default on; requires world state enabled)
+  world_event_extract_enabled: true
 
 # Global timezone / 全局时区（留空回退系统本地时区；单 Bot 可用 timezone 覆盖）
 timezone: "${CATCHAT_TIMEZONE:-Asia/Shanghai}"

@@ -1093,3 +1093,38 @@ def test_committed_proposal_late_accept_syncs_world_chat_members_and_views(
         payload.get("type") == "world.view.updated"
         for payload in user_events
     )
+
+def test_bot_typing_on_archived_world_chat_returns_400(
+    env: Any,
+) -> None:
+    client = env.client
+    user = _make_user(client, env.admin_headers, "typing-user", "王同学")
+    bot = _make_bot(client, env.admin_headers, "typing-bot", "甲")
+    place_id = _resolve_place(client, bot, "打字实验室")
+    _user_present(client, user, "打字实验室")
+    _bot_present(client, bot, "打字实验室", place_id=place_id)
+    conv_id = str(_world_convs(client, user)[0]["id"])
+    leave = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "leave"},
+    )
+    assert leave.status_code == 200, leave.text
+    env.user_calls.clear()
+    env.broadcast_user_calls.clear()
+    typing = client.post(
+        f"/internal/conversations/{conv_id}/typing",
+        headers=bot["headers"],
+        json={"isTyping": True},
+    )
+    assert typing.status_code == 400, typing.text
+    assert typing.json()["error"]["code"] == "WORLD_CHAT_ARCHIVED"
+    # No ghost typing.status broadcast was emitted for the archived chat.
+    assert not any(
+        payload.get("type") == "typing.status"
+        for _uid, payload in env.user_calls
+    )
+    assert not any(
+        payload.get("type") == "typing.status"
+        for _users, payload in env.broadcast_user_calls
+    )

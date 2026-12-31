@@ -678,6 +678,39 @@ def world_help(lang: str = "zh-CN") -> str:
     return _translate(lang, "world.help")
 
 
+def _read_persisted_world_enabled(db_path: Path) -> bool | None:
+    """Read persisted ``world_state_enabled`` from SQLite (read-only)."""
+
+    if not db_path.is_file():
+        return None
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(
+            f"file:{db_path}?mode=ro", uri=True, timeout=2.0
+        )
+    except Exception:  # noqa: BLE001 - missing/unreadable DB falls back
+        return None
+    try:
+        try:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                ("world_state_enabled",),
+            ).fetchone()
+        except Exception:  # noqa: BLE001 - old DB without app_settings
+            return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    raw = str(row[0] if row[0] is not None else "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    return None
+
+
 def run_world_command(
     home: Path | str | None = None,
     args: Sequence[str] | None = None,
@@ -773,19 +806,6 @@ def run_world_command(
         lang = resolve_cli_language(env=merged_env, explicit=language)
         out = (lambda text="": print_fn(str(text))) if print_fn else print
 
-    enabled = cli_utils.env_bool(
-        cli_utils.env_first(
-            merged_env,
-            "CATCHAT_WORLD_STATE_ENABLED",
-            "CLAWCHAT_WORLD_STATE_ENABLED",
-            "",
-        ),
-        False,
-    )
-    if not enabled:
-        out(_translate(lang, "world.disabled"))
-        return 1
-
     default_data_dir = home_path / "data"
     resolved_data_dir = cli_utils.resolve_data_dir(home_path, env)
     if (default_data_dir / "chat.sqlite").is_file():
@@ -793,6 +813,23 @@ def run_world_command(
     else:
         data_dir = resolved_data_dir
     db_path = data_dir / "chat.sqlite"
+    persisted_enabled = _read_persisted_world_enabled(db_path)
+    if persisted_enabled is not None:
+        enabled = persisted_enabled
+    else:
+        enabled = cli_utils.env_bool(
+            cli_utils.env_first(
+                merged_env,
+                "CATCHAT_WORLD_STATE_ENABLED",
+                "CLAWCHAT_WORLD_STATE_ENABLED",
+                "",
+            ),
+            False,
+        )
+    if not enabled:
+        out(_translate(lang, "world.disabled"))
+        return 1
+
     if not db_path.is_file():
         default_db_path = default_data_dir / "chat.sqlite"
         shown_path = str(default_db_path)

@@ -242,6 +242,18 @@ async def set_typing(
     hub: WebSocketHub = Depends(get_hub),
     coord: Any = Depends(get_coord),
 ) -> dict[str, Any]:
+    raw_conv = db.get_conversation(conv_id)
+    if raw_conv is None:
+        raise not_found("会话不存在")
+    if (
+        str(raw_conv.get("kind") or "normal") == "world"
+        and raw_conv.get("archived_at") is not None
+    ):
+        raise ApiError(
+            "WORLD_CHAT_ARCHIVED",
+            "现场临时群已归档，无法继续发送消息",
+            400,
+        )
     _require_bot_conversation(db, conv_id, bot["id"])
     coord.set_typing(
         conv_id,

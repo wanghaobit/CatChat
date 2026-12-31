@@ -546,3 +546,210 @@ def test_world_state_example_configs_include_switches() -> None:
     )
     assert "world_state_enabled: false" in yaml_example
     assert "world_fallback_enabled: false" in yaml_example
+
+def _seed_cli_world_activity(seeded: dict[str, Any]) -> None:
+    config = ServerConfig(
+        data_dir=seeded["data_dir"],
+        jwt_secret="world-cli-unit-test-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone="Asia/Shanghai",
+    )
+    now_ms = int(seeded["now_ms"])
+    db = ChatDatabase(config)
+    try:
+        owner_row = db.conn.execute(
+            "SELECT id FROM users WHERE username = 'owner' LIMIT 1"
+        ).fetchone()
+        assert owner_row is not None
+        owner_id = str(owner_row["id"])
+        arb = WorldStateArbitrator(db, config, clock=lambda: now_ms)
+        arb.update_user_presence_api(
+            owner_id,
+            action="present",
+            location="CLI现场",
+            activity="巡检",
+            ttl_minutes=180,
+            timezone="Asia/Shanghai",
+        )
+        arb.update_actor_presence(
+            "bot",
+            str(seeded["bot_a"]["id"]),
+            location="CLI现场",
+            activity="巡检",
+            tier="stable",
+            ttl_minutes=180,
+            timezone="Asia/Shanghai",
+        )
+        report = arb.report_world_event(
+            str(seeded["bot_a"]["id"]),
+            occurred_at=now_ms,
+            description="CLI现场巡检动作",
+            kind="ongoing",
+            duration_seconds=150,
+        )
+        assert report["ok"] is True
+    finally:
+        db.close()
+
+
+def test_world_cli_db_persisted_true_overrides_env_false(
+    tmp_path: Path,
+) -> None:
+    seeded = _seed_world_home(tmp_path)
+    home = seeded["home"]
+    _seed_cli_world_activity(seeded)
+    config = ServerConfig(
+        data_dir=seeded["data_dir"],
+        jwt_secret="world-cli-unit-test-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone="Asia/Shanghai",
+    )
+    db = ChatDatabase(config)
+    try:
+        db.set_app_setting("world_state_enabled", "true")
+    finally:
+        db.close()
+    (home / ".env").write_text(
+        "CATCHAT_WORLD_STATE_ENABLED=false\n"
+        "CATCHAT_DATA_DIR=./data\n"
+        "CATCHAT_LANGUAGE=zh-CN\n",
+        encoding="utf-8",
+    )
+    env = {"CATCHAT_WORLD_STATE_ENABLED": "false"}
+    now_ms = int(seeded["now_ms"]) + 1_000
+    json_lines: list[str] = []
+    code = world_cli.run_world_command(
+        home,
+        ["inspect", "--json"],
+        env=env,
+        print_fn=json_lines.append,
+        now_ms=now_ms,
+    )
+    assert code == 0, "\n".join(json_lines)
+    snapshot = json.loads("\n".join(json_lines))
+    for key in ("placesVersion", "worldChats", "worldEvents"):
+        assert key in snapshot
+    assert snapshot["worldChats"]
+    assert snapshot["worldEvents"]
+    assert any(
+        chat.get("title") == "📍 CLI现场"
+        for chat in snapshot["worldChats"]
+    )
+    assert any(
+        event.get("description") == "CLI现场巡检动作"
+        for event in snapshot["worldEvents"]
+    )
+
+    table_lines: list[str] = []
+    code = world_cli.run_world_command(
+        home,
+        ["inspect"],
+        env=env,
+        print_fn=table_lines.append,
+        now_ms=now_ms,
+    )
+    assert code == 0
+    table = "\n".join(table_lines)
+    assert "placesVersion" in table
+    assert "worldChats" in table
+    assert "worldEvents" in table
+    assert "CLI现场巡检动作" in table
+
+
+def test_world_cli_db_persisted_false_overrides_env_true(
+    tmp_path: Path,
+) -> None:
+    seeded = _seed_world_home(tmp_path)
+    home = seeded["home"]
+    config = ServerConfig(
+        data_dir=seeded["data_dir"],
+        jwt_secret="world-cli-unit-test-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone="Asia/Shanghai",
+    )
+    db = ChatDatabase(config)
+    try:
+        db.set_app_setting("world_state_enabled", "false")
+    finally:
+        db.close()
+    (home / ".env").write_text(
+        "CATCHAT_WORLD_STATE_ENABLED=true\n"
+        "CATCHAT_DATA_DIR=./data\n"
+        "CATCHAT_LANGUAGE=zh-CN\n",
+        encoding="utf-8",
+    )
+    lines: list[str] = []
+    code = world_cli.run_world_command(
+        home,
+        ["inspect"],
+        env={"CATCHAT_WORLD_STATE_ENABLED": "true"},
+        print_fn=lines.append,
+    )
+    assert code == 1
+    joined = "\n".join(lines)
+    assert "未开启" in joined
+    assert "CATCHAT_WORLD_STATE_ENABLED" in joined
+
+
+def test_world_cli_old_db_without_app_settings_falls_back_to_env(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    home = tmp_path / "legacy-home"
+    data_dir = home / "data"
+    data_dir.mkdir(parents=True)
+    conn = sqlite3.connect(str(data_dir / "chat.sqlite"))
+    try:
+        conn.execute("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+    lines: list[str] = []
+    code = world_cli.run_world_command(
+        home,
+        ["inspect", "--json"],
+        env={
+            "CATCHAT_WORLD_STATE_ENABLED": "true",
+            "CATCHAT_LANGUAGE": "zh-CN",
+        },
+        print_fn=lines.append,
+    )
+    assert code == 0, "\n".join(lines)
+    assert "placesVersion" in json.loads("\n".join(lines))
+
+    lines.clear()
+    code = world_cli.run_world_command(
+        home,
+        ["inspect"],
+        env={
+            "CATCHAT_WORLD_STATE_ENABLED": "false",
+            "CATCHAT_LANGUAGE": "zh-CN",
+        },
+        print_fn=lines.append,
+    )
+    assert code == 1
+    assert "未开启" in "\n".join(lines)
+
+
+def test_example_config_files_include_world_v2_options() -> None:
+    root = Path(__file__).resolve().parents[2]
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "CATCHAT_WORLD_EVENT_EXTRACT_ENABLED=true" in env_example
+    assert "CATCHAT_WORLD_EVENT_ONGOING_TTL_SECONDS=150" in env_example
+    assert "旁路提取" in env_example
+    assert "extraction" in env_example.lower()
+    assert "TTL" in env_example
+
+    bots_example = (root / "bots.yaml.example").read_text(
+        encoding="utf-8"
+    )
+    assert "world_event_extract_enabled: true" in bots_example
+    assert "旁路提取" in bots_example
+    assert "extraction" in bots_example.lower()
