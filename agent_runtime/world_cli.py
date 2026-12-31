@@ -96,11 +96,56 @@ def _resolve_bot_id(
     return None, None
 
 
+def _actor_scene_ids(actor: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(actor, Mapping):
+        return set()
+    ids: set[str] = set()
+    for key in (
+        "physicalSceneId",
+        "physical_scene_id",
+        "virtualSceneId",
+        "virtual_scene_id",
+    ):
+        value = actor.get(key)
+        if value is not None and str(value).strip():
+            ids.add(str(value).strip())
+    if not ids:
+        legacy = actor.get("sceneId", actor.get("scene_id"))
+        if legacy is not None and str(legacy).strip():
+            ids.add(str(legacy).strip())
+    return ids
+
+
+def _bot_related_scenes(
+    scenes: Sequence[Mapping[str, Any]],
+    actor: Mapping[str, Any] | None,
+    bot_id: str,
+) -> list[Mapping[str, Any]]:
+    related_ids = _actor_scene_ids(actor)
+    for scene in scenes:
+        for member in scene.get("members") or []:
+            if (
+                isinstance(member, Mapping)
+                and str(member.get("actorType") or "") == "bot"
+                and str(member.get("actorId") or "") == bot_id
+            ):
+                scene_id = scene.get("id")
+                if scene_id is not None:
+                    related_ids.add(str(scene_id))
+                break
+    return [
+        scene
+        for scene in scenes
+        if str(scene.get("id") or "") in related_ids
+    ]
+
+
 def _filter_snapshot_for_bot(
     snapshot: Mapping[str, Any], bot_id: str, bot_row: Mapping[str, Any] | None
 ) -> dict[str, Any]:
     filtered = dict(snapshot)
     actors: list[dict[str, Any]] = []
+    selected_actor: Mapping[str, Any] | None = None
     for actor in snapshot.get("actors", []) or []:
         if not isinstance(actor, Mapping):
             continue
@@ -112,7 +157,17 @@ def _filter_snapshot_for_bot(
             if bot_row is not None and bot_row.get("account_id"):
                 item.setdefault("accountId", str(bot_row["account_id"]))
             actors.append(item)
+            if selected_actor is None:
+                selected_actor = item
     filtered["actors"] = actors
+    scenes = [
+        scene
+        for scene in (snapshot.get("scenes") or [])
+        if isinstance(scene, Mapping)
+    ]
+    filtered["scenes"] = _bot_related_scenes(
+        scenes, selected_actor, bot_id
+    )
     return filtered
 
 
@@ -158,6 +213,19 @@ def _print_table(
         for scene in (snapshot.get("scenes") or [])
         if isinstance(scene, Mapping)
     ]
+    if bot_filter and bot_id:
+        selected_actor: Mapping[str, Any] | None = None
+        for actor in snapshot.get("actors") or []:
+            if (
+                isinstance(actor, Mapping)
+                and str(actor.get("actorType") or "") == "bot"
+                and str(actor.get("actorId") or "") == bot_id
+            ):
+                selected_actor = actor
+                break
+        scenarios = _bot_related_scenes(
+            scenarios, selected_actor, bot_id
+        )
     out(tr("world.sections.scenes"))
     if not scenarios:
         out(f"  {tr('world.empty_scenes')}")
@@ -237,6 +305,21 @@ def _print_table(
             )
         except (TypeError, ValueError):
             remaining = None
+        physical_scene_id = actor.get(
+            "physicalSceneId", actor.get("physical_scene_id")
+        )
+        virtual_scene_id = actor.get(
+            "virtualSceneId", actor.get("virtual_scene_id")
+        )
+        transient_location = actor.get(
+            "transientLocation", actor.get("transient_location")
+        )
+        transient_activity = actor.get(
+            "transientActivity", actor.get("transient_activity")
+        )
+        transient_expires_at = actor.get(
+            "transientExpiresAt", actor.get("transient_expires_at")
+        )
         out(
             f"  - {display_name} [{identity}] | "
             f"{tr('world.labels.location')}: "
@@ -248,6 +331,36 @@ def _print_table(
             f"{tr('world.labels.scene')}: {scene_id or tr('world.none')} | "
             f"{tr('world.labels.expires')}: {_format_duration(remaining, lang)}"
         )
+        out(
+            f"      {tr('world.labels.physical_scene')} (physicalSceneId): "
+            f"{physical_scene_id or tr('world.none')} | "
+            f"{tr('world.labels.virtual_scene')} (virtualSceneId): "
+            f"{virtual_scene_id or tr('world.none')}"
+        )
+        transient_present = bool(
+            transient_location
+            or transient_activity
+            or transient_expires_at is not None
+            or str(actor.get("tier") or "").lower() == "transient"
+        )
+        if transient_present:
+            try:
+                transient_remaining = (
+                    int(transient_expires_at) - now_ms
+                    if transient_expires_at is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                transient_remaining = None
+            out(
+                f"      {tr('world.labels.transient')}: "
+                f"{tr('world.labels.transient_location')} (transientLocation): "
+                f"{transient_location or tr('world.unknown')}｜"
+                f"{tr('world.labels.transient_activity')} (transientActivity): "
+                f"{transient_activity or tr('world.unknown')} | "
+                f"{tr('world.labels.transient_expires')} (transientExpiresAt): "
+                f"{_format_duration(transient_remaining, lang)}"
+            )
         slots = actor.get("routineSlots")
         slot_texts: list[str] = []
         if isinstance(slots, list):

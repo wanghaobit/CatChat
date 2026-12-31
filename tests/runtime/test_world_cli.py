@@ -94,6 +94,7 @@ def _seed_world_home(tmp_path: Path) -> dict[str, Any]:
             home_activity="读书",
             timezone="Asia/Shanghai",
         )
+        # Bot A: physical dinner with B + orthogonal virtual co-play with C.
         proposal = arb.create_or_coalesce_proposal(
             bot_a["id"],
             conv["id"],
@@ -105,13 +106,13 @@ def _seed_world_home(tmp_path: Path) -> dict[str, Any]:
             ttl_minutes=90,
             timezone="Asia/Shanghai",
         )
-        arb.respond_to_proposal(
+        physical_scene_id = arb.respond_to_proposal(
             bot_b["id"],
             proposal["proposal"]["id"],
             "accept",
             timezone="Asia/Shanghai",
-        )
-        arb.create_or_coalesce_proposal(
+        )["scene"]["id"]
+        virtual_proposal = arb.create_or_coalesce_proposal(
             bot_c["id"],
             conv["id"],
             "msg-2",
@@ -119,6 +120,56 @@ def _seed_world_home(tmp_path: Path) -> dict[str, Any]:
             mode="virtual",
             location="线上语音房",
             activity="连麦开黑",
+            ttl_minutes=20,
+            timezone="Asia/Shanghai",
+        )
+        virtual_accept = arb.respond_to_proposal(
+            bot_a["id"],
+            virtual_proposal["proposal"]["id"],
+            "accept",
+            timezone="Asia/Shanghai",
+        )
+        assert virtual_accept["scene"] is not None
+        virtual_scene_id = virtual_accept["scene"]["id"]
+        # Independent transient action on A keeps both lower scenes intact.
+        arb.update_actor_presence(
+            "bot",
+            bot_a["id"],
+            location="走廊",
+            activity="接电话",
+            tier="transient",
+            ttl_minutes=15,
+            source="tool",
+            timezone="Asia/Shanghai",
+        )
+        # Unrelated physical park scene between B and C (not referenced by A).
+        park_proposal = arb.create_or_coalesce_proposal(
+            bot_b["id"],
+            conv["id"],
+            "msg-3",
+            [{"actorType": "bot", "actorId": bot_c["id"]}],
+            mode="physical",
+            location="城市公园",
+            activity="散步",
+            ttl_minutes=90,
+            timezone="Asia/Shanghai",
+        )
+        park_accept = arb.respond_to_proposal(
+            bot_c["id"],
+            park_proposal["proposal"]["id"],
+            "accept",
+            timezone="Asia/Shanghai",
+        )
+        assert park_accept["scene"] is not None
+        # Keep one proposed proposal for the proposals section assertion.
+        arb.create_or_coalesce_proposal(
+            bot_c["id"],
+            conv["id"],
+            "msg-4",
+            [{"actorType": "user", "actorId": owner["id"]}],
+            mode="physical",
+            location="咖啡馆",
+            activity="喝咖啡",
             ttl_minutes=20,
             timezone="Asia/Shanghai",
         )
@@ -130,6 +181,8 @@ def _seed_world_home(tmp_path: Path) -> dict[str, Any]:
             "bot_c": bot_c,
             "conv": conv,
             "now_ms": now_ms,
+            "physical_scene_id": physical_scene_id,
+            "virtual_scene_id": virtual_scene_id,
         }
     finally:
         db.close()
@@ -210,8 +263,16 @@ def test_world_cli_inspect_json_table_and_bot_filters(
     for key in ("enabled", "nowMs", "scenes", "actors", "proposals", "recentTransitions"):
         assert key in snapshot
     assert snapshot["scenes"]
-    assert snapshot["scenes"][0]["location"] == "城西火锅店"
-    assert snapshot["scenes"][0]["activity"] == "吃火锅"
+    assert any(
+        scene["location"] == "城西火锅店"
+        and scene["activity"] == "吃火锅"
+        for scene in snapshot["scenes"]
+    )
+    assert any(
+        scene["mode"] == "virtual"
+        and scene["location"] == "线上语音房"
+        for scene in snapshot["scenes"]
+    )
     assert any(
         actor["actorId"] == bot_a["id"]
         and actor["homeLocation"] == "城南老小区单间"
@@ -246,6 +307,15 @@ def test_world_cli_inspect_json_table_and_bot_filters(
         "最近状态变迁",
     ):
         assert token in table
+    # Dual pointers + active transient action are clearly rendered.
+    assert seeded["physical_scene_id"] in table
+    assert seeded["virtual_scene_id"] in table
+    assert "线下场景 (physicalSceneId)" in table
+    assert "线上场景 (virtualSceneId)" in table
+    assert "临时状态" in table
+    assert "临时位置 (transientLocation): 走廊" in table
+    assert "临时动作 (transientActivity): 接电话" in table
+    assert "临时到期倒计时 (transientExpiresAt): 14分" in table
 
     # --bot resolver supports account_id, bot_id and display_name.
     for query, expected_account in (
@@ -272,6 +342,13 @@ def test_world_cli_inspect_json_table_and_bot_filters(
         assert "程飒 [" not in text
         assert "南枝的秘密小屋" not in text.split("最近状态变迁")[0]
         assert "程飒的书房" not in text.split("最近状态变迁")[0]
+        # Both physical + virtual scenes related to A appear; unrelated park
+        # scene is excluded from this Bot's scenes section.
+        assert "城西火锅店" in text
+        assert "线上语音房" in text
+        assert seeded["physical_scene_id"] in text
+        assert seeded["virtual_scene_id"] in text
+        assert "城市公园" not in text.split("成员当前态")[0]
 
     # Filtered JSON only contains the selected bot actor, with accountId.
     filtered_lines: list[str] = []
@@ -288,6 +365,14 @@ def test_world_cli_inspect_json_table_and_bot_filters(
         bot_a["id"]
     ]
     assert filtered["actors"][0]["accountId"] == "xiaohe"
+    filtered_scene_ids = {scene["id"] for scene in filtered["scenes"]}
+    assert filtered_scene_ids == {
+        seeded["physical_scene_id"],
+        seeded["virtual_scene_id"],
+    }
+    assert "城市公园" not in json.dumps(
+        filtered["scenes"], ensure_ascii=False
+    )
 
     # Unknown bot -> non-zero + clear hint.
     lines = []
@@ -351,6 +436,41 @@ def test_world_cli_launcher_help_language_and_explicit_home(
         assert cli_t(lang, "world.title") != "world.title"
         assert "catchat world inspect" in cli_t(lang, "world.help")
         assert cli_t(lang, "world.sections.scenes") != "world.sections.scenes"
+        for key in (
+            "world.labels.physical_scene",
+            "world.labels.virtual_scene",
+            "world.labels.transient",
+            "world.labels.transient_location",
+            "world.labels.transient_activity",
+            "world.labels.transient_expires",
+        ):
+            assert cli_t(lang, key) != key
+    # English / Traditional labels render for dual scene + transient rows.
+    for lang, expected in (
+        (
+            "zh-TW",
+            ("線下場景 (physicalSceneId)", "線上場景 (virtualSceneId)", "臨時位置 (transientLocation)"),
+        ),
+        (
+            "en",
+            ("Offline scene (physicalSceneId)", "Online scene (virtualSceneId)", "Transient location (transientLocation)"),
+        ),
+    ):
+        lines: list[str] = []
+        code = world_cli.run_world_command(
+            home,
+            ["inspect", "--bot", "xiaohe"],
+            env={"CATCHAT_WORLD_STATE_ENABLED": "true"},
+            print_fn=lines.append,
+            language=lang,
+            now_ms=seeded["now_ms"] + 60_000,
+        )
+        assert code == 0, "\n".join(lines)
+        text = "\n".join(lines)
+        for token in expected:
+            assert token in text
+        assert seeded["physical_scene_id"] in text
+        assert seeded["virtual_scene_id"] in text
 
 
 def test_world_state_example_configs_include_switches() -> None:

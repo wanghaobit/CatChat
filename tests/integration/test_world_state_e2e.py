@@ -1076,3 +1076,854 @@ async def test_world_state_stage3_full_e2e(
         await _stop_uvicorn(server, server_task)
         os.environ.clear()
         os.environ.update(env_snapshot)
+
+
+async def test_world_state_continuous_day_storyline_e2e(
+    tmp_path: Path,
+) -> None:
+    env_snapshot = dict(os.environ)
+    home = tmp_path / "home"
+    data_dir = home / "data"
+    home.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    server_port = _free_port()
+    server_config = ServerConfig(
+        host="127.0.0.1",
+        port=server_port,
+        data_dir=data_dir,
+        jwt_secret="world-storyline-e2e-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-pass",
+        default_timezone="Asia/Shanghai",
+        world_state_enabled=True,
+        world_proposal_ttl_minutes=20,
+        world_user_note_cooldown_seconds=180,
+    )
+    chat_app = create_app(server_config)
+    base_ms = int(
+        datetime(2026, 6, 1, 11, 30, tzinfo=TZ).timestamp() * 1000
+    )
+    clock_state = {"now": base_ms}
+    chat_app.state.world.clock = lambda: clock_state["now"]
+    server, server_task = await _start_uvicorn(chat_app, server_port)
+    base_url = f"http://127.0.0.1:{server_port}"
+    http = httpx.AsyncClient(
+        base_url=base_url, timeout=20.0, trust_env=False
+    )
+    manager: AgentRuntimeManager | None = None
+    try:
+        login = await http.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-pass"},
+        )
+        assert login.status_code == 200, login.text
+        admin_headers = {
+            "Authorization": f"Bearer {login.json()['accessToken']}"
+        }
+        user_resp = await http.post(
+            "/api/admin/users",
+            headers=admin_headers,
+            json={
+                "username": "wangh",
+                "displayName": "王同学",
+                "password": "user-pass",
+            },
+        )
+        assert user_resp.status_code == 201, user_resp.text
+        user_id = user_resp.json()["user"]["id"]
+        user_login = await http.post(
+            "/api/auth/login",
+            json={"username": "wangh", "password": "user-pass"},
+        )
+        assert user_login.status_code == 200, user_login.text
+        user_headers = {
+            "Authorization": f"Bearer {user_login.json()['accessToken']}"
+        }
+        bot_specs = (
+            ("xiaohe", "苏禾", "温柔细心"),
+            ("nanzhi", "南枝", "安静爱听歌"),
+            ("chengsha", "程飒", "爱连麦打游戏"),
+        )
+        bots: dict[str, dict[str, Any]] = {}
+        for account_id, display_name, bio in bot_specs:
+            resp = await http.post(
+                "/api/admin/bots",
+                headers=admin_headers,
+                json={
+                    "accountId": account_id,
+                    "displayName": display_name,
+                    "bio": bio,
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            payload = resp.json()
+            bots[account_id] = {
+                "id": payload["bot"]["id"],
+                "token": payload["token"],
+                "displayName": display_name,
+                "accountId": account_id,
+                "headers": _bot_headers(
+                    account_id, payload["token"]
+                ),
+            }
+        xiaohe = bots["xiaohe"]
+        nanzhi = bots["nanzhi"]
+        chengsha = bots["chengsha"]
+        group_resp = await http.post(
+            "/api/conversations",
+            headers=user_headers,
+            json={
+                "type": "group",
+                "title": "连续剧情群",
+                "botIds": [xiaohe["id"], nanzhi["id"], chengsha["id"]],
+            },
+        )
+        assert group_resp.status_code == 201, group_resp.text
+        group_id = group_resp.json()["conversation"]["id"]
+        direct_ids: dict[str, str] = {}
+        for account_id in ("xiaohe", "nanzhi", "chengsha"):
+            direct_resp = await http.post(
+                "/api/conversations",
+                headers=user_headers,
+                json={
+                    "type": "direct",
+                    "botIds": [bots[account_id]["id"]],
+                },
+            )
+            assert direct_resp.status_code in (200, 201), direct_resp.text
+            direct_ids[account_id] = direct_resp.json()["conversation"]["id"]
+
+        runtime_config = RuntimeConfig(
+            control_host="127.0.0.1",
+            control_port=_free_port(),
+            chat_server_url=base_url,
+            bots_dir=tmp_path / "bots",
+            timezone="Asia/Shanghai",
+            world_state_enabled=True,
+            defaults=RuntimeDefaults(
+                llm=LlmConfig(
+                    base_url=f"{base_url}/v1",
+                    api_key="",
+                    model="e2e-mock",
+                    triage_model="e2e-triage",
+                ),
+                skills=SkillsPolicyConfig(),
+            ),
+            bots=[
+                BotConfig(
+                    id=account_id,
+                    display_name=display_name,
+                    account_id=account_id,
+                    bot_token=bots[account_id]["token"],
+                    bio=bio,
+                    timezone="Asia/Shanghai",
+                    heartbeat={"enabled": False},
+                    memory_curator={"enabled": False},
+                )
+                for account_id, display_name, bio in bot_specs
+            ],
+        )
+        llms = {
+            bot.id: _MainLLM(bot.id) for bot in runtime_config.bots
+        }
+        manager = AgentRuntimeManager(
+            runtime_config,
+            llm_factory=lambda bot, _cfg: llms[bot.id],
+            read_delay_range=(0.0, 0.0),
+            in_flight_wait_sec=0.0,
+            feed_read_delay_range=(0.0, 0.0),
+            start_control_bus=False,
+        )
+        await manager.start()
+        actors: dict[str, BotActor] = manager.actors
+        assert actors["xiaohe"].world_fallback_enabled is False
+
+        async def _all_online() -> bool:
+            resp = await http.get("/api/bots", headers=user_headers)
+            if resp.status_code != 200:
+                return False
+            online = {
+                bot["accountId"]: bool(bot.get("online"))
+                for bot in resp.json().get("bots", [])
+            }
+            return all(
+                online.get(name)
+                for name in ("xiaohe", "nanzhi", "chengsha")
+            )
+
+        await _wait_until(_all_online, timeout=10.0, label="bots online")
+
+        async def _view(bot: dict[str, Any]) -> dict[str, Any]:
+            resp = await http.get(
+                "/internal/world/view",
+                headers=bot["headers"],
+                params={"timezone": "Asia/Shanghai"},
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        async def _inspect() -> dict[str, Any]:
+            resp = await http.get(
+                "/api/admin/world/inspect", headers=admin_headers
+            )
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        async def _send_group(text: str, nonce: str) -> str:
+            resp = await http.post(
+                f"/api/conversations/{group_id}/messages",
+                headers=user_headers,
+                json={
+                    "type": "text",
+                    "text": text,
+                    "clientNonce": nonce,
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            return str(resp.json()["message"]["id"])
+
+        def _group_ctx(message_id: str, text: str) -> TurnContext:
+            return _ctx(
+                channel_type=CHANNEL_GROUP,
+                channel_id=group_id,
+                label="群聊「连续剧情群」",
+                latest_msg_id=message_id,
+                user_id=user_id,
+                user_text=text,
+            )
+
+        async def _capture_prompt(
+            account_id: str, text: str, label: str
+        ) -> str:
+            llm = llms[account_id]
+            before = len(llm.calls)
+            resp = await http.post(
+                f"/api/conversations/{direct_ids[account_id]}/messages",
+                headers=user_headers,
+                json={
+                    "type": "text",
+                    "text": text,
+                    "clientNonce": f"story-{label}",
+                },
+            )
+            assert resp.status_code == 201, resp.text
+
+            async def _main_ready() -> bool:
+                return any(
+                    call.get("tools") is not None
+                    for call in llm.calls[before:]
+                )
+
+            await _wait_until(
+                _main_ready, timeout=8.0, label=f"prompt {label}"
+            )
+            main_calls = [
+                call
+                for call in llm.calls[before:]
+                if call.get("tools") is not None
+            ]
+            return str(
+                main_calls[-1]["messages"][-1].get("content") or ""
+            )
+
+        async def _wait_self_sent(
+            account_id: str, needle: str
+        ) -> None:
+            async def _stored() -> bool:
+                return any(
+                    event.get("visibility") == "self_sent"
+                    and needle in str(event.get("content") or "")
+                    for event in _session_events(
+                        actors[account_id].store
+                    )
+                )
+
+            await _wait_until(
+                _stored, timeout=8.0, label=f"self_sent {needle}"
+            )
+
+        def _actor_row(
+            snapshot: dict[str, Any], bot: dict[str, Any]
+        ) -> dict[str, Any]:
+            return next(
+                actor
+                for actor in snapshot["actors"]
+                if actor["actorType"] == "bot"
+                and actor["actorId"] == bot["id"]
+            )
+
+        # ------------------------------------------------------------------
+        # 11:30 - A (苏禾) is retouching photos at home, personal stable only.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms
+        ctx_setup = _ctx(
+            channel_type=CHANNEL_GROUP,
+            channel_id=group_id,
+            label="群聊「连续剧情群」",
+            user_id=user_id,
+        )
+        await actors["xiaohe"].world_tools.update_my_presence(
+            location="家",
+            activity="修图",
+            tier="stable",
+            ttl_minutes=240,
+            home_location="城南老小区单间",
+            home_activity="宅家休息",
+            routine_slots=[
+                {
+                    "start": "23:30",
+                    "end": "07:30",
+                    "location": "夜间网吧",
+                    "activity": "通宵打游戏",
+                },
+                {
+                    "start": "07:30",
+                    "end": "23:30",
+                    "location": "科技园工位",
+                    "activity": "写代码上班",
+                },
+            ],
+            ctx=ctx_setup,
+        )
+        await actors["nanzhi"].world_tools.update_my_presence(
+            location="南枝的小屋",
+            activity="听歌",
+            tier="stable",
+            ttl_minutes=240,
+            home_location="南枝的小屋",
+            home_activity="听歌",
+            ctx=ctx_setup,
+        )
+        await actors["chengsha"].world_tools.update_my_presence(
+            location="程飒的书房",
+            activity="打游戏",
+            tier="stable",
+            ttl_minutes=240,
+            home_location="程飒的书房",
+            home_activity="打游戏",
+            ctx=ctx_setup,
+        )
+        view_a_1130 = await _view(xiaohe)
+        assert view_a_1130["self"]["location"] == "家"
+        assert view_a_1130["self"]["activity"] == "修图"
+        assert view_a_1130["physicalScene"] is None
+        assert view_a_1130["virtualScene"] is None
+        llms["xiaohe"].reply_text = "在家修图呢。"
+        prompt_a_1130 = await _capture_prompt(
+            "xiaohe", "苏禾你现在在干嘛？", "1130-a"
+        )
+        assert "<world>" in prompt_a_1130
+        assert "你在家修图。" in prompt_a_1130
+        assert "南枝" not in prompt_a_1130
+        assert "程飒" not in prompt_a_1130
+        assert "城西火锅店" not in prompt_a_1130
+
+        # ------------------------------------------------------------------
+        # 11:35 - group alternatives: coffee vs hotpot must not mis-coalesce.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 5 * 60 * 1000
+        choice_text = "大家想想喝咖啡还是吃火锅？"
+        choice_msg_id = await _send_group(choice_text, "story-1135-choice")
+        ctx_choice = _group_ctx(choice_msg_id, choice_text)
+        coffee = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "user", "actorId": user_id}],
+            mode="physical",
+            location="城西咖啡馆",
+            activity="喝咖啡",
+            ttl_minutes=90,
+            join_policy="partial_ok",
+            ctx=ctx_choice,
+        )
+        hotpot_option = await actors["nanzhi"].world_tools.propose_activity(
+            targets=[{"actorType": "user", "actorId": user_id}],
+            mode="physical",
+            location="城东火锅店",
+            activity="吃火锅",
+            ttl_minutes=90,
+            join_policy="partial_ok",
+            ctx=ctx_choice,
+        )
+        assert coffee.get("ok") is True and hotpot_option.get("ok") is True
+        assert coffee["coalesced"] is False
+        assert hotpot_option["coalesced"] is False
+        assert coffee["proposal"]["id"] != hotpot_option["proposal"]["id"]
+        assert coffee["proposal"]["location"] == "城西咖啡馆"
+        assert hotpot_option["proposal"]["location"] == "城东火锅店"
+        options_snapshot = await _inspect()
+        assert options_snapshot["scenes"] == []
+        option_rows = {
+            proposal["id"]: proposal
+            for proposal in options_snapshot["proposals"]
+            if proposal["id"]
+            in {
+                coffee["proposal"]["id"],
+                hotpot_option["proposal"]["id"],
+            }
+        }
+        assert set(option_rows) == {
+            coffee["proposal"]["id"],
+            hotpot_option["proposal"]["id"],
+        }
+        assert all(
+            proposal["status"] == "proposed"
+            for proposal in option_rows.values()
+        )
+
+        # ------------------------------------------------------------------
+        # 11:36-11:40 - explicit dinner invite commits A + B physical scene.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 6 * 60 * 1000
+        dinner_text = "那就去城西火锅店吃火锅吧"
+        dinner_msg_id = await _send_group(dinner_text, "story-1136-dinner")
+        ctx_dinner = _group_ctx(dinner_msg_id, dinner_text)
+        dinner_prop = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": nanzhi["id"]}],
+            mode="physical",
+            location="城西火锅店",
+            activity="吃火锅",
+            ttl_minutes=120,
+            join_policy="partial_ok",
+            ctx=ctx_dinner,
+        )
+        assert dinner_prop.get("ok") is True
+        assert dinner_prop["coalesced"] is False
+        dinner_prop_id = dinner_prop["proposal"]["id"]
+        clock_state["now"] = base_ms + 10 * 60 * 1000
+        dinner_accept = await actors["nanzhi"].world_tools.respond_proposal(
+            proposal_id=dinner_prop_id,
+            decision="accept",
+            ctx=ctx_dinner,
+        )
+        assert dinner_accept.get("ok") is True
+        snapshot = await _inspect()
+        dinner_scene = next(
+            scene
+            for scene in snapshot["scenes"]
+            if scene["location"] == "城西火锅店"
+            and scene["activity"] == "吃火锅"
+        )
+        dinner_scene_id = str(dinner_scene["id"])
+        dinner_expires_at = clock_state["now"] + 120 * 60 * 1000
+        assert int(dinner_scene["expiresAt"]) == dinner_expires_at
+        assert {
+            member["actorId"] for member in dinner_scene["members"]
+        } == {xiaohe["id"], nanzhi["id"]}
+        view_c_1140 = await _view(chengsha)
+        assert view_c_1140["physicalScene"] is None
+        assert view_c_1140["virtualScene"] is None
+        view_c_1140_text = json.dumps(view_c_1140, ensure_ascii=False)
+        assert "城西火锅店" not in view_c_1140_text
+        assert "苏禾" not in view_c_1140_text
+        assert "南枝" not in view_c_1140_text
+        llms["chengsha"].reply_text = "在书房打游戏呢。"
+        prompt_c_1140 = await _capture_prompt(
+            "chengsha", "程飒你现在在干嘛？", "1140-c"
+        )
+        assert "<world>" in prompt_c_1140
+        assert "你在程飒的书房打游戏。" in prompt_c_1140
+        assert "城西火锅店" not in prompt_c_1140
+        assert "苏禾" not in prompt_c_1140
+        assert "南枝" not in prompt_c_1140
+
+        # ------------------------------------------------------------------
+        # 12:15 - A takes a 15m phone call transient; dinner timer untouched.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 45 * 60 * 1000
+        await actors["xiaohe"].world_tools.update_my_presence(
+            location="走廊",
+            activity="接电话",
+            tier="transient",
+            ttl_minutes=15,
+            ctx=ctx_dinner,
+        )
+        view_a_1215 = await _view(xiaohe)
+        assert view_a_1215["self"]["location"] == "走廊"
+        assert view_a_1215["self"]["activity"] == "接电话"
+        assert view_a_1215["self"]["tier"] == "transient"
+        assert view_a_1215["self"]["personalLocation"] == "家"
+        assert view_a_1215["self"]["personalActivity"] == "修图"
+        assert view_a_1215["physicalScene"]["id"] == dinner_scene_id
+        assert (
+            int(view_a_1215["physicalScene"]["expiresAt"])
+            == dinner_expires_at
+        )
+        assert view_a_1215["virtualScene"] is None
+        snapshot = await _inspect()
+        actor_a_row = _actor_row(snapshot, xiaohe)
+        assert actor_a_row["personalLocation"] == "家"
+        assert actor_a_row["personalActivity"] == "修图"
+        assert actor_a_row["transientLocation"] == "走廊"
+        assert actor_a_row["transientActivity"] == "接电话"
+        assert (
+            int(actor_a_row["transientExpiresAt"])
+            == clock_state["now"] + 15 * 60 * 1000
+        )
+        llms["xiaohe"].reply_text = "接个电话，稍等。"
+        prompt_a_1215 = await _capture_prompt(
+            "xiaohe", "苏禾你还好吗？", "1215-a"
+        )
+        assert (
+            "你正在接电话（暂离，稍后回到城西火锅店和南枝吃火锅）。"
+            in prompt_a_1215
+        )
+        assert "城西火锅店" in prompt_a_1215
+        assert "南枝" in prompt_a_1215
+
+        # ------------------------------------------------------------------
+        # 12:30 - transient expires, C starts virtual link with A + B; dual
+        # physical dinner + virtual co-play coexist; C still cannot see café.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 60 * 60 * 1000
+        virtual_text = "来一起连麦吧？"
+        virtual_msg_id = await _send_group(
+            virtual_text, "story-1230-virtual"
+        )
+        ctx_virtual = _group_ctx(virtual_msg_id, virtual_text)
+        virtual_prop = await actors[
+            "chengsha"
+        ].world_tools.propose_activity(
+            targets=[
+                {"actorType": "bot", "actorId": xiaohe["id"]},
+                {"actorType": "bot", "actorId": nanzhi["id"]},
+            ],
+            mode="virtual",
+            location="线上语音房",
+            activity="连麦开黑",
+            ttl_minutes=20,
+            join_policy="partial_ok",
+            ctx=ctx_virtual,
+        )
+        assert virtual_prop.get("ok") is True
+        virtual_prop_id = virtual_prop["proposal"]["id"]
+        await actors["xiaohe"].world_tools.respond_proposal(
+            proposal_id=virtual_prop_id,
+            decision="accept",
+            ctx=ctx_virtual,
+        )
+        await actors["nanzhi"].world_tools.respond_proposal(
+            proposal_id=virtual_prop_id,
+            decision="accept",
+            ctx=ctx_virtual,
+        )
+        snapshot = await _inspect()
+        virtual_scene = next(
+            scene
+            for scene in snapshot["scenes"]
+            if scene["mode"] == "virtual"
+            and scene["location"] == "线上语音房"
+        )
+        virtual_scene_id = str(virtual_scene["id"])
+        virtual_expires_at = clock_state["now"] + 20 * 60 * 1000
+        assert int(virtual_scene["expiresAt"]) == virtual_expires_at
+        assert {
+            member["actorId"] for member in virtual_scene["members"]
+        } == {xiaohe["id"], nanzhi["id"], chengsha["id"]}
+        view_a_1230 = await _view(xiaohe)
+        assert view_a_1230["self"]["tier"] != "transient"
+        assert view_a_1230["self"]["location"] == "城西火锅店"
+        assert view_a_1230["self"]["activity"] == "吃火锅"
+        assert view_a_1230["physicalScene"]["id"] == dinner_scene_id
+        assert (
+            int(view_a_1230["physicalScene"]["expiresAt"])
+            == dinner_expires_at
+        )
+        assert view_a_1230["virtualScene"]["id"] == virtual_scene_id
+        assert view_a_1230["scene"]["id"] == dinner_scene_id
+        view_b_1230 = await _view(nanzhi)
+        assert view_b_1230["physicalScene"]["id"] == dinner_scene_id
+        assert view_b_1230["virtualScene"]["id"] == virtual_scene_id
+        view_c_1230 = await _view(chengsha)
+        assert view_c_1230["physicalScene"] is None
+        assert view_c_1230["virtualScene"]["id"] == virtual_scene_id
+        assert view_c_1230["self"]["location"] == "程飒的书房"
+        virtual_c_companions = {
+            item["actorId"]
+            for item in view_c_1230["virtualScene"]["companions"]
+        }
+        assert virtual_c_companions == {xiaohe["id"], nanzhi["id"]}
+        view_c_1230_text = json.dumps(view_c_1230, ensure_ascii=False)
+        assert "城西火锅店" not in view_c_1230_text
+        assert "吃火锅" not in view_c_1230_text
+        llms["chengsha"].reply_text = "连麦听得见。"
+        prompt_c_1230 = await _capture_prompt(
+            "chengsha", "程飒连麦听得见吗？", "1230-c"
+        )
+        assert "<world>" in prompt_c_1230
+        assert "程飒的书房" in prompt_c_1230
+        assert "连麦开黑" in prompt_c_1230
+        assert "苏禾" in prompt_c_1230 and "南枝" in prompt_c_1230
+        assert "城西火锅店" not in prompt_c_1230
+        assert "吃火锅" not in prompt_c_1230
+        llms["xiaohe"].reply_text = "还在火锅店呢。"
+        prompt_a_1230 = await _capture_prompt(
+            "xiaohe", "苏禾你那边怎么样？", "1230-a"
+        )
+        assert "你在城西火锅店和南枝吃火锅；同时正和" in prompt_a_1230
+        assert "连麦开黑" in prompt_a_1230
+        assert "程飒" in prompt_a_1230
+        assert "接电话" not in prompt_a_1230
+
+        # ------------------------------------------------------------------
+        # 12:40 - leave_mode="virtual" ends the link; physical dinner remains.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 70 * 60 * 1000
+        for account_id in ("chengsha", "xiaohe", "nanzhi"):
+            leave_result = await actors[
+                account_id
+            ].world_tools.update_my_presence(
+                leave_scene=True,
+                leave_mode="virtual",
+                ctx=ctx_virtual,
+            )
+            assert leave_result.get("ok") is True
+        view_a_1240 = await _view(xiaohe)
+        assert view_a_1240["virtualScene"] is None
+        assert view_a_1240["physicalScene"]["id"] == dinner_scene_id
+        assert view_a_1240["physicalScene"]["location"] == "城西火锅店"
+        assert view_a_1240["scene"]["id"] == dinner_scene_id
+        view_b_1240 = await _view(nanzhi)
+        assert view_b_1240["virtualScene"] is None
+        assert view_b_1240["physicalScene"]["id"] == dinner_scene_id
+        view_c_1240 = await _view(chengsha)
+        assert view_c_1240["virtualScene"] is None
+        assert view_c_1240["physicalScene"] is None
+        snapshot = await _inspect()
+        assert all(
+            scene["mode"] != "virtual" for scene in snapshot["scenes"]
+        )
+        assert _actor_row(snapshot, xiaohe)["physicalSceneId"] == dinner_scene_id
+        assert _actor_row(snapshot, xiaohe)["virtualSceneId"] is None
+        assert _actor_row(snapshot, nanzhi)["physicalSceneId"] == dinner_scene_id
+        assert _actor_row(snapshot, nanzhi)["virtualSceneId"] is None
+
+        # ------------------------------------------------------------------
+        # 13:00 - B leaves dinner first; A refreshes cache via WS notice with
+        # zero session-event pollution and zero LLM grab.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 90 * 60 * 1000
+        a_adapter = manager.adapters["xiaohe"]
+        a_adapter.consume_recent_world_notices()
+        await a_adapter.get_world_view("Asia/Shanghai")
+        assert a_adapter._world_view_cache is not None
+        a_llm_calls_before_leave = len(llms["xiaohe"].calls)
+        a_events_before_leave = _session_events(actors["xiaohe"].store)
+        await actors["nanzhi"].world_tools.update_my_presence(
+            location="南枝的小屋",
+            activity="听歌",
+            tier="stable",
+            ttl_minutes=240,
+            leave_scene=True,
+            leave_mode="physical",
+            ctx=ctx_dinner,
+        )
+        await _wait_until(
+            lambda: any(
+                "南枝" in str(notice)
+                and "离开" in str(notice)
+                and "城西火锅店" in str(notice)
+                for notice in a_adapter.recent_world_notices
+            ),
+            timeout=8.0,
+            label="A receives B leaves dinner notice",
+        )
+        await asyncio.sleep(0.25)
+        assert a_adapter._world_view_cache is None
+        assert a_adapter.world_view is None
+        assert len(llms["xiaohe"].calls) == a_llm_calls_before_leave
+        assert _session_events(actors["xiaohe"].store) == a_events_before_leave
+        assert any(
+            "南枝先离开了城西火锅店" in str(notice)
+            for notice in a_adapter.recent_world_notices
+        )
+        a_audits = actors["xiaohe"].store.list_audit_logs(
+            event_type="world_ws_event"
+        )
+        assert any(
+            item["detail"].get("event") == "world.scene.updated"
+            and "离开" in str(item["detail"].get("notice") or "")
+            for item in a_audits
+        )
+        llms["xiaohe"].reply_text = "还在火锅店呢。"
+        prompt_a_1300 = await _capture_prompt(
+            "xiaohe", "苏禾火锅吃得怎么样？", "1300-a"
+        )
+        assert "南枝先离开了城西火锅店" in prompt_a_1300
+        assert "城西火锅店" in prompt_a_1300
+        assert a_adapter.recent_world_notices == []
+
+        # ------------------------------------------------------------------
+        # 13:15 - B tells user privately about the bookstore; A never knows.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 105 * 60 * 1000
+        llms["nanzhi"].reply_text = "我到书店了。"
+        prompt_b_1315 = await _capture_prompt(
+            "nanzhi", "南枝你到书店了吗？", "1315-b"
+        )
+        await _wait_self_sent("nanzhi", "我到书店了")
+        b_world_section = prompt_b_1315.split("<world>", 1)[-1].split(
+            "</world>", 1
+        )[0]
+        assert "书店" not in b_world_section
+        assert "你在南枝的小屋听歌。" in b_world_section
+        assert any(
+            "书店" in str(event.get("content") or "")
+            for event in _session_events(actors["nanzhi"].store)
+            if event.get("visibility") == "self_sent"
+        )
+        assert "书店" not in json.dumps(
+            _session_events(actors["xiaohe"].store), ensure_ascii=False
+        )
+        view_a_1315 = await _view(xiaohe)
+        assert "书店" not in json.dumps(view_a_1315, ensure_ascii=False)
+        view_b_1315 = await _view(nanzhi)
+        assert "书店" not in json.dumps(view_b_1315, ensure_ascii=False)
+        llms["xiaohe"].reply_text = "不知道呢。"
+        prompt_a_1315 = await _capture_prompt(
+            "xiaohe", "你猜南枝现在在哪？", "1315-a"
+        )
+        assert "书店" not in prompt_a_1315
+
+        # ------------------------------------------------------------------
+        # 14:00-14:10 - stale exhibition invite must never pull A out of movie.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 150 * 60 * 1000
+        expo_text = "下午一起去看展吗？"
+        expo_msg_id = await _send_group(expo_text, "story-1400-expo")
+        ctx_expo = _group_ctx(expo_msg_id, expo_text)
+        expo = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": nanzhi["id"]}],
+            mode="physical",
+            location="美术馆",
+            activity="看展",
+            ttl_minutes=120,
+            join_policy="partial_ok",
+            ctx=ctx_expo,
+        )
+        assert expo.get("ok") is True
+        assert expo["coalesced"] is False
+        expo_id = expo["proposal"]["id"]
+
+        clock_state["now"] = base_ms + 155 * 60 * 1000
+        movie_text = "那改去看电影吧"
+        movie_msg_id = await _send_group(movie_text, "story-1405-movie")
+        ctx_movie = _group_ctx(movie_msg_id, movie_text)
+        movie_prop = await actors["xiaohe"].world_tools.propose_activity(
+            targets=[{"actorType": "bot", "actorId": chengsha["id"]}],
+            mode="physical",
+            location="电影院",
+            activity="看电影",
+            ttl_minutes=120,
+            join_policy="partial_ok",
+            ctx=ctx_movie,
+        )
+        assert movie_prop.get("ok") is True
+        movie_id = movie_prop["proposal"]["id"]
+        await actors["chengsha"].world_tools.respond_proposal(
+            proposal_id=movie_id,
+            decision="accept",
+            ctx=ctx_movie,
+        )
+        snapshot = await _inspect()
+        movie_scene = next(
+            scene
+            for scene in snapshot["scenes"]
+            if scene["location"] == "电影院"
+            and scene["activity"] == "看电影"
+        )
+        movie_scene_id = str(movie_scene["id"])
+        assert {
+            member["actorId"] for member in movie_scene["members"]
+        } == {xiaohe["id"], chengsha["id"]}
+        expo_row = next(
+            proposal
+            for proposal in snapshot["proposals"]
+            if proposal["id"] == expo_id
+        )
+        assert expo_row["status"] == "cancelled"
+
+        clock_state["now"] = base_ms + 160 * 60 * 1000
+        late_expo = await actors["nanzhi"].world_tools.respond_proposal(
+            proposal_id=expo_id,
+            decision="accept",
+            ctx=ctx_expo,
+        )
+        assert late_expo.get("ok") is True
+        assert late_expo.get("scene") is None
+        assert late_expo.get("ignored") is True
+        assert late_expo.get("reason") == "proposal_cancelled"
+        snapshot = await _inspect()
+        assert all(
+            scene["location"] != "美术馆" for scene in snapshot["scenes"]
+        )
+        view_a_1410 = await _view(xiaohe)
+        assert view_a_1410["physicalScene"]["id"] == movie_scene_id
+        assert view_a_1410["physicalScene"]["location"] == "电影院"
+        assert view_a_1410["physicalScene"]["activity"] == "看电影"
+        assert view_a_1410["self"]["location"] == "电影院"
+        view_b_1410 = await _view(nanzhi)
+        assert view_b_1410["physicalScene"] is None
+        assert "美术馆" not in json.dumps(view_b_1410, ensure_ascii=False)
+
+        # ------------------------------------------------------------------
+        # +72 hours - all scenes/transient settle cleanly to home/routine
+        # baselines; no old dinner/movie/transient is ever revived.
+        # ------------------------------------------------------------------
+        clock_state["now"] = base_ms + 72 * 60 * 60 * 1000
+        snapshot = await _inspect()
+        assert snapshot["scenes"] == []
+        for bot in (xiaohe, nanzhi, chengsha):
+            row = _actor_row(snapshot, bot)
+            assert row["physicalSceneId"] is None
+            assert row["virtualSceneId"] is None
+            assert row["sceneId"] is None
+            assert row["transientLocation"] is None
+            assert row["transientActivity"] is None
+            assert row["transientExpiresAt"] is None
+        view_a_3d = await _view(xiaohe)
+        assert view_a_3d["physicalScene"] is None
+        assert view_a_3d["virtualScene"] is None
+        assert view_a_3d["scene"] is None
+        assert view_a_3d["self"]["location"] == "科技园工位"
+        assert view_a_3d["self"]["activity"] == "写代码上班"
+        assert view_a_3d["self"]["tier"] != "transient"
+        view_b_3d = await _view(nanzhi)
+        assert view_b_3d["physicalScene"] is None
+        assert view_b_3d["virtualScene"] is None
+        assert view_b_3d["scene"] is None
+        assert view_b_3d["self"]["location"] == "南枝的小屋"
+        assert view_b_3d["self"]["activity"] == "听歌"
+        assert view_b_3d["self"]["tier"] != "transient"
+        view_c_3d = await _view(chengsha)
+        assert view_c_3d["physicalScene"] is None
+        assert view_c_3d["virtualScene"] is None
+        assert view_c_3d["scene"] is None
+        assert view_c_3d["self"]["location"] == "程飒的书房"
+        assert view_c_3d["self"]["activity"] == "打游戏"
+        assert view_c_3d["self"]["tier"] != "transient"
+        manager.adapters["xiaohe"].consume_recent_world_notices()
+        llms["xiaohe"].reply_text = "在工位写代码呢。"
+        prompt_a_3d = await _capture_prompt(
+            "xiaohe", "你现在在哪？", "3d-a"
+        )
+        assert "<world>" in prompt_a_3d
+        assert "你在科技园工位写代码上班。" in prompt_a_3d
+        for stale in (
+            "城西火锅店",
+            "吃火锅",
+            "电影院",
+            "看电影",
+            "美术馆",
+            "看展",
+            "接电话",
+        ):
+            assert stale not in prompt_a_3d
+    finally:
+        if manager is not None:
+            try:
+                await manager.stop()
+            except Exception:  # noqa: BLE001, S110
+                pass
+        await http.aclose()
+        await _stop_uvicorn(server, server_task)
+        os.environ.clear()
+        os.environ.update(env_snapshot)
