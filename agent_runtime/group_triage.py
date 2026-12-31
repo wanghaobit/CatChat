@@ -428,7 +428,7 @@ class GroupTriageEngine:
     ) -> bool:
         if not is_group_channel(channel_type) and channel_type != "onebot":
             return False
-        trigger_from_bot, bots_since, drive, content = (
+        trigger_from_bot, _bots_since, drive, content = (
             self._context_flags(batch_events, social_context)
         )
         if not trigger_from_bot or drive > 40:
