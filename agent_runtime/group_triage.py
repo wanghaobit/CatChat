@@ -424,6 +424,14 @@ class GroupTriageEngine:
             f"（当前 bots_since_last_user={bots_since}, "
             f"turn_continuation_drive={drive}）\n"
         )
+        non_repeat_rule = (
+            "【发言非重复性硬性原则】先仔细核对当前批次与近期上下文里"
+            "前面刚发言的群友是否已经回答了核心问题或表达了相近观点。"
+            "如果意思已经说得差不多，且你没有真正的新视角或增量信息，"
+            "必须直接判 social_fit = \"already_covered\"、"
+            "action = \"silent\"，绝不复述！"
+            "只有确实能带来不同的新角度、事实补充或必要修正时才可发言。\n"
+        )
         system_prompt = (
             "你是一个真实聊天社群成员的内部直觉评估器，负责判断“我现在要不要说话”。\n"
             "你要结合下面的 SOUL 人格设定、最近聊天上下文、本轮新消息和社交态势，"
@@ -449,6 +457,7 @@ class GroupTriageEngine:
             f"feed_reply_threshold={feed_threshold}，"
             f"turn_continuation_drive={drive}。\n"
             f"{anti_ball_rule}"
+            f"{non_repeat_rule}"
             f"Schema: {json.dumps(TRIAGE_JSON_SCHEMA, ensure_ascii=False)}\n\n"
             f"[SOUL]\n{soul_excerpt or '（无人格设定，按自然好友直觉判断）'}"
         )

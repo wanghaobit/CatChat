@@ -207,6 +207,7 @@ class CatChatAdapter(ChannelAdapter):
         self._started = False
         self._conversation_types: dict[str, str] = {}
         self._conversation_labels: dict[str, str] = {}
+        self._conversation_members: dict[str, list[dict[str, Any]]] = {}
         self.status_emoji = str(
             getattr(bot_config, "status_emoji", "") or ""
         )
@@ -861,6 +862,13 @@ class CatChatAdapter(ChannelAdapter):
         )
         self._conversation_types[conv_id] = channel_type
         self._conversation_labels[conv_id] = channel_label
+        raw_members = conversation.get("members")
+        if conv_id and isinstance(raw_members, list):
+            self._conversation_members[conv_id] = [
+                dict(member)
+                for member in raw_members
+                if isinstance(member, Mapping)
+            ]
         attachment = message.get("attachment")
         attachments = (
             await self._prepare_attachments([attachment])
@@ -1584,6 +1592,13 @@ class CatChatAdapter(ChannelAdapter):
                         self._conversation_types[conv_id],
                         self.server_bot_id,
                     )
+                    members = conv.get("members")
+                    if isinstance(members, list):
+                        self._conversation_members[conv_id] = [
+                            dict(member)
+                            for member in members
+                            if isinstance(member, Mapping)
+                        ]
         return result
 
     async def resolve_channel_alias(self, alias: str) -> dict[str, Any] | None:
@@ -1601,12 +1616,18 @@ class CatChatAdapter(ChannelAdapter):
         )
         if matched is None:
             return None
+        if isinstance(matched, Mapping) and matched.get("ok") is False:
+            return dict(matched)
         mapped_type = _channel_type_from_conv(matched) or CHANNEL_GROUP
         title = matched.get("title")
         if is_group_channel(mapped_type):
-            label = f"群聊「{title}」" if title else _conv_label(matched, alias)
+            label = (
+                f"群聊「{title}」"
+                if title
+                else _conv_label(matched, alias, self.server_bot_id)
+            )
         else:
-            label = _conv_label(matched, alias)
+            label = _conv_label(matched, alias, self.server_bot_id)
         return {
             "id": str(matched.get("id") or ""),
             "type": mapped_type,

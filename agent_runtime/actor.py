@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import random
+import re
 import time
 import uuid
 from collections.abc import Mapping
@@ -28,6 +29,7 @@ from .llm_client import LLMResponse, LLMUsage
 from .memory_curator import MemoryCurator
 from .prompt_builder import (
     FEED_MENTION_DIRECTIVE,
+    GROUP_NON_REPEAT_DIRECTIVE,
     PromptBuilder,
     turn_continuation_instruction,
 )
@@ -138,6 +140,70 @@ def _special_batch_event_info(batch: list[Any]) -> dict[str, Any]:
         "special_metas": special_metas,
         "directive_meta": special_metas[-1] if special_metas else None,
     }
+
+
+def _extract_member_names(value: Any) -> list[str]:
+    names: list[str] = []
+    if value is None:
+        return names
+    if isinstance(value, str):
+        for part in re.split(r"[,，、;；\n]+", value):
+            cleaned = part.strip()
+            if cleaned:
+                names.append(cleaned)
+    elif isinstance(value, Mapping):
+        profile = value.get("profile")
+        profiles: list[Any] = []
+        if isinstance(profile, Mapping):
+            profiles.append(profile)
+        profiles.append(value)
+        added = False
+        for item in profiles:
+            if not isinstance(item, Mapping):
+                continue
+            for key in ("displayName", "name", "username", "accountId"):
+                raw = item.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    names.append(raw.strip())
+                    added = True
+        if not added:
+            members = value.get("members")
+            if isinstance(members, (list, tuple)):
+                for member in members:
+                    names.extend(_extract_member_names(member))
+            else:
+                for nested in value.values():
+                    if isinstance(nested, (list, tuple, Mapping)):
+                        names.extend(_extract_member_names(nested))
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            names.extend(_extract_member_names(item))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    return deduped
+
+
+def _format_group_members_hint(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ""
+        if "本群成员" in stripped or "当前成员" in stripped:
+            return (
+                stripped
+                if stripped.endswith(("；", ";"))
+                else f"{stripped}；"
+            )
+    names = _extract_member_names(value)
+    if not names:
+        return ""
+    return f"本群成员：{'、'.join(names)}；"
 
 
 class BotActor:
@@ -744,7 +810,10 @@ class BotActor:
             or bool(_event_meta(event).get("is_mandatory_reply"))
             for event in events
         )
-        if is_group_channel(channel_type) or channel_type == "onebot":
+        if is_group_channel(channel_type) or str(channel_type).lower() in {
+            "onebot",
+            "group",
+        }:
             return 2 if mentioned else 3
         if channel_type == "feed":
             return 4
@@ -1482,6 +1551,9 @@ class BotActor:
         social_context: dict[str, Any],
         latest_meta: dict[str, Any],
         special_metas: list[dict[str, Any]] | None = None,
+        group_members: Any = None,
+        members_hint: str | None = None,
+        **kwargs: Any,
     ) -> str:
         bots_since = social_context.get("bots_since_last_user", 0)
         try:
@@ -1578,6 +1650,49 @@ class BotActor:
                 "不发言请调用 stay_silent(reason)。禁止输出内部思考过程。"
             )
         rendered = " | ".join(parts) + "\n" + action
+        if is_group_channel(channel_type) or str(channel_type).lower() in {
+            "onebot",
+            "group",
+        }:
+            member_source = members_hint if members_hint is not None else group_members
+            if member_source is None:
+                for key in (
+                    "member_names",
+                    "group_member_names",
+                    "member_list",
+                    "channel_members",
+                    "conversation_members",
+                    "members",
+                ):
+                    if key in kwargs and kwargs.get(key) is not None:
+                        member_source = kwargs.get(key)
+                        break
+            if member_source is None:
+                for container in (social_context, latest_meta):
+                    if not isinstance(container, Mapping):
+                        continue
+                    for key in (
+                        "group_members",
+                        "members",
+                        "conversation_members",
+                        "member_names",
+                        "members_hint",
+                    ):
+                        if container.get(key) is not None:
+                            member_source = container.get(key)
+                            break
+                    if member_source is not None:
+                        break
+            members_part = _format_group_members_hint(member_source)
+            rendered += (
+                "\n"
+                f"当前所在会话：{channel_label}（{members_part}"
+                "调用 send_reply 会直接发往本群）。"
+                "你可以自然延续在私聊或其他群的记忆，但要分清此刻正身处哪一个群、"
+                "在场都有谁，不要把当前群名或成员搞混。"
+            )
+            if GROUP_NON_REPEAT_DIRECTIVE not in rendered:
+                rendered += "\n" + GROUP_NON_REPEAT_DIRECTIVE
         if is_group_channel(channel_type) or channel_type in {"feed", "onebot"}:
             rendered = (
                 rendered
@@ -1645,6 +1760,86 @@ class BotActor:
             )
         return rendered
 
+    async def _resolve_group_member_names(
+        self,
+        adapter: Any,
+        ctx: TurnContext,
+        latest_meta: Mapping[str, Any] | None = None,
+    ) -> list[str]:
+        found: list[str] = []
+
+        def add(value: Any) -> None:
+            for name in _extract_member_names(value):
+                if name not in found:
+                    found.append(name)
+
+        if isinstance(latest_meta, Mapping):
+            for key in (
+                "group_members",
+                "members",
+                "conversation_members",
+                "member_names",
+            ):
+                if latest_meta.get(key):
+                    add(latest_meta.get(key))
+            conversation = latest_meta.get("conversation")
+            if isinstance(conversation, Mapping):
+                add(conversation.get("members"))
+        if found or adapter is None:
+            return found
+        # Prefer adapter conversation caches populated by inbound frames or
+        # previous conversation-list fetches.
+        for attr in (
+            "_conversation_members",
+            "conversation_members",
+            "_members_cache",
+            "members_cache",
+        ):
+            cache = getattr(adapter, attr, None)
+            if isinstance(cache, Mapping):
+                if ctx.channel_id in cache:
+                    add(cache.get(ctx.channel_id))
+                    if found:
+                        return found
+                for value in cache.values():
+                    if (
+                        isinstance(value, Mapping)
+                        and str(value.get("id") or "") == str(ctx.channel_id)
+                    ):
+                        add(value.get("members"))
+                        if found:
+                            return found
+        conversations: Any = None
+        getter = getattr(adapter, "get_conversations", None)
+        if callable(getter):
+            try:
+                result = getter()
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, Mapping) and isinstance(
+                    result.get("conversations"), list
+                ):
+                    result = result["conversations"]
+                if isinstance(result, list):
+                    conversations = result
+            except Exception:  # noqa: BLE001 - member hint is best effort
+                conversations = None
+        if conversations is None:
+            attr = getattr(adapter, "conversations", None)
+            if isinstance(attr, Mapping):
+                conversations = list(attr.values())
+            elif isinstance(attr, list):
+                conversations = attr
+        if isinstance(conversations, list):
+            for conv in conversations:
+                if (
+                    isinstance(conv, Mapping)
+                    and str(conv.get("id") or "") == str(ctx.channel_id)
+                ):
+                    add(conv.get("members"))
+                    break
+        return found
+
     async def _run_phase2(
         self,
         ctx: TurnContext,
@@ -1707,6 +1902,12 @@ class BotActor:
             }
             if special_metas:
                 directive_kwargs["special_metas"] = special_metas
+            if is_group_channel(ctx.channel_type) or str(ctx.channel_type).lower() in {"onebot", "group"}:
+                directive_kwargs["group_members"] = (
+                    await self._resolve_group_member_names(
+                        adapter, ctx, latest_meta
+                    )
+                )
             directive = self._render_turn_directive(**directive_kwargs)
             running_jobs = await self._running_jobs_snapshot()
             social = getattr(self.bot_config, "social", None)

@@ -989,27 +989,30 @@ def _print_gateway_summary(
     print()
     print("==============================================================")
     print(" CatChat v2 网关运行摘要")
-    print(f" 本机 API 地址     : http://127.0.0.1:{server_port}")
-    print(f" {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}")
+    print(f"  本机 API 地址     : http://127.0.0.1:{server_port}")
+    print(f"  {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}")
     if ngrok_url:
         print(
-            f" {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
+            f"  {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
         )
-    if public_url:
-        print(f" 公网穿透地址     : {public_url}")
+    if public_url and (
+        not ngrok_url
+        or public_url.rstrip("/") != ngrok_url.rstrip("/")
+    ):
+        print(f"  公网穿透地址     : {public_url}")
     if explicit_public and explicit_public != public_url:
-        print(f" 公网地址         : {explicit_public}")
-    print(f" 控制总线地址     : {control_url}")
-    print(f" chat_server PID  : {server_pid}")
-    print(f" agent_runtime PID: {runtime_pid}")
+        print(f"  公网地址         : {explicit_public}")
+    print(f"  控制总线地址     : {control_url}")
+    print(f"  chat_server PID  : {server_pid}")
+    print(f"  agent_runtime PID: {runtime_pid}")
     if ngrok_pid is not None:
-        print(f" ngrok PID        : {ngrok_pid}")
-    print(f" chat_server 日志 : {paths.server_log}")
-    print(f" agent_runtime日志: {paths.runtime_log}")
+        print(f"  ngrok PID        : {ngrok_pid}")
+    print(f"  chat_server 日志 : {paths.server_log}")
+    print(f"  agent_runtime日志: {paths.runtime_log}")
     if ngrok_pid is not None:
-        print(f" ngrok 日志       : {paths.ngrok_log}")
-    print(" 常用命令         : catchat status | catchat stop")
-    print(" 提示：输入 `catchat` 随时唤醒终端版（热附着共享单 Session）")
+        print(f"  ngrok 日志       : {paths.ngrok_log}")
+    print("  常用命令         : catchat status | catchat stop")
+    print("  提示：输入 `catchat` 随时唤醒终端版（热附着共享单 Session）")
     print("==============================================================")
 
 
@@ -1315,13 +1318,16 @@ def _gateway_status(
         )
     print(f"  本机 API 地址 : http://127.0.0.1:{server_port}")
     print(
-        f" {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}"
+        f"  {cli_t(lang, 'launcher.status.lan', url=lan_url).strip()}"
     )
     if ngrok_url:
         print(
-            f" {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
+            f"  {cli_t(lang, 'launcher.status.ngrok', url=ngrok_url).strip()}"
         )
-    if public_url:
+    if public_url and (
+        not ngrok_url
+        or public_url.rstrip("/") != ngrok_url.rstrip("/")
+    ):
         print(f"  公网穿透地址 : {public_url}")
     if explicit_public and explicit_public != public_url:
         print(f"  公网地址     : {explicit_public}")

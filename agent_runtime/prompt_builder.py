@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .bot_workspace import BotWorkspace
+from .channels.base import is_group_channel
 from .timezone_utils import format_local_clock, format_local_datetime
 
 CORE_RULES = """[CORE RULES]
@@ -29,6 +30,13 @@ CORE_RULES = """[CORE RULES]
 
 DEFAULT_TURN_DIRECTIVE = "action: 自然地回应；不适合发言时保持沉默。"
 FEED_MENTION_DIRECTIVE = "有人在动态广场 `@` 了你，自然回应一下"
+GROUP_NON_REPEAT_DIRECTIVE = (
+    "【发言非重复原则】先看前面刚发言的群友是否已经把意思说完了："
+    "如果前面有人已经答过或观点相近，绝不要换种说法再复述一遍！"
+    "要么直接调用 stay_silent 不插话，要么只发一句极短附和"
+    "（如「+1」「我也是」「确实」「同感」「me too」），"
+    "只有在你有真正不同的新视角或补充信息时才展开说。"
+)
 
 
 def _now_ms() -> int:
@@ -326,7 +334,10 @@ def _directive_value(value: Any) -> str:
 
 
 def _render_turn_directive(
-    turn_directive: Any, *, turn_continuation_drive: int = 25
+    turn_directive: Any,
+    *,
+    turn_continuation_drive: int = 25,
+    group_chat: bool = False,
 ) -> str:
     if isinstance(turn_directive, Mapping):
         inner = " | ".join(
@@ -350,6 +361,10 @@ def _render_turn_directive(
         inner = str(turn_directive)
     if not inner:
         inner = DEFAULT_TURN_DIRECTIVE
+    if group_chat and GROUP_NON_REPEAT_DIRECTIVE not in inner:
+        inner = (
+            f"{inner}\n{GROUP_NON_REPEAT_DIRECTIVE}" if inner else GROUP_NON_REPEAT_DIRECTIVE
+        )
     continuation = turn_continuation_instruction(turn_continuation_drive)
     if continuation and continuation not in inner:
         inner = f"{inner}\n{continuation}" if inner else continuation
@@ -677,10 +692,30 @@ class PromptBuilder:
         rendered_jobs = _render_running_jobs(running_jobs)
         if rendered_jobs:
             zone_c_sections.append(rendered_jobs)
+        group_turn = any(
+            is_group_channel(_field(event, "channel_type"))
+            or str(_field(event, "channel_type") or "").lower() == "group"
+            for event in batch_events
+        )
+        if not group_turn and not batch_events:
+            if isinstance(turn_directive, Mapping):
+                directive_blob = " ".join(
+                    str(value) for value in turn_directive.values() if value is not None
+                )
+            else:
+                directive_blob = str(turn_directive or "")
+            lowered_blob = directive_blob.lower()
+            group_turn = (
+                "catchat_group" in lowered_blob
+                or "clawchat_group" in lowered_blob
+                or "type=group" in lowered_blob
+                or "群聊" in directive_blob
+            )
         zone_c_sections.append(
             _render_turn_directive(
                 turn_directive,
                 turn_continuation_drive=turn_continuation_drive,
+                group_chat=group_turn,
             )
         )
         zone_c_text = "\n\n".join(zone_c_sections)
@@ -714,6 +749,7 @@ build_messages = PromptBuilder.build_messages
 __all__ = [
     "CORE_RULES",
     "FEED_MENTION_DIRECTIVE",
+    "GROUP_NON_REPEAT_DIRECTIVE",
     "PromptBuilder",
     "_repair_tool_call_pairing",
     "build_messages",

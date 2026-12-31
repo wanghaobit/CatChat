@@ -11,6 +11,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -1590,6 +1591,12 @@ class SessionStore:
                 "audits_deleted": 0,
                 "jobs_deleted": 0,
             }
+        generating_tools = {"send_reply", "send_to_channel", "send_card"}
+        target_boundary = (
+            r"(?<![A-Za-z0-9_-])"
+            + re.escape(target_id)
+            + r"(?![A-Za-z0-9_-])"
+        ) if target_id else ""
         with self._lock:
             rows: list[dict[str, Any]] = [
                 dict(row)
@@ -1606,20 +1613,271 @@ class SessionStore:
             delete_seqs: set[int] = set()
             affected_channels: set[tuple[str, str]] = set()
 
+            def channel_of(row: Mapping[str, Any]) -> tuple[str, str]:
+                return (
+                    str(row.get("channel_type") or ""),
+                    str(row.get("channel_id") or ""),
+                )
+
             def mark(seq: int) -> None:
                 seq_int = int(seq)
                 delete_seqs.add(seq_int)
                 row = by_seq.get(seq_int)
                 if row is not None:
-                    affected_channels.add(
-                        (
-                            str(row.get("channel_type") or ""),
-                            str(row.get("channel_id") or ""),
-                        )
-                    )
+                    affected_channels.add(channel_of(row))
 
-            # 1) Recalled user message: remove it plus all following
-            # assistant/tool turns in the same channel until the next user.
+            def tool_calls_of(row: Mapping[str, Any]) -> list[dict[str, Any]]:
+                raw = row.get("tool_calls")
+                if raw is None:
+                    raw = _json_loads(row.get("tool_calls_json"), None)
+                if isinstance(raw, str):
+                    raw = _json_loads(raw, None)
+                if not isinstance(raw, list):
+                    return []
+                return [dict(item) for item in raw if isinstance(item, Mapping)]
+
+            def tool_names_of(row: Mapping[str, Any]) -> set[str]:
+                names: set[str] = set()
+                for call in tool_calls_of(row):
+                    function = call.get("function")
+                    name = (
+                        function.get("name")
+                        if isinstance(function, Mapping)
+                        else call.get("name")
+                    )
+                    if name:
+                        names.add(str(name))
+                return names
+
+            def tool_call_ids_of(row: Mapping[str, Any]) -> set[str]:
+                return {
+                    str(call.get("id"))
+                    for call in tool_calls_of(row)
+                    if call.get("id")
+                }
+
+            def is_generating_call(row: Mapping[str, Any]) -> bool:
+                return str(row.get("role") or "") == "assistant" and bool(
+                    tool_names_of(row) & generating_tools
+                )
+
+            def text_mentions_target(text: Any) -> bool:
+                if not target_id:
+                    return False
+                value = str(text or "")
+                if not value.strip():
+                    return False
+                if value.strip() == target_id:
+                    return True
+                return re.search(target_boundary, value) is not None
+
+            def meta_mentions_target(value: Any) -> bool:
+                if isinstance(value, Mapping):
+                    return any(
+                        meta_mentions_target(item)
+                        for item in value.values()
+                    )
+                if isinstance(value, (list, tuple, set)):
+                    return any(meta_mentions_target(item) for item in value)
+                if isinstance(value, str):
+                    return text_mentions_target(value)
+                return False
+
+            def references_target(row: Mapping[str, Any]) -> bool:
+                if meta_mentions_target(
+                    row.get("meta") if isinstance(row.get("meta"), Mapping) else {}
+                ):
+                    return True
+                if text_mentions_target(row.get("content")):
+                    return True
+                raw_calls = row.get("tool_calls_json")
+                return bool(
+                    raw_calls is not None
+                    and text_mentions_target(raw_calls)
+                )
+
+            def previous_boundary_seq(
+                channel: tuple[str, str], before_seq: int
+            ) -> int:
+                boundary = 0
+                for candidate in rows:
+                    if channel_of(candidate) != channel:
+                        continue
+                    cseq = int(candidate["seq"])
+                    if cseq >= before_seq:
+                        continue
+                    if (
+                        str(candidate.get("role") or "") == "user"
+                        or str(candidate.get("visibility") or "") == "self_sent"
+                    ):
+                        boundary = max(boundary, cseq)
+                return boundary
+
+            def find_preceding_send_call(
+                target_row: Mapping[str, Any],
+            ) -> dict[str, Any] | None:
+                channel = channel_of(target_row)
+                target_seq = int(target_row["seq"])
+                boundary = previous_boundary_seq(channel, target_seq)
+                chosen: dict[str, Any] | None = None
+                for candidate in rows:
+                    if channel_of(candidate) != channel:
+                        continue
+                    cseq = int(candidate["seq"])
+                    if not (boundary < cseq < target_seq):
+                        continue
+                    if is_generating_call(candidate):
+                        chosen = candidate
+                return chosen
+
+            def mark_tool_results_and_links(channel: tuple[str, str]) -> None:
+                changed = True
+                while changed:
+                    changed = False
+                    call_ids: set[str] = set()
+                    for candidate in rows:
+                        if channel_of(candidate) != channel:
+                            continue
+                        if int(candidate["seq"]) not in delete_seqs:
+                            continue
+                        if str(candidate.get("role") or "") == "assistant":
+                            call_ids.update(tool_call_ids_of(candidate))
+                    if not call_ids:
+                        break
+                    for candidate in rows:
+                        if channel_of(candidate) != channel:
+                            continue
+                        seq = int(candidate["seq"])
+                        if seq in delete_seqs:
+                            continue
+                        if (
+                            str(candidate.get("role") or "") == "tool"
+                            and str(candidate.get("tool_call_id") or "")
+                            in call_ids
+                        ):
+                            mark(seq)
+                            changed = True
+
+            def mark_generated_self_sent(channel: tuple[str, str]) -> None:
+                for candidate in rows:
+                    if channel_of(candidate) != channel:
+                        continue
+                    if int(candidate["seq"]) not in delete_seqs:
+                        continue
+                    if not is_generating_call(candidate):
+                        continue
+                    call_seq = int(candidate["seq"])
+                    for later in rows:
+                        if channel_of(later) != channel:
+                            continue
+                        later_seq = int(later["seq"])
+                        if later_seq <= call_seq:
+                            continue
+                        if str(later.get("role") or "") == "user":
+                            break
+                        if (
+                            str(later.get("visibility") or "") == "self_sent"
+                        ):
+                            mark(later_seq)
+                            break
+
+            def mark_chain_from_anchor(
+                anchor: Mapping[str, Any],
+                channel: tuple[str, str],
+            ) -> None:
+                anchor_seq = int(anchor["seq"])
+                mark(anchor_seq)
+                for previous in reversed(rows):
+                    if channel_of(previous) != channel:
+                        continue
+                    pseq = int(previous["seq"])
+                    if pseq >= anchor_seq:
+                        continue
+                    role = str(previous.get("role") or "")
+                    visibility = str(previous.get("visibility") or "")
+                    if role == "user" or visibility == "self_sent":
+                        break
+                    if role in {"assistant", "tool"}:
+                        mark(pseq)
+                        continue
+                    break
+                mark_tool_results_and_links(channel)
+                mark_generated_self_sent(channel)
+
+            def anchor_for_row(
+                row: Mapping[str, Any], channel: tuple[str, str]
+            ) -> Mapping[str, Any]:
+                if str(row.get("role") or "") != "tool":
+                    return row
+                tid = str(row.get("tool_call_id") or "")
+                row_seq = int(row["seq"])
+                matching: list[dict[str, Any]] = []
+                if tid:
+                    for candidate in rows:
+                        if channel_of(candidate) != channel:
+                            continue
+                        if int(candidate["seq"]) >= row_seq:
+                            continue
+                        if str(candidate.get("role") or "") != "assistant":
+                            continue
+                        if tid in tool_call_ids_of(candidate):
+                            matching.append(candidate)
+                if matching:
+                    return matching[-1]
+                for candidate in reversed(rows):
+                    if channel_of(candidate) != channel:
+                        continue
+                    if int(candidate["seq"]) < row_seq and str(
+                        candidate.get("role") or ""
+                    ) == "assistant":
+                        return candidate
+                return row
+
+            def mark_reference_turn(row: Mapping[str, Any]) -> None:
+                channel = channel_of(row)
+                row_seq = int(row["seq"])
+                if (
+                    str(row.get("visibility") or "") == "self_sent"
+                ):
+                    mark(row_seq)
+                    send_call = find_preceding_send_call(row)
+                    if send_call is not None:
+                        mark_chain_from_anchor(send_call, channel)
+                    else:
+                        mark_chain_from_anchor(row, channel)
+                    mark_tool_results_and_links(channel)
+                    mark_generated_self_sent(channel)
+                    return
+                anchor = anchor_for_row(row, channel)
+                mark_chain_from_anchor(anchor, channel)
+                mark(row_seq)
+                next_user_seq: int | None = None
+                for candidate in rows:
+                    if channel_of(candidate) != channel:
+                        continue
+                    cseq = int(candidate["seq"])
+                    if cseq <= row_seq:
+                        continue
+                    if str(candidate.get("role") or "") == "user":
+                        next_user_seq = cseq
+                        break
+                for candidate in rows:
+                    if channel_of(candidate) != channel:
+                        continue
+                    cseq = int(candidate["seq"])
+                    if cseq <= row_seq:
+                        continue
+                    if next_user_seq is not None and cseq >= next_user_seq:
+                        break
+                    if is_generating_call(candidate):
+                        mark_chain_from_anchor(candidate, channel)
+                mark_tool_results_and_links(channel)
+                mark_generated_self_sent(channel)
+
+            # 1) Recalled user message: keep the original immediate
+            # same-channel assistant/tool cleanup, then keep scanning later
+            # events for explicit references (meta/content) to target_id, e.g.
+            # a Bot reply_to after another user interjected in a group.
             for target in rows:
                 if (
                     str(target.get("role") or "") != "user"
@@ -1627,26 +1885,32 @@ class SessionStore:
                 ):
                     continue
                 mark(int(target["seq"]))
-                channel = (
-                    str(target.get("channel_type") or ""),
-                    str(target.get("channel_id") or ""),
-                )
+                channel = channel_of(target)
+                target_seq = int(target["seq"])
                 for row in rows:
-                    if int(row["seq"]) <= int(target["seq"]):
+                    if int(row["seq"]) <= target_seq:
                         continue
-                    if (
-                        str(row.get("channel_type") or ""),
-                        str(row.get("channel_id") or ""),
-                    ) != channel:
+                    if channel_of(row) != channel:
                         continue
                     role = str(row.get("role") or "")
                     if role == "user":
                         break
                     if role in {"assistant", "tool"}:
                         mark(int(row["seq"]))
+                referenced_rows = [
+                    row
+                    for row in rows
+                    if int(row["seq"]) > target_seq
+                    and channel_of(row) == channel
+                    and str(row.get("role") or "") in {"assistant", "tool"}
+                    and references_target(row)
+                ]
+                for referenced in referenced_rows:
+                    mark_reference_turn(referenced)
 
-            # 2) Recalled Bot self_sent message: remove the self_sent event
-            # and its generating send_reply assistant(tool_calls)/tool rows.
+            # 2) Recalled Bot self_sent message: remove the self_sent event and
+            # backtrack the ENTIRE continuous assistant/tool turn that produced
+            # it (including web_search/fetch_url/recall_history and send_card).
             self_sent_targets: list[dict[str, Any]] = []
             for row in rows:
                 if str(row.get("role") or "") != "assistant":
@@ -1665,57 +1929,16 @@ class SessionStore:
                 ):
                     self_sent_targets.append(row)
             for target in self_sent_targets:
+                channel = channel_of(target)
                 target_seq = int(target["seq"])
                 mark(target_seq)
-                channel = (
-                    str(target.get("channel_type") or ""),
-                    str(target.get("channel_id") or ""),
-                )
-                send_call_ids: list[str] = []
-                for row in reversed(rows):
-                    seq = int(row["seq"])
-                    if seq >= target_seq:
-                        continue
-                    if (
-                        str(row.get("channel_type") or ""),
-                        str(row.get("channel_id") or ""),
-                    ) != channel:
-                        continue
-                    if str(row.get("role") or "") != "assistant":
-                        continue
-                    calls = self._tool_calls_of_row(row)
-                    if not calls:
-                        continue
-                    for call in calls:
-                        function = call.get("function")
-                        name = (
-                            function.get("name")
-                            if isinstance(function, Mapping)
-                            else call.get("name")
-                        )
-                        if str(name or "") in {
-                            "send_reply",
-                            "send_to_channel",
-                        }:
-                            call_id = call.get("id")
-                            if call_id:
-                                send_call_ids.append(str(call_id))
-                    if send_call_ids:
-                        mark(seq)
-                        break
-                if send_call_ids:
-                    wanted = set(send_call_ids)
-                    for row in rows:
-                        if (
-                            str(row.get("role") or "") == "tool"
-                            and (
-                                str(row.get("channel_type") or ""),
-                                str(row.get("channel_id") or ""),
-                            )
-                            == channel
-                            and str(row.get("tool_call_id") or "") in wanted
-                        ):
-                            mark(int(row["seq"]))
+                send_call = find_preceding_send_call(target)
+                if send_call is not None:
+                    mark_chain_from_anchor(send_call, channel)
+                else:
+                    mark_chain_from_anchor(target, channel)
+                mark_tool_results_and_links(channel)
+                mark_generated_self_sent(channel)
 
             # 3) Remove historical placeholder markers for the same message.
             for row in rows:
@@ -1742,10 +1965,7 @@ class SessionStore:
                 ]
                 by_channel: dict[tuple[str, str], list[dict[str, Any]]] = {}
                 for row in remaining:
-                    key = (
-                        str(row.get("channel_type") or ""),
-                        str(row.get("channel_id") or ""),
-                    )
+                    key = channel_of(row)
                     if key not in affected_channels:
                         continue
                     by_channel.setdefault(key, []).append(row)
@@ -1757,7 +1977,7 @@ class SessionStore:
                     for row in events:
                         seq = int(row["seq"])
                         role = str(row.get("role") or "")
-                        calls = self._tool_calls_of_row(row)
+                        calls = tool_calls_of(row)
                         if role == "assistant" and calls:
                             if pending_assistant is not None and pending_ids:
                                 orphan_seqs.add(pending_assistant)
@@ -1792,11 +2012,9 @@ class SessionStore:
                 row = by_seq.get(int(seq))
                 if row is None:
                     continue
-                key = (
-                    str(row.get("channel_type") or ""),
-                    str(row.get("channel_id") or ""),
+                windows.setdefault(channel_of(row), []).append(
+                    int(row.get("ts") or 0)
                 )
-                windows.setdefault(key, []).append(int(row.get("ts") or 0))
 
             audits_deleted = 0
             jobs_deleted = 0
@@ -1828,6 +2046,30 @@ class SessionStore:
                         ),
                     )
                     jobs_deleted += int(cur.rowcount or 0)
+                # Explicitly purge audit rows for this channel (or global
+                # rows without a channel) whose detail references target_id,
+                # even when timestamps fall outside the channel window.
+                if affected_channels:
+                    conditions = []
+                    params: list[Any] = [target_id]
+                    for channel in sorted(affected_channels):
+                        conditions.append(
+                            "(channel_type = ? AND channel_id = ?)"
+                        )
+                        params.extend([channel[0], channel[1]])
+                    scope = (
+                        "((channel_type IS NULL OR channel_type = '') "
+                        "OR (channel_id IS NULL OR channel_id = '') OR "
+                        + " OR ".join(conditions)
+                        + ")"
+                    )
+                    cur = self._conn.execute(
+                        "DELETE FROM audit_logs "
+                        "WHERE instr(COALESCE(detail_json, ''), ?) > 0 "
+                        f"AND {scope}",
+                        params,
+                    )
+                    audits_deleted += int(cur.rowcount or 0)
                 for seq in sorted(delete_seqs):
                     cur = self._conn.execute(
                         "DELETE FROM session_events WHERE seq = ?",
@@ -1840,7 +2082,6 @@ class SessionStore:
                 "audits_deleted": audits_deleted,
                 "jobs_deleted": jobs_deleted,
             }
-
 
 __all__ = [
     "FTS_SCHEMA_SQL",

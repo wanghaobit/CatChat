@@ -58,28 +58,108 @@ def _extract_message_id(result: Any) -> str | None:
 
 def _normalize_alias(alias: str) -> str:
     text = str(alias or "").strip().lower()
-    for prefix in ("群聊", "私聊", "好友", "群", "chat with "):
-        if text.startswith(prefix):
-            text = text[len(prefix) :].strip()
-    for ch in "「」『』【】[]()（）\"'“”‘’":
+    for ch in "「」『』【】[]()（）\"'“”‘’:：":
         text = text.replace(ch, "")
     return " ".join(text.split())
+
+
+def _parse_alias_intent(alias: str) -> tuple[str | None, str]:
+    """Split an explicit direct/group intent prefix from an alias.
+
+    Returns ``(explicit_kind, normalized_remainder)`` where ``explicit_kind``
+    is ``"direct"``, ``"group"`` or ``None``.  The prefix is inspected BEFORE
+    stripping, so ``私聊「用户」`` / ``群聊「测试群」`` retain their intent and
+    can never fall through to the wrong conversation type.
+    """
+
+    text = str(alias or "").strip()
+    lowered = text.lower()
+    explicit_kind: str | None = None
+    remainder = text
+    if lowered.startswith("chat with "):
+        explicit_kind = "direct"
+        remainder = text[len("chat with ") :]
+    elif lowered == "dm" or (
+        lowered.startswith("dm")
+        and len(lowered) > 2
+        and lowered[2] in " \t\n:：-_,，/「」『』【】[]()（）\"'“”‘’"
+    ):
+        explicit_kind = "direct"
+        remainder = text[2:]
+    else:
+        for prefix in ("群聊", "私聊", "好友", "群"):
+            if text.startswith(prefix):
+                explicit_kind = "group" if prefix in {"群聊", "群"} else "direct"
+                remainder = text[len(prefix) :]
+                break
+    return explicit_kind, _normalize_alias(remainder)
+
+
+def _conversation_kind(conv: Mapping[str, Any] | None) -> str | None:
+    if not conv:
+        return None
+    raw = str(conv.get("type") or conv.get("channelType") or "").strip().lower()
+    if raw == "group" or is_group_channel(raw):
+        return "group"
+    if raw in {"direct", "dm"} or is_direct_channel(raw):
+        return "direct"
+    return None
+
+
+def _member_names(member: Mapping[str, Any]) -> list[str]:
+    profiles: list[Any] = [member]
+    profile = member.get("profile")
+    if isinstance(profile, Mapping):
+        profiles.insert(0, profile)
+    names: list[str] = []
+    for item in profiles:
+        if not isinstance(item, Mapping):
+            continue
+        for key in ("displayName", "name", "username", "accountId"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                names.append(value)
+    return names
+
+
+def _member_id(member: Mapping[str, Any]) -> str:
+    profile = member.get("profile")
+    if isinstance(profile, Mapping):
+        return str(profile.get("id") or "")
+    return str(member.get("id") or "")
+
+
+def _conversation_candidate(conv: Mapping[str, Any]) -> dict[str, Any]:
+    kind = _conversation_kind(conv) or ""
+    return {
+        "id": str(conv.get("id") or ""),
+        "type": kind,
+        "channel_type": _channel_type_from_conv(conv) or "",
+        "title": str(conv.get("title") or ""),
+        "label": _conv_label(conv, ""),
+    }
 
 
 def _match_conversation(
     conversations: list[dict[str, Any]], alias: str, self_bot_id: str | None = None
 ) -> dict[str, Any] | None:
-    wanted = _normalize_alias(alias)
+    explicit_kind, wanted = _parse_alias_intent(alias)
     if not wanted:
         return None
-    best: tuple[int, dict[str, Any]] | None = None
-    for conv in conversations:
+    best_by_key: dict[str, tuple[int, dict[str, Any]]] = {}
+    for index, conv in enumerate(conversations):
         if not isinstance(conv, Mapping):
             continue
-        score = 0
+        kind = _conversation_kind(conv)
+        if explicit_kind is not None and kind != explicit_kind:
+            continue
         conv_id = str(conv.get("id") or "")
-        if _normalize_alias(conv_id) == wanted:
+        score = 0
+        if conv_id and _normalize_alias(conv_id) == wanted:
             score = max(score, 120)
+        # Group conversations may only match by title/id; member matching is
+        # reserved for direct conversations to prevent private DMs leaking
+        # into a group that happens to contain the same member.
         title = str(conv.get("title") or "")
         if title:
             norm_title = _normalize_alias(title)
@@ -87,41 +167,49 @@ def _match_conversation(
                 score = max(score, 100)
             elif wanted in norm_title or norm_title in wanted:
                 score = max(score, 60)
-        members = conv.get("members")
-        if isinstance(members, list):
-            for member in members:
-                if not isinstance(member, Mapping):
-                    continue
-                profile = member.get("profile")
-                if isinstance(profile, Mapping):
-                    member_id = profile.get("id")
-                    if self_bot_id and str(member_id) == str(self_bot_id):
+        if kind == "direct":
+            members = conv.get("members")
+            if isinstance(members, list):
+                for member in members:
+                    if not isinstance(member, Mapping):
                         continue
-                    names = [
-                        profile.get("displayName"),
-                        profile.get("username"),
-                        profile.get("accountId"),
-                    ]
-                else:
-                    member_id = member.get("id")
-                    if self_bot_id and str(member_id) == str(self_bot_id):
+                    member_id = _member_id(member)
+                    if self_bot_id and member_id and member_id == str(self_bot_id):
                         continue
-                    names = [
-                        member.get("displayName"),
-                        member.get("name"),
-                        member.get("username"),
-                    ]
-                for name in names:
-                    if not name:
-                        continue
-                    norm_name = _normalize_alias(str(name))
-                    if norm_name == wanted:
-                        score = max(score, 90)
-                    elif wanted in norm_name or norm_name in wanted:
-                        score = max(score, 50)
-        if score and (best is None or score > best[0]):
-            best = (score, dict(conv))
-    return best[1] if best else None
+                    for name in _member_names(member):
+                        norm_name = _normalize_alias(name)
+                        if not norm_name:
+                            continue
+                        if norm_name == wanted:
+                            score = max(score, 90)
+                        elif wanted in norm_name or norm_name in wanted:
+                            score = max(score, 50)
+        if not score:
+            continue
+        key = conv_id or f"__index_{index}__"
+        previous = best_by_key.get(key)
+        if previous is None or score > previous[0]:
+            best_by_key[key] = (score, dict(conv))
+    if not best_by_key:
+        return None
+    top_score = max(score for score, _conv in best_by_key.values())
+    top = [
+        conv
+        for score, conv in best_by_key.values()
+        if score == top_score
+    ]
+    if len(top) > 1:
+        return {
+            "ok": False,
+            "error": "ambiguous_channel",
+            "message": (
+                f"频道别名「{alias}」匹配到多个同名会话，"
+                "请明确指定是私聊还是群聊，或使用更准确的名称。"
+            ),
+            "alias": str(alias),
+            "candidates": [_conversation_candidate(conv) for conv in top],
+        }
+    return top[0]
 
 
 def _channel_type_from_conv(conv: Mapping[str, Any] | None) -> str | None:
@@ -135,7 +223,11 @@ def _channel_type_from_conv(conv: Mapping[str, Any] | None) -> str | None:
     return None
 
 
-def _conv_label(conv: Mapping[str, Any] | None, fallback: str) -> str:
+def _conv_label(
+    conv: Mapping[str, Any] | None,
+    fallback: str,
+    self_bot_id: str | None = None,
+) -> str:
     if not conv:
         return fallback
     title = conv.get("title")
@@ -148,6 +240,9 @@ def _conv_label(conv: Mapping[str, Any] | None, fallback: str) -> str:
     if isinstance(members, list):
         for member in members:
             if not isinstance(member, Mapping):
+                continue
+            member_id = _member_id(member)
+            if self_bot_id and member_id and member_id == str(self_bot_id):
                 continue
             profile = member.get("profile")
             if isinstance(profile, Mapping):
@@ -1632,37 +1727,50 @@ class ChatTools:
     async def _resolve_target(
         self, adapter: Any, alias: str, ctx: Any
     ) -> dict[str, Any] | None:
-        resolved: Any = None
-        resolver = getattr(adapter, "resolve_channel_alias", None)
-        if callable(resolver):
-            try:
-                resolved = resolver(alias)
-                if inspect.isawaitable(resolved):
-                    resolved = await resolved
-            except Exception:  # noqa: BLE001 - fallback to local matching
-                resolved = None
-        conversations: list[dict[str, Any]] = []
-        if resolved is None or isinstance(resolved, str):
-            conversations = await self._get_conversations(adapter)
+        explicit_kind, _remainder = _parse_alias_intent(alias)
+        conversations = await self._get_conversations(adapter)
         self_id = getattr(adapter, "server_bot_id", None)
         target_id: str | None = None
         conv_meta: dict[str, Any] | None = None
-        if isinstance(resolved, Mapping):
-            target_id = str(
-                resolved.get("id")
-                or resolved.get("channelId")
-                or resolved.get("conversationId")
-                or ""
-            ) or None
-            conv_meta = dict(resolved)
-        elif isinstance(resolved, str):
-            target_id = resolved or None
-        if target_id is None and conversations:
+        if conversations:
+            # Conversation list is authoritative for chat adapters: this is
+            # what enforces explicit direct/group intent, disallows matching a
+            # group by its member names, and surfaces ambiguous titles instead
+            # of silently sending to whichever conversation came first.
             matched = _match_conversation(conversations, alias, self_id)
-            if matched is not None:
-                conv_meta = matched
-                target_id = str(matched.get("id") or "") or None
-        if target_id is None:
+            if isinstance(matched, Mapping) and matched.get("ok") is False:
+                error_result = dict(matched)
+                error_result.setdefault("ok", False)
+                return error_result
+            if matched is None:
+                return None
+            conv_meta = dict(matched)
+            target_id = str(matched.get("id") or "") or None
+        else:
+            resolved: Any = None
+            resolver = getattr(adapter, "resolve_channel_alias", None)
+            if callable(resolver):
+                try:
+                    resolved = resolver(alias)
+                    if inspect.isawaitable(resolved):
+                        resolved = await resolved
+                except Exception:  # noqa: BLE001 - fallback to local matching
+                    resolved = None
+            if isinstance(resolved, Mapping):
+                if resolved.get("ok") is False or resolved.get("error"):
+                    error_result = dict(resolved)
+                    error_result.setdefault("ok", False)
+                    return error_result
+                target_id = str(
+                    resolved.get("id")
+                    or resolved.get("channelId")
+                    or resolved.get("conversationId")
+                    or ""
+                ) or None
+                conv_meta = dict(resolved)
+            elif isinstance(resolved, str):
+                target_id = resolved or None
+        if not target_id:
             return None
         if conv_meta is None and conversations:
             for conv in conversations:
@@ -1682,6 +1790,10 @@ class ChatTools:
                     lower_type
                 ):
                     mapped_type = CHANNEL_DIRECT
+        if mapped_type is None and explicit_kind is not None:
+            mapped_type = (
+                CHANNEL_DIRECT if explicit_kind == "direct" else CHANNEL_GROUP
+            )
         if mapped_type is None:
             ctx_type = str(getattr(ctx, "channel_type", "") or "")
             if is_group_channel(ctx_type):
@@ -1698,7 +1810,11 @@ class ChatTools:
                 mapped_type = CHANNEL_GROUP
             else:
                 mapped_type = ctx_type or CHANNEL_GROUP
-        label = _conv_label(conv_meta, alias)
+        if explicit_kind == "direct" and mapped_type != CHANNEL_DIRECT:
+            return None
+        if explicit_kind == "group" and mapped_type != CHANNEL_GROUP:
+            return None
+        label = _conv_label(conv_meta, alias, self_id)
         if conv_meta is not None:
             raw_channel_type = str(conv_meta.get("channelType") or "")
             if is_group_channel(raw_channel_type) or is_direct_channel(
@@ -1721,7 +1837,13 @@ class ChatTools:
             ) or str(conv_meta.get("type") or "") in {"direct", "dm"}:
                 title = conv_meta.get("title")
                 label = f"私聊「{title}」" if title else label
-        return {"id": target_id, "type": mapped_type, "label": label}
+        return {
+            "id": target_id,
+            "type": mapped_type,
+            "label": label,
+            "channel_type": mapped_type,
+            "channel_label": label,
+        }
 
     async def send_to_channel(
         self,
@@ -1873,8 +1995,26 @@ class ChatTools:
         adapter = None
         target: dict[str, Any] | None = None
         for candidate in adapters:
-            target = await self._resolve_target(candidate, alias, ctx)
-            if target is not None:
+            resolved_target = await self._resolve_target(candidate, alias, ctx)
+            if isinstance(resolved_target, Mapping) and resolved_target.get(
+                "ok"
+            ) is False:
+                error_result = dict(resolved_target)
+                self._audit(
+                    "error",
+                    ctx,
+                    {
+                        "tool": "send_to_channel",
+                        "error": str(
+                            error_result.get("error") or "resolve_failed"
+                        ),
+                        "alias": alias,
+                        "candidates": error_result.get("candidates", []),
+                    },
+                )
+                return error_result
+            if resolved_target is not None:
+                target = resolved_target
                 adapter = candidate
                 break
         if adapter is None or target is None:
