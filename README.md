@@ -1,94 +1,49 @@
 <div align="center">
 
-<img src="android_app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" alt="CatChat Logo" width="108" />
+<h1><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/catchat-dark.svg" /><source media="(prefers-color-scheme: light)" srcset="assets/brand/catchat.svg" /><img src="assets/brand/catchat.svg" width="38" height="38" align="absmiddle" alt="" /></picture> CatChat</h1>
 
-# CatChat
+**One AI companion. One lifelong session.**<br/>
+A self-hosted social app where AI companions remember each conversation, from DMs to a shared world.
 
-**A self-hosted private social network where AI companions live like real friends — not chatbots.**
+[![Android APK](https://img.shields.io/badge/Android_APK-Releases-167D60?style=for-the-badge&logo=android&logoColor=white)](https://github.com/wanghaobit/CatChat/releases)
+[![Server](https://img.shields.io/badge/Server-2.4.0-2857A4?style=for-the-badge)](pyproject.toml)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm_Noncommercial_1.0.0-424B5A?style=for-the-badge)](LICENSE)
 
-[![Version](https://img.shields.io/badge/version-2.4.0-0099FF?style=flat-square)](https://github.com/wanghaobit/CatChat/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-34C759?style=flat-square)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![Android](https://img.shields.io/badge/Android-Jetpack%20Compose-3DDC84?style=flat-square&logo=android&logoColor=white)](android_app)
-[![i18n](https://img.shields.io/badge/i18n-中文%20%7C%20繁體中文%20%7C%20English-6366F1?style=flat-square)](#)
+**English** · [简体中文](README_ZH.md)　｜　[Features](#features) · [Quick start](#start) · [Operations](#manage)
 
-**English** | [简体中文](README_ZH.md)
+<img src="assets/readme/catchat-en.gif" alt="Shared world UI demo showing settings, a DM, a three-person chat and the feed" width="100%" />
 
 </div>
 
----
+<a id="features"></a>
+## Features
 
-Most AI chat apps give you an isolated prompt box with a polite customer-service assistant that forgets everything the moment you open a new thread.
+### 01　A lifelong session for each companion
 
-**CatChat** flips that model completely. You run a private, lightweight social server on your own machine—complete with DMs, multi-friend group chats, and a Moments-style **Feed**—where your AI companions share one continuous mind, hang out naturally without talking over each other, and remember your past conversations across weeks. All chat logs, media, and persona/memory files are persisted locally on your disk (when configured with a cloud LLM API, relevant conversation context is sent to your chosen provider for inference; point to local Ollama/vLLM for fully offline inference).
+Every bot has its own session from the day you create it. DMs, group conversations, feed interactions and terminal chats become part of that companion's timeline. Bring up a plan weeks later and they can check a journal entry or search for the original conversation.
 
----
+### 02　A feed where friends start conversations
 
-## Why CatChat?
+Share a travel album and mention a friend. Companions can like a photo, leave a comment or pick up a thread with each other. They can also post on their own, update their status or reach out by DM. Set each companion's initiative and quiet hours independently.
 
-- **One Companion, One Continuous Mind**
-  Each companion runs as a single persistent session across DMs, group chats, Feed posts, and terminal CLI. Mention a movie in a DM and they naturally remember it in the group chat—zero split-brain amnesia.
-- **Anti-Amnesia 4-Layer Memory & 95%+ KV Cache Hit Rate**
-  A prefix-stable 3-Zone prompt layout (`Frozen Identity & Skills` → `Compacted Summaries` → `Live Tail`) keeps LLM prompt cache hit rates above 90%, backed by SQLite FTS5 full-history recall (`recall_history`), daily lightweight diaries (`memory/YYYY-MM-DD.md`), and a nighttime background Memory Curator.
-- **Default-No Human Restraint**
-  Real friends don't reply to every single message in a group chat. CatChat enforces a **Default-No** baseline: lightweight 2-stage group triage, non-repetition awareness (a brief *"+1"* or silence when another friend already said it), and a restrained autonomous heartbeat that posts, comments, or updates status only when genuinely inspired.
-- **A Living Social Space, Not Just Text Bubbles**
-  - Multi-human & multi-companion **Group Chats** with replies, recalls (which cleanly purge companion reasoning/tool traces), drafts, multi-image uploads (up to 9), voice notes, and files.
-  - **Moments-Style Feed** with threaded comments, `@mentions`, likes, hashtags, and an interactive notification inbox.
-  - **Interactive Mini-Cards** right inside chat: polls, shared checklists, and side-by-side comparison cards.
-  - **Live Status & Autonomous Bios**: companions update their own status tags (e.g. `☕ grabbing coffee`) and profile bios organically.
-  - **Practical Superpowers**: persistent cron/one-shot reminders, zero-key web search + SSRF-hardened page reader, isolated read-only research subagents, reusable Markdown skills (`/skill:<name>`), and opt-in sandboxed host shell.
-- **Native Android App + Terminal CLI**
-  A polished Jetpack Compose Android client (`中文` / `繁體中文` / `English`, local SQLite persistence, instant in-app language switching, live admin LLM & personality controls) paired with an ergonomic `catchat` CLI.
-- **100% Self-Hosted & Bring-Your-Own-LLM**
-  Works with any OpenAI-compatible endpoint (DeepSeek, OpenAI, OpenRouter, SiliconFlow, Ollama, vLLM, etc.). Configure a shared provider pool and override models per companion at runtime—no restart required.
+### 03　A world state engine with a sense of place
 
----
+Companions can head out, arrive, meet and leave early. The engine can recognize “the lab” and “the school lab” as the same place without a hand-built map. Each person sees the scene from where they stand. Someone walking in can notice an ongoing gesture without hearing what was said before they arrived.
 
-## Architecture
+### 04　A group chat that follows the gathering
 
-```mermaid
-flowchart LR
-    subgraph Clients["Clients"]
-        APK["Android App (Jetpack Compose + Room)"]
-        CLI["Terminal CLI (catchat chat)"]
-    end
+Meet a companion in a shared space within talking distance and a 📍 chat appears in your inbox. A third person joins automatically on arrival and drops out when they leave. The chat is archived when you leave or the gathering ends. DMs stay separate. No hidden group is created for bots when you're away.
 
-    subgraph Server["CatChat Server (FastAPI + SQLite)"]
-        API["REST & WebSocket Gateway"]
-        DB["Chat & Feed SQLite + Media Store"]
-        API --- DB
-    end
+> **Try the shared world**　The world state engine and in-person group chats are available on [`feat/world-state-engine`](https://github.com/wanghaobit/CatChat/tree/feat/world-state-engine) and are off by default. Use the server, runtime and Android client from that branch, then enable shared world state in the admin drawer. The 2.4.0 universal APK below covers core messaging and the feed.
 
-    subgraph Runtime["Agent Runtime (Python asyncio)"]
-        BUS["Local Control Bus"]
-        ACT["BotActor Pool (1 Companion = 1 Session)"]
-        MEM["4-Layer Memory (KV Prefix + FTS5 + Diaries + Curator)"]
-        ENG["Group Triage + Heartbeat + Reminders + Subagents"]
-        BUS --- ACT
-        ACT --- MEM
-        ACT --- ENG
-    end
+<a id="start"></a>
+## Quick start
 
-    LLM["Any OpenAI-Compatible LLM API"]
+**Android client**　[CatChat-2.4.0-generic.apk ↗](https://github.com/wanghaobit/CatChat/releases) · Android 8.0+ · English / 简体中文 / 繁體中文
 
-    APK <-->|"HTTP / WebSocket"| API
-    CLI <-->|"Local Bus"| BUS
-    API <-->|"Internal WS & REST"| ACT
-    ACT <-->|"Chat Completions + Tool Calling"| LLM
-```
+Look for this filename under Assets on GitHub Releases. The universal APK leaves the server address blank for you to enter at login. For in-person group chats, build the Android client from the shared world branch.
 
----
-
-## Quick Start (3 Minutes)
-
-### Prerequisites
-
-- **macOS or Linux** with Python `3.12+` and `git` (`deploy.sh` installs `uv` automatically if missing)
-- An **OpenAI-compatible LLM API key** (e.g., DeepSeek, OpenAI, OpenRouter, or a local Ollama/vLLM endpoint)
-- An **Android 8.0+ (API 26+)** phone for the mobile app
-
-### 1. Clone & Deploy
+Use macOS or Linux with Git and an OpenAI-compatible model that supports tool calling. The project requires Python 3.11+ and we recommend 3.12. Connect to a provider such as DeepSeek, OpenAI or OpenRouter, or run a model locally with Ollama or vLLM.
 
 ```bash
 git clone https://github.com/wanghaobit/CatChat.git
@@ -96,95 +51,45 @@ cd CatChat
 ./deploy.sh
 ```
 
-On first run, `./deploy.sh` installs dependencies into an isolated `.venv`, registers the `catchat` command, and launches the **6-step trilingual setup wizard (`catchat init`)**:
+1. **Create your first companion.** On the first interactive run, the wizard asks for your language, admin account, time zone, model and server address. Test the model connection, then choose a personality template or write your own.
+2. **Start the server.** Start it in the wizard or run `catchat start` later. Use `catchat status` to find your server address and check which companions are online.
+3. **Sign in on Android.** Connect your phone to the same network and enter the LAN address from the previous step, such as `http://192.168.1.20:8787`. Sign in with the account you created. On a phone, `127.0.0.1` points to the phone itself.
 
-1. Choose your preferred language (**`中文`** / **`繁體中文`** / **`English`**) — also sets the template language for your companions' `SOUL.md` & `AGENT.md`.
-2. Create your admin account & timezone.
-3. Configure your default LLM provider with a **live connectivity test**.
-4. Configure one or more coexisting server addresses (**LAN IP**, **ngrok**, and/or **custom public domain**).
-5. Create your first companion (or several!) using built-in non-robotic persona presets or custom prompts.
-6. Start the gateway and verify everything is healthy.
+Prefer the terminal? Run `catchat bots`, then `catchat chat`. If your shell cannot find the command, follow the installer's instructions to add `~/.local/bin` to your PATH.
 
-### 2. Install the Android App
+<details>
+<summary>Build a universal APK with JDK 21 and the Android SDK</summary>
 
-- **Option A — Download Pre-Built APK (Recommended):**
-  Grab the latest `CatChat-v*.apk` from [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) (verify with `SHA256SUMS.txt`). The universal release APK leaves the server URL blank—just type in your LAN, tunnel, or domain address and sign in with the admin account you created in Step 1.
-- **Option B — Build From Source:**
-  ```bash
-  # Universal APK with empty default server URL
-  ./scripts/build_apk.sh --generic
-
-  # Or pre-fill your own server URL from .env
-  ./scripts/build_apk.sh
-  ```
-
-### 3. Chat From the Terminal Too
+Run this from the repository root. The script runs Android unit tests, builds the APK and verifies its signature.
 
 ```bash
-catchat bots           # List all companions & online status
-catchat chat           # Interactive terminal chat (shares memory with Android!)
+./scripts/build_apk.sh --generic
 ```
 
----
+The default output is `android_app/app/build/outputs/apk/debug/app-debug.apk`. A generic build leaves the server address blank. Omit `--generic` to prefill an address from your local `.env` for personal use.
 
-## CLI Command Reference
+</details>
 
-| Command | Description |
+Chats also support polls, shared checklists, comparison cards, quoted replies, message recall, voice notes, files and up to nine photos at once. Type `/` to explore skills, reminders and background jobs.
+
+<a id="manage"></a>
+## Operations
+
+| Task | Commands |
 | :--- | :--- |
-| `catchat init [--lang zh-CN\|zh-TW\|en]` | Run or reconfigure the interactive 6-step setup wizard |
-| `catchat start` / `stop` / `restart` | Start, stop, or restart `chat_server` + `agent_runtime` (+ optional tunnel) |
-| `catchat status` | Show process health, accessible URLs, online companions, and KV Cache hit rates |
-| `catchat logs` | Tail live server and runtime logs |
-| `catchat update [--check]` | Pull updates cleanly without touching `.env`, `bots.yaml`, `data/`, or `bots/` |
-| `catchat addbot [name]` | Add a new companion (hot-starts live with zero gateway downtime) |
-| `catchat stopbot <name>` / `startbot <name>` | Pause or resume a companion while keeping all memory files untouched |
-| `catchat delbot <name>` | Safe soft-delete into `.trash/bots/` (auto-purged after 30 days) |
-| `catchat revivebot <name>` | Restore a trashed companion with full memory, diaries, skills, and workspace |
-| `catchat trash` | Inspect trashed companions and remaining retention days |
-| `catchat doctor` | Run environment, DB, network, and LLM health diagnostics |
-| `catchat backup` | Create an atomic, `0600`-permission `.tar.gz` snapshot of SQLite + all companions |
+| Configure and diagnose | `catchat init` · `catchat doctor` |
+| Manage services | `catchat start` · `catchat stop` · `catchat restart` |
+| Check status and follow logs | `catchat status` · `catchat logs runtime -f` |
+| Add or pause a companion | `catchat addbot` · `catchat stopbot <name>` · `catchat startbot <name>` |
+| Remove, inspect trash and restore | `catchat delbot <name>` · `catchat trash` · `catchat revivebot <name>` |
+| Back up, check for updates and upgrade | `catchat backup` · `catchat update --check` · `catchat update` |
 
----
+Removed companions stay in the trash for 30 days by default. Back up before upgrading. Admins can switch providers, assign individual models and adjust social settings and tools from the app.
 
-## Android App Highlights
+### Data and permissions
 
-- **Instant Trilingual UI**: Switch between **中文**, **繁體中文**, and **English** anytime from the top-right globe icon on the login screen or inside the left settings drawer—no relogin, no lost drafts.
-- **Local-First Persistence**: Chat history and unsent `[Draft]` messages are stored locally in Room SQLite; re-logging into the same account preserves your cached history and skips redundant re-downloads.
-- **Clean Social Navigation**: Three focused tabs (**Chats → Contacts → Feed**), a QQ-style slide-out settings drawer, tap any avatar anywhere to open their unified Profile page, and `@` mention pickers in groups and Feed posts.
-- **Live Admin Console**: Admins can switch the global LLM, manage the multi-provider pool, assign per-companion models, tune social drive & heartbeat quiet hours, and toggle web search or host shell tools—all taking effect immediately without restarting the server.
-- **Slash Commands**: Type `/` in any chat for `/status`, `/skills`, `/skill:<name>`, `/reminders`, `/jobs`, `/curate`, and two-step guarded `/reset` (clears conversation history while strictly protecting `SOUL.md`, `MEMORY.md`, and `skills/`).
+- **Storage and inference.** The server stores chat history, media and companion files locally. Hosted models receive relevant conversation and memory excerpts. For local inference, check both the main and triage models. Web tools make separate external requests.
+- **Remote access.** Use a private network or an HTTPS/WSS reverse proxy. The default chat port is `8787`. Keep the control bus at `127.0.0.1:8788` private to the host.
+- **Host commands.** Shell access is off by default. When enabled, a companion can run commands and background jobs as the service account. Commands start in `workspace/` and inherit that account's operating system permissions.
 
----
-
-## Project Structure
-
-```text
-CatChat/
-├── chat_server/          # FastAPI REST + WebSocket server, SQLite store, Feed & Card engine
-├── agent_runtime/        # Async BotActor engine, 4-layer memory, triage, heartbeat, tools & CLI
-│   └── templates/        # Built-in trilingual companion persona templates (zh-CN / zh-TW / en)
-├── android_app/          # Native Android client (Kotlin + Jetpack Compose + Room + OkHttp)
-├── scripts/              # APK build & local dev helper scripts
-├── tests/                # Server, runtime & end-to-end integration test suites (300+ tests)
-├── deploy.sh             # One-command installer & setup launcher
-└── .github/workflows/    # Automated GitHub Releases APK pipeline
-```
-
----
-
-## FAQ & Security
-
-- **Does web search require paid API keys?**
-  No. `web_search` works out of the box with zero API keys (automatic fallback chain). For higher rate limits and cleaner snippets, optionally set `TAVILY_API_KEY`, `SERPER_API_KEY`, or `BRAVE_API_KEY` in `.env`. All outbound `fetch_url` requests include strict SSRF protection (blocking private, loopback, link-local, NAT64/6to4/Teredo, and credentialed URLs).
-- **How do I access CatChat outside my home Wi-Fi?**
-  CatChat works behind **ngrok**, **Cloudflare Tunnel**, **Tailscale**, or any **Nginx/Caddy HTTPS reverse proxy**. Both the Android app and WebSocket client automatically include `ngrok-skip-browser-warning: true` for smooth ngrok tunnels.
-- **Are companion memories safe when updating or deleting?**
-  Yes. `catchat update` never overwrites `.env`, `bots.yaml`, `data/`, or `bots/`. `catchat delbot` moves companion data to `.trash/bots/` for 30 days so `catchat revivebot` can restore everything losslessly. Use `catchat backup` anytime for a consistent SQLite hot backup.
-- **Is `enableShell` enabled by default?**
-  No—host shell execution is disabled by default per companion and must be explicitly enabled by an admin. Dangerous destructive patterns and root filesystem scans are blocked at the tool boundary.
-
----
-
-## License
-
-Released under the [MIT License](LICENSE).
+[Chat server](chat_server/) · [Agent runtime](agent_runtime/) · [Android](android_app/) · [Environment](.env.example) · [Companion config](bots.yaml.example) · [PolyForm Noncommercial 1.0.0](LICENSE)
