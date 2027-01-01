@@ -186,6 +186,58 @@ def matches_user_presence_gate(user_text: Any) -> bool:
     return False
 
 
+_ONSITE_LEAVE_EXCLUDE_RE = re.compile(
+    r"(?:(?:别|不要|不许|不用|先别|先不要|千万别|不要再)\s*(?:再)?\s*"
+    r"(?:走|离开|回去|回家|出门|撤|出去))"
+    r"|(?:等(?:一?会|会儿|下|一下|待会)?\s*(?:我|咱们|我们)?\s*再?\s*"
+    r"(?:走|离开|回去|回家|出门|撤|出去))"
+    r"|(?:(?:刚才|刚刚|昨天|昨晚|前天|上次|之前|以前|那时|当时)"
+    r".{0,8}(?:走|离开|回去|回家|出门|撤|出去))"
+    r"|(?:(?:他|她|它|他们|她们|大家|别人|对方|你|你们)\s*"
+    r"(?:先|已经|刚刚|刚才|要)?\s*(?:走|离开|回去|回家|出门|撤|出去))"
+    r"|(?:(?:走了|离开|撤了|回去了|回家了|出门了)\s*(?:吗|么|没|没有|呢))"
+    r"|(?:走的时候|走之前|还没走|还没离开|没走|没有走)"
+)
+
+_ONSITE_LEAVE_POSITIVE_RE = re.compile(
+    r"(?:"
+    r"(?:我|俺|咱)?(?:先|这就|现在|马上|那|那就|那我)?"
+    r"(?:走|撤|回去|回宿舍|回办公室|回家|回房间|出门|离开)"
+    r"(?:了|啦|吧|咯|呀|喽)"
+    r"|(?:我|俺|咱)?(?:先|这就|现在|马上)?"
+    r"(?:出去|回宿舍|回办公室|回家|回房间|离开)"
+    r"|(?:先|这就)(?:走|撤|回去|出门|出去)"
+    r"|(?:离开|撤离|撤出)(?:这里|这儿|现场|这个地方|这)"
+    r"|(?:去外面(?:转转|走走|透透气|一下)?)"
+    r"|(?:往外走|往外去了?)"
+    r"|(?:起身|站起来|转身|推门|开门|抬脚|迈步)"
+    r".{0,6}(?:走|离开|出去|出门|往外)"
+    r"|(?:回宿舍|回办公室|回家|回房间)(?:了|啦)?"
+    r")"
+)
+
+
+def matches_onsite_leave_gate(
+    bot_text: Any, scene_action: Any = ""
+) -> bool:
+    """Fast local gate for explicit self-leaving onsite expressions."""
+
+    combined = f"{bot_text or ''}\n{scene_action or ''}".strip()
+    if not combined:
+        return False
+    for raw_clause in re.split(r"[，,。！!；;\n]+", combined):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if "？" in clause or "?" in clause:
+            continue
+        if _ONSITE_LEAVE_EXCLUDE_RE.search(clause):
+            continue
+        if _ONSITE_LEAVE_POSITIVE_RE.search(clause):
+            return True
+    return False
+
+
 def _extract_content(result: Any) -> str:
     if isinstance(result, str):
         return result
@@ -313,6 +365,24 @@ class WorldFallbackExtractor:
             )
         self.user_presence_fallback_enabled = bool(
             user_presence_fallback
+        )
+        if self.runtime_config is not None and hasattr(
+            self.runtime_config,
+            "world_onsite_leave_fallback_enabled",
+        ):
+            onsite_leave_fallback = getattr(
+                self.runtime_config,
+                "world_onsite_leave_fallback_enabled",
+                True,
+            )
+        else:
+            onsite_leave_fallback = getattr(
+                actor,
+                "world_onsite_leave_fallback_enabled",
+                True,
+            )
+        self.onsite_leave_fallback_enabled = bool(
+            onsite_leave_fallback
         )
         self._clock = clock
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -990,22 +1060,84 @@ class WorldFallbackExtractor:
         bot_text: str,
         user_text: str,
         channel_label: str = "",
+        include_leave: bool = False,
     ) -> list[dict[str, Any]]:
+        leave_schema = (
+            ", \"is_leaving\": bool, \"leave_destination\": str"
+            if include_leave
+            else ""
+        )
+        leave_hint = (
+            "同时判断 Bot 是否明确要离开当前现场（is_leaving）；"
+            "若提到明确去处则写入 leave_destination，否则留空。"
+            if include_leave
+            else ""
+        )
         system = (
             "你是现场可观察动作提取器。只输出严格 JSON，不要解释或 markdown。"
             "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的外部身体动作；"
             "严禁写入自己或他人的心理活动、内心独白、情绪想法（如“心里一紧”“暗想”“觉得”），"
             "严禁把说出口的对话台词写进 description，不替别人写反应，不编造未发生动作。"
             "普通网聊、比喻或没有明确可观察身体动作时填 false。"
+            f"{leave_hint}"
             "输出 schema：{"
             "\"has_scene_action\": bool, \"description\": str, "
             "\"targets\": [str], \"kind\": \"ongoing\"|\"instant\", "
             "\"duration_seconds\": int, \"reason\": str"
+            f"{leave_schema}"
             "}。"
         )
         user = (
             f"Bot 刚发出的消息：{str(bot_text or '')[:1200]}\n"
             f"对方最近的消息：{str(user_text or '')[:1200]}\n"
+            f"所在会话：{channel_label or '现场'}\n"
+            "只输出 JSON 提取结果。"
+        )
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+
+    @staticmethod
+    def _extract_onsite_leave_payload(
+        payload: Mapping[str, Any],
+    ) -> tuple[bool, str | None]:
+        is_leaving = _as_bool(
+            payload.get(
+                "is_leaving",
+                payload.get("isLeaving", False),
+            )
+        )
+        destination = " ".join(
+            str(
+                payload.get("leave_destination")
+                or payload.get("leaveDestination")
+                or ""
+            ).split()
+        ).strip()[:40]
+        if not is_leaving:
+            return False, None
+        return True, destination or None
+
+    @staticmethod
+    def _build_onsite_leave_messages(
+        bot_text: str,
+        user_text: str,
+        scene_action: str,
+        channel_label: str = "",
+    ) -> list[dict[str, Any]]:
+        system = (
+            "你是现场群离场判定器。只输出严格 JSON，不要解释或 markdown。"
+            "只判断 Bot 本人此刻是否明确要离开当前现场；"
+            "若已说明目的地，提取简短 leave_destination，否则留空。"
+            "反讽、转述他人、回忆、假设、安抚对方别走都不算离场。"
+            "输出 schema：{\"is_leaving\": bool, "
+            "\"leave_destination\": str, \"reason\": str}。"
+        )
+        user = (
+            f"Bot 刚发出的消息：{str(bot_text or '')[:1200]}\n"
+            f"Bot 的现场动作：{str(scene_action or '')[:400]}\n"
+            f"对方最近的消息：{str(user_text or '')[:800]}\n"
             f"所在会话：{channel_label or '现场'}\n"
             "只输出 JSON 提取结果。"
         )
@@ -1083,6 +1215,158 @@ class WorldFallbackExtractor:
             "reason": str(payload.get("reason") or "")[:200],
         }
 
+    async def _apply_onsite_leave_update(
+        self,
+        captured: Mapping[str, Any],
+        world_tools: Any,
+        fallback_ctx: Any,
+        destination: str | None,
+    ) -> dict[str, Any]:
+        channel_type = captured.get("channel_type")
+        channel_id = captured.get("conversation_id")
+        turn_start_ms = captured.get("turn_start_ms")
+        kwargs: dict[str, Any] = {
+            "if_not_updated_since": turn_start_ms,
+            "source": "fallback",
+            "ctx": fallback_ctx,
+        }
+        if destination:
+            kwargs["movement_state"] = "en_route"
+            kwargs["destination"] = destination
+        else:
+            kwargs["scene_action"] = "leave"
+        result = await self._invoke_world_tool(
+            world_tools, "update_my_presence", kwargs
+        )
+        ignored = bool(
+            isinstance(result, Mapping) and result.get("ignored")
+        )
+        applied = bool(
+            isinstance(result, Mapping)
+            and result.get("ok") is not False
+            and not ignored
+        )
+        detail = {
+            "status": (
+                "ignored"
+                if ignored
+                else ("applied" if applied else "not_applied")
+            ),
+            "action": "onsite_leave_fallback",
+            "destination": destination or None,
+            "if_not_updated_since": turn_start_ms,
+            "source": "fallback",
+            "gate": True,
+            "applied": applied,
+            "ignored": ignored,
+            "result": (
+                dict(result) if isinstance(result, Mapping) else result
+            ),
+        }
+        self._audit(
+            detail,
+            channel_type=channel_type,
+            channel_id=channel_id,
+        )
+        return detail
+
+    @staticmethod
+    def _include_leave_in_schema(captured: Mapping[str, Any]) -> bool:
+        return bool(captured.get("include_onsite_leave"))
+
+    async def _run_onsite_leave_fallback(
+        self, captured: dict[str, Any]
+    ) -> dict[str, Any]:
+        channel_type = captured.get("channel_type")
+        channel_id = captured.get("conversation_id")
+        llm = self._resolve_triage_llm()
+        if llm is None:
+            detail = {
+                "status": "skipped_no_llm",
+                "action": "onsite_leave_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        runner = EphemeralContextRunner(
+            actor=self.actor,
+            store=self.store,
+            triage_llm=llm,
+            timeout_seconds=15.0,
+        )
+        messages = self._build_onsite_leave_messages(
+            str(captured.get("bot_text") or ""),
+            str(captured.get("user_text") or ""),
+            str(captured.get("last_scene_action") or ""),
+            str(captured.get("channel_label") or ""),
+        )
+        try:
+            raw = await runner.decide(
+                messages[0]["content"],
+                messages[1]["content"],
+                max_tokens=1536,
+                purpose="onsite_leave_fallback",
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = {
+                "status": "error",
+                "stage": "onsite_leave_llm",
+                "action": "onsite_leave_fallback",
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        parsed = dict(raw) if isinstance(raw, Mapping) else {}
+        is_leaving, destination = (
+            self._extract_onsite_leave_payload(parsed)
+        )
+        if not is_leaving:
+            detail = {
+                "status": "no_leave",
+                "action": "onsite_leave_fallback",
+                "gate": True,
+                "applied": False,
+                "reason": str(parsed.get("reason") or "")[:200],
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        world_tools = self._resolve_world_tools()
+        if world_tools is None:
+            detail = {
+                "status": "skipped_no_world_tools",
+                "action": "onsite_leave_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        fallback_ctx = self._fallback_ctx(
+            captured, captured.get("ctx")
+        )
+        return await self._apply_onsite_leave_update(
+            captured, world_tools, fallback_ctx, destination
+        )
+
     async def _run_scene_action_extraction(
         self, captured: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1101,15 +1385,18 @@ class WorldFallbackExtractor:
                 channel_id=channel_id,
             )
             return detail
+        include_leave = self._include_leave_in_schema(captured)
         runner = EphemeralContextRunner(
             actor=self.actor,
             store=self.store,
             triage_llm=llm,
+            timeout_seconds=15.0,
         )
         messages = self._build_scene_action_messages(
             str(captured.get("bot_text") or ""),
             str(captured.get("user_text") or ""),
             str(captured.get("channel_label") or ""),
+            include_leave=include_leave,
         )
         try:
             raw = await runner.decide(
@@ -1134,8 +1421,13 @@ class WorldFallbackExtractor:
             )
             return detail
         parsed = dict(raw) if isinstance(raw, Mapping) else {}
+        is_leaving, leave_destination = (
+            self._extract_onsite_leave_payload(parsed)
+            if include_leave
+            else (False, None)
+        )
         validated = self._validate_scene_action_payload(parsed)
-        if validated is None:
+        if validated is None and not is_leaving:
             detail = {
                 "status": "no_scene_action",
                 "action": "extract_scene_action",
@@ -1162,63 +1454,95 @@ class WorldFallbackExtractor:
                 channel_id=channel_id,
             )
             return detail
-        fallback_ctx = self._fallback_ctx(captured, captured.get("ctx"))
-        target_keys = await self._resolve_scene_targets(
-            world_tools, fallback_ctx, validated["targets"]
+        fallback_ctx = self._fallback_ctx(
+            captured, captured.get("ctx")
         )
-        occurred_value = int(
-            captured.get("occurred_at")
-            or captured.get("turn_start_ms")
-            or self._now_ms()
-        )
-        source_message_id = captured.get("event_source_message_id") or None
-        fields: dict[str, Any] = {
-            "conversationId": str(
-                captured.get("conversation_id") or ""
-            ),
-            "occurredAt": occurred_value,
-            "description": validated["description"],
-            "targetIds": target_keys,
-            "kind": validated["kind"],
-            "source": "fallback",
-        }
-        if source_message_id:
-            fields["sourceMessageId"] = str(source_message_id)
-        if validated["duration_seconds"] is not None:
-            fields["durationSeconds"] = int(
-                validated["duration_seconds"]
+        if validated is not None:
+            target_keys = await self._resolve_scene_targets(
+                world_tools, fallback_ctx, validated["targets"]
             )
-        invoke = getattr(world_tools, "_invoke_adapter", None)
-        result: Any = None
-        if callable(invoke):
-            try:
-                result = invoke(
-                    fallback_ctx,
-                    "report_world_event",
-                    _with_snake_aliases(fields),
+            occurred_value = int(
+                captured.get("occurred_at")
+                or captured.get("turn_start_ms")
+                or self._now_ms()
+            )
+            source_message_id = (
+                captured.get("event_source_message_id") or None
+            )
+            fields: dict[str, Any] = {
+                "conversationId": str(
+                    captured.get("conversation_id") or ""
+                ),
+                "occurredAt": occurred_value,
+                "description": validated["description"],
+                "targetIds": target_keys,
+                "kind": validated["kind"],
+                "source": "fallback",
+            }
+            if source_message_id:
+                fields["sourceMessageId"] = str(source_message_id)
+            if validated["duration_seconds"] is not None:
+                fields["durationSeconds"] = int(
+                    validated["duration_seconds"]
                 )
-                if inspect.isawaitable(result):
-                    result = await result
-            except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "error": str(exc)}
-        applied = bool(
-            isinstance(result, Mapping)
-            and result.get("ok") is not False
-            and not result.get("ignored")
-        )
-        detail = {
-            "status": "applied" if applied else "not_applied",
-            "action": "extract_scene_action",
-            "description": validated["description"],
-            "targets": target_keys,
-            "kind": validated["kind"],
-            "occurred_at": occurred_value,
-            "source_message_id": source_message_id,
-            "reason": validated["reason"],
-            "gate": True,
-            "applied": applied,
-            "result": dict(result) if isinstance(result, Mapping) else result,
-        }
+            invoke = getattr(world_tools, "_invoke_adapter", None)
+            result: Any = None
+            if callable(invoke):
+                try:
+                    result = invoke(
+                        fallback_ctx,
+                        "report_world_event",
+                        _with_snake_aliases(fields),
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception as exc:  # noqa: BLE001
+                    result = {"ok": False, "error": str(exc)}
+            applied = bool(
+                isinstance(result, Mapping)
+                and result.get("ok") is not False
+                and not result.get("ignored")
+            )
+            detail = {
+                "status": "applied" if applied else "not_applied",
+                "action": "extract_scene_action",
+                "description": validated["description"],
+                "targets": target_keys,
+                "kind": validated["kind"],
+                "occurred_at": occurred_value,
+                "source_message_id": source_message_id,
+                "reason": validated["reason"],
+                "gate": True,
+                "applied": applied,
+                "result": (
+                    dict(result) if isinstance(result, Mapping) else result
+                ),
+            }
+        else:
+            detail = {
+                "status": "no_scene_action",
+                "action": "extract_scene_action",
+                "gate": True,
+                "applied": False,
+            }
+        if is_leaving:
+            leave_detail = await self._apply_onsite_leave_update(
+                captured,
+                world_tools,
+                fallback_ctx,
+                leave_destination,
+            )
+            detail["is_leaving"] = True
+            detail["leave"] = leave_detail
+            if leave_detail.get("applied"):
+                detail["status"] = "applied"
+                detail["applied"] = True
+            elif validated is None and detail.get("status") == (
+                "no_scene_action"
+            ):
+                detail["status"] = str(
+                    leave_detail.get("status") or "not_applied"
+                )
         self._audit(
             detail,
             channel_type=channel_type,
@@ -1714,12 +2038,21 @@ class WorldFallbackExtractor:
         world_view = kwargs.get("world_view") or kwargs.get(
             "worldView"
         )
+        is_world_chat_context = self._is_world_chat_context(
+            ctx, conversation_kind
+        )
+        last_scene_action = str(
+            getattr(ctx, "last_scene_action", "")
+            or kwargs.get("last_scene_action")
+            or kwargs.get("scene_action")
+            or ""
+        ).strip()
         can_extract_scene_action = bool(
             self.event_extract_enabled
             and not scene_action_reported
             and matches_scene_action_gate(bot_text)
             and (
-                self._is_world_chat_context(ctx, conversation_kind)
+                is_world_chat_context
                 or self._is_physical_copresence_context(ctx, world_view)
             )
         )
@@ -1741,12 +2074,34 @@ class WorldFallbackExtractor:
             and str(user_text or "").strip()
             and matches_user_presence_gate(user_text)
         )
-        if not has_bot_text and not can_user_presence_fallback:
+        include_onsite_leave = bool(
+            can_extract_scene_action
+            and is_world_chat_context
+            and not world_tool_called
+            and self.onsite_leave_fallback_enabled
+        )
+        onsite_leave_gate = bool(
+            self.onsite_leave_fallback_enabled
+            and is_world_chat_context
+            and not world_tool_called
+            and matches_onsite_leave_gate(
+                bot_text, last_scene_action
+            )
+        )
+        can_onsite_leave_standalone = bool(
+            onsite_leave_gate and not include_onsite_leave
+        )
+        if (
+            not has_bot_text
+            and not can_user_presence_fallback
+            and not can_onsite_leave_standalone
+        ):
             return None
         if (
             not can_extract_scene_action
             and not can_presence_fallback
             and not can_user_presence_fallback
+            and not can_onsite_leave_standalone
         ):
             return None
         llm = self._resolve_triage_llm()
@@ -1813,6 +2168,8 @@ class WorldFallbackExtractor:
                 getattr(ctx, "channel_label", "") or ""
             ),
             "timezone": timezone,
+            "include_onsite_leave": include_onsite_leave,
+            "last_scene_action": last_scene_action,
         }
         last_task: asyncio.Task[Any] | None = None
         if can_presence_fallback:
@@ -1867,6 +2224,29 @@ class WorldFallbackExtractor:
             self._tasks.add(event_task)
             event_task.add_done_callback(self._on_task_done)
             last_task = event_task
+        if can_onsite_leave_standalone:
+            self._audit(
+                {
+                    "status": "scheduled",
+                    "action": "onsite_leave_fallback",
+                    "gate": True,
+                    "bot_text": captured["bot_text"][:500],
+                    "user_text": captured["user_text"][:300],
+                    "last_scene_action": captured[
+                        "last_scene_action"
+                    ][:200],
+                    "turn_start_ms": captured["turn_start_ms"],
+                },
+                channel_type=channel_type,
+                channel_id=conversation_id,
+            )
+            onsite_leave_task = asyncio.create_task(
+                self._run_onsite_leave_fallback(captured),
+                name="world-onsite-leave-fallback",
+            )
+            self._tasks.add(onsite_leave_task)
+            onsite_leave_task.add_done_callback(self._on_task_done)
+            last_task = onsite_leave_task
         if can_user_presence_fallback:
             self._audit(
                 {
@@ -1924,6 +2304,8 @@ class WorldFallbackExtractor:
 
 __all__ = [
     "WorldFallbackExtractor",
+    "matches_onsite_leave_gate",
     "matches_scene_action_gate",
+    "matches_user_presence_gate",
     "matches_world_change_gate",
 ]

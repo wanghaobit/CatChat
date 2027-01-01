@@ -13,7 +13,7 @@ from agent_runtime.channels.base import (
     CHANNEL_GROUP,
     ChannelAdapter,
 )
-from agent_runtime.config import BotConfig
+from agent_runtime.config import BotConfig, RuntimeConfig
 from agent_runtime.llm_client import LLMResponse, LLMUsage
 from agent_runtime.prompt_builder import render_world_anchor
 from agent_runtime.session_store import SessionStore
@@ -24,6 +24,7 @@ from agent_runtime.tool_registry import (
 )
 from agent_runtime.world_fallback import (
     WorldFallbackExtractor,
+    matches_onsite_leave_gate,
     matches_scene_action_gate,
 )
 from chat_server.config import ServerConfig
@@ -1367,5 +1368,342 @@ async def test_user_presence_fallback_writes_without_session_events(
         assert skipped is None
         await extractor.wait_for_pending()
         assert len(tools.note_calls) == 1
+    finally:
+        store.close()
+
+def test_onsite_leave_gate_and_config_default_enable() -> None:
+    positives = [
+        "我先走了",
+        "先撤了",
+        "我先回去了",
+        "那我先出去",
+        "起身走出门",
+        "推门离开",
+        "转身离开",
+        "离开这里",
+        "我先回宿舍",
+        "回办公室",
+        "回家啦",
+        "我去外面转转",
+        "往外走",
+    ]
+    for text in positives:
+        assert matches_onsite_leave_gate(text) is True, text
+    negatives = [
+        "别走",
+        "不要走",
+        "等会再走",
+        "刚才走了",
+        "昨天走了",
+        "他走了",
+        "你先走",
+        "还没走",
+        "走吧？不，等下再走",
+    ]
+    for text in negatives:
+        assert matches_onsite_leave_gate(text) is False, text
+    assert matches_onsite_leave_gate("好的", "起身走出门") is True
+    assert matches_onsite_leave_gate("（摸了摸你的头）") is False
+    cfg = RuntimeConfig()
+    assert cfg.world_onsite_leave_fallback_enabled is True
+
+
+async def test_send_reply_records_cleaned_last_scene_action(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _PresenceAdapter()
+    try:
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「现场临时群」",
+        )
+        result = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "那我先走了",
+                        "scene_action": "起身走出门",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert result["ok"] is True
+        assert ctx.scene_action_reported is True
+        assert ctx.last_scene_action == "起身走出门"
+    finally:
+        store.close()
+
+
+def _onsite_actor(
+    store: SessionStore,
+    bot: Any,
+    adapter: _PresenceAdapter,
+    triage: _TriageLLM,
+) -> Any:
+    return SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        store=store,
+        triage_llm=triage,
+        adapters={"catchat": adapter},
+        runtime_config=SimpleNamespace(
+            timezone=TZ,
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+            world_event_extract_enabled=True,
+            world_user_presence_fallback_enabled=False,
+            world_onsite_leave_fallback_enabled=True,
+        ),
+        llm_config=SimpleNamespace(triage_model="triage"),
+        effective_timezone=lambda: TZ,
+    )
+
+
+async def test_onsite_leave_merged_into_scene_extraction_single_llm(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _PresenceAdapter()
+    adapter.presence_response = {"ok": True, "ignored": False}
+    adapter._conversation_kinds["conv-1"] = "world"
+    triage = _TriageLLM(
+        {
+            "has_scene_action": True,
+            "description": "起身走出门",
+            "targets": [],
+            "kind": "instant",
+            "is_leaving": True,
+            "leave_destination": "宿舍",
+            "reason": "起身离开现场回宿舍",
+        }
+    )
+    actor = _onsite_actor(store, bot, adapter, triage)
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        before_events = store.count_events()
+        extractor = WorldFallbackExtractor(actor, store=store)
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「📍 301实验室」",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "user-msg-1",
+                    "content": "好的",
+                    "meta": {"conversation_kind": "world"},
+                }
+            ],
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="（起身走出门）",
+            user_text="好的",
+            turn_start_ms=901,
+            occurred_at=901,
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        assert len(triage.calls) == 1
+        prompt = json.dumps(
+            triage.calls[0]["messages"], ensure_ascii=False
+        )
+        assert "is_leaving" in prompt
+        assert "leave_destination" in prompt
+        assert len(adapter.report_calls) == 1
+        assert len(adapter.update_calls) == 1
+        leave_call = adapter.update_calls[-1]
+        assert (
+            leave_call.get("movementState")
+            or leave_call.get("movement_state")
+        ) == "en_route"
+        assert leave_call.get("destination") == "宿舍"
+        assert (
+            leave_call.get("ifNotUpdatedSince")
+            or leave_call.get("if_not_updated_since")
+        ) == 901
+        assert leave_call.get("source") == "fallback"
+        assert store.count_events() == before_events
+        audits = store.list_audit_logs(event_type="world_fallback")
+        assert any(
+            item["detail"].get("action") == "onsite_leave_fallback"
+            and item["detail"].get("applied") is True
+            for item in audits
+        )
+    finally:
+        store.close()
+
+
+async def test_onsite_leave_standalone_covers_reported_scene_action_and_stale(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _PresenceAdapter()
+    adapter.presence_response = {"ok": True, "ignored": False}
+    adapter._conversation_kinds["conv-1"] = "world"
+    triage = _TriageLLM(
+        {
+            "is_leaving": True,
+            "leave_destination": "",
+            "reason": "说了先走",
+        }
+    )
+    actor = _onsite_actor(store, bot, adapter, triage)
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        extractor = WorldFallbackExtractor(actor, store=store)
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「📍 301实验室」",
+            scene_action_reported=True,
+            last_scene_action="起身走出门",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "user-msg-2",
+                    "content": "好的",
+                    "meta": {"conversation_kind": "world"},
+                }
+            ],
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="好的，那我先走了",
+            user_text="好的",
+            turn_start_ms=777,
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        assert len(triage.calls) == 1
+        assert triage.calls[0]["max_tokens"] == 1536
+        assert adapter.report_calls == []
+        assert len(adapter.update_calls) == 1
+        call = adapter.update_calls[-1]
+        assert (
+            call.get("sceneAction") or call.get("scene_action")
+        ) == "leave"
+        assert (
+            call.get("ifNotUpdatedSince")
+            or call.get("if_not_updated_since")
+        ) == 777
+        assert call.get("source") == "fallback"
+
+        # Stale fallback: adapter/server ignores because actor moved; the
+        # fallback must still pass the optimistic lock and not crash.
+        adapter.update_calls.clear()
+        adapter.presence_response = {
+            "ok": True,
+            "ignored": True,
+            "reason": "stale_fallback_ignored",
+        }
+        triage2 = _TriageLLM(
+            {
+                "is_leaving": True,
+                "leave_destination": "办公室",
+                "reason": "回办公室",
+            }
+        )
+        actor2 = _onsite_actor(store, bot, adapter, triage2)
+        extractor2 = WorldFallbackExtractor(actor2, store=store)
+        stale_ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「📍 301实验室」",
+            scene_action_reported=True,
+            last_scene_action="",
+            batch_events=list(ctx.batch_events),
+        )
+        stale_task = extractor2.maybe_schedule(
+            ctx=stale_ctx,
+            bot_text="我先回办公室了",
+            user_text="好的",
+            turn_start_ms=500,
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert stale_task is not None
+        await extractor2.wait_for_pending()
+        assert len(triage2.calls) == 1
+        assert adapter.update_calls
+        stale_call = adapter.update_calls[-1]
+        assert (
+            stale_call.get("movementState")
+            or stale_call.get("movement_state")
+        ) == "en_route"
+        assert stale_call.get("destination") == "办公室"
+        assert (
+            stale_call.get("ifNotUpdatedSince")
+            or stale_call.get("if_not_updated_since")
+        ) == 500
+        assert any(
+            item["detail"].get("action") == "onsite_leave_fallback"
+            and item["detail"].get("ignored") is True
+            for item in store.list_audit_logs(
+                event_type="world_fallback"
+            )
+        )
+        assert store.count_events() == 0
+    finally:
+        store.close()
+
+
+async def test_onsite_leave_never_triggers_in_normal_conversation(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _PresenceAdapter()
+    adapter._conversation_kinds["conv-1"] = "normal"
+    triage = _TriageLLM(
+        {"is_leaving": True, "leave_destination": "", "reason": "x"}
+    )
+    actor = _onsite_actor(store, bot, adapter, triage)
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        extractor = WorldFallbackExtractor(actor, store=store)
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="普通群聊",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "user-msg-3",
+                    "content": "好的",
+                    "meta": {"conversation_kind": "normal"},
+                }
+            ],
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="那我先走了",
+            user_text="好的",
+            turn_start_ms=800,
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert task is None
+        assert triage.calls == []
+        assert adapter.update_calls == []
     finally:
         store.close()

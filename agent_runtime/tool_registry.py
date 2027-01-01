@@ -43,6 +43,7 @@ class TurnContext:
     world_tool_called: bool = False
     scene_action_reported: bool = False
     note_user_presence_called: bool = False
+    last_scene_action: str = ""
     last_sent_message_id: str | None = None
     last_sent_created_at: int | None = None
     occurred_at: int | None = None

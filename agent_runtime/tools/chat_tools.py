@@ -1170,6 +1170,7 @@ class ChatTools:
         ctx.last_sent_text = clean_text
         ctx.last_sent_message_id = message_id
         ctx.last_sent_created_at = created_at_ms
+        ctx.last_scene_action = scene_action_clean
         self._append_self_sent(
             self.store,
             self._bot_id(),

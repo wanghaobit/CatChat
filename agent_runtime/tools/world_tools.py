@@ -827,9 +827,11 @@ class WorldTools:
             '"canonical_name":"新建或标准名","scope":"local"|"area",'
             '"add_alias":true|false}。'
             "local 表示可面对面相遇的具体小地点；area 表示学校、城市、大区域等泛区域。"
-            "如果 openPlaces 非空且地名有歧义、无法确定或不确定是否同一地点，"
-            "保守选择现有地点：必须 decision=reuse，填写 openPlaces 中"
-            "最相近地点的 place_id，并沿用其 scope；不要用 create。"
+            "优先复用 openPlaces 中语义相近的已有地点；"
+            "但如果确认待解析地名明显是不同地点（如门口、旁边咖啡厅、停车场、"
+            "不同房间号等），应当选择 decision=create，不要强行复用。"
+            "若地名确有歧义、无法确定是否同一地点，可保守选择现有地点，"
+            "填写 openPlaces 中最相近地点的 place_id 并沿用其 scope。"
             "只有 openPlaces 为空、房间号明确冲突或确认现有地点都不符合时才 create。"
         )
 
@@ -1080,6 +1082,111 @@ class WorldTools:
             _ = status
         return None
 
+    _CONTAINED_PLACE_EXCLUDED_WORDS = (
+        "门口", "门外", "门前", "旁边", "旁", "隔壁", "对面", "附近",
+        "外面", "楼下", "楼上", "后门", "前门", "入口", "出口",
+        "停车场", "车库", "咖啡厅", "咖啡馆", "便利店", "超市",
+        "餐厅", "食堂", "厕所", "洗手间", "卫生间", "走廊", "过道",
+        "楼梯间", "阳台", "天台", "花园", "广场", "操场",
+    )
+
+    @staticmethod
+    def _contained_place_norm(value: Any) -> str:
+        normalized = _normalize_place_key(value)
+        return normalized.replace("的", "")
+
+    @staticmethod
+    def _contained_place_numbers(value: str) -> tuple[str, ...]:
+        return tuple(sorted(set(re.findall(r"\d+", value))))
+
+    def _match_unique_contained_place(
+        self,
+        raw_text: str,
+        places: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        raw_norm = self._contained_place_norm(raw_text)
+        if not raw_norm:
+            return None
+        raw_numbers = self._contained_place_numbers(raw_norm)
+        safe_places: dict[str, dict[str, Any]] = {}
+        alias_owners: dict[str, set[str]] = {}
+        for place in places or []:
+            if not isinstance(place, Mapping):
+                continue
+            visibility = str(
+                place.get("visibility") or "open"
+            ).strip().lower()
+            if visibility and visibility != "open":
+                continue
+            place_id = str(
+                place.get("id")
+                or place.get("placeId")
+                or place.get("place_id")
+                or ""
+            ).strip()
+            if not place_id:
+                continue
+            safe_places[place_id] = dict(place)
+            raw_aliases = place.get("aliases")
+            if isinstance(raw_aliases, list):
+                for alias in raw_aliases:
+                    alias_norm = self._contained_place_norm(alias)
+                    if alias_norm:
+                        alias_owners.setdefault(alias_norm, set()).add(
+                            place_id
+                        )
+        matches: list[dict[str, Any]] = []
+        for place_id, place in safe_places.items():
+            candidates: list[str] = []
+            for key in (
+                "name",
+                "displayName",
+                "display_name",
+                "standardName",
+                "standard_name",
+            ):
+                name_norm = self._contained_place_norm(place.get(key))
+                if name_norm and name_norm not in candidates:
+                    candidates.append(name_norm)
+            raw_aliases = place.get("aliases")
+            if isinstance(raw_aliases, list):
+                for alias in raw_aliases:
+                    alias_norm = self._contained_place_norm(alias)
+                    if (
+                        alias_norm
+                        and alias_owners.get(alias_norm) == {place_id}
+                        and alias_norm not in candidates
+                    ):
+                        candidates.append(alias_norm)
+            matched = False
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                if candidate in raw_norm:
+                    residual = raw_norm.replace(candidate, "", 1)
+                    cand_numbers = self._contained_place_numbers(candidate)
+                elif raw_norm in candidate:
+                    residual = candidate.replace(raw_norm, "", 1)
+                    cand_numbers = self._contained_place_numbers(candidate)
+                else:
+                    continue
+                if any(
+                    word in residual
+                    for word in self._CONTAINED_PLACE_EXCLUDED_WORDS
+                ):
+                    continue
+                if raw_numbers != cand_numbers:
+                    continue
+                matched = True
+                break
+            if matched:
+                matches.append(place)
+        if len(matches) != 1:
+            return None
+        return self._resolution_from_place(
+            matches[0], "L4_substring_fallback"
+        )
+
     async def _resolve_write_place(
         self,
         ctx: Any,
@@ -1175,6 +1282,11 @@ class WorldTools:
             )
             if resolved is not None:
                 return resolved
+        contained_match = self._match_unique_contained_place(
+            raw_text, places
+        )
+        if contained_match is not None:
+            return contained_match
         return await self._degrade_place_to_area(
             ctx, raw_text, places_version
         )

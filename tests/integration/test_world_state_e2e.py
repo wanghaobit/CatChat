@@ -968,7 +968,7 @@ async def test_world_state_stage3_full_e2e(
             == epoch_before["frozen_zone_a"]
         )
         assert len(blocking_triage.calls) == 1
-        assert blocking_triage.calls[0]["max_tokens"] == 120
+        assert blocking_triage.calls[0]["max_tokens"] == 1536
         fallback_audits = actors["chengsha"].store.list_audit_logs(
             event_type="world_fallback"
         )

@@ -363,6 +363,16 @@ class BotActor:
                 ),
             )
         )
+        self.world_onsite_leave_fallback_enabled = bool(
+            kwargs.get(
+                "world_onsite_leave_fallback_enabled",
+                getattr(
+                    self.runtime_config,
+                    "world_onsite_leave_fallback_enabled",
+                    True,
+                ),
+            )
+        )
         self.triage_llm = kwargs.get("triage_llm") or llm_client
         resolved_web_config = kwargs.get("web_config")
         if resolved_web_config is None and self.runtime_config is not None:
@@ -646,6 +656,17 @@ class BotActor:
         if extractor is not None:
             try:
                 extractor.user_presence_fallback_enabled = bool(enabled)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+
+    def set_world_onsite_leave_fallback_enabled(
+        self, enabled: bool
+    ) -> None:
+        self.world_onsite_leave_fallback_enabled = bool(enabled)
+        extractor = getattr(self, "world_fallback_extractor", None)
+        if extractor is not None:
+            try:
+                extractor.onsite_leave_fallback_enabled = bool(enabled)
             except Exception:  # noqa: BLE001, S110 - optional attribute
                 pass
 
@@ -2943,12 +2964,24 @@ class BotActor:
                     ),
                 )
             )
+            onsite_leave_fallback_enabled = bool(
+                getattr(
+                    fallback_extractor,
+                    "onsite_leave_fallback_enabled",
+                    getattr(
+                        getattr(self, "runtime_config", None),
+                        "world_onsite_leave_fallback_enabled",
+                        True,
+                    ),
+                )
+            )
             if (
                 self.world_state_enabled
                 and (
                     self.world_fallback_enabled
                     or event_extract_enabled
                     or user_presence_fallback_enabled
+                    or onsite_leave_fallback_enabled
                 )
                 and fallback_extractor is not None
             ):

@@ -3161,3 +3161,178 @@ def test_user_world_me_disabled_and_recent_places_privacy(tmp_path: Path) -> Non
         assert "共享地点0" not in text
         assert body["nearbyActors"] == []
         assert body["nearbyScenes"] == []
+
+def test_scene_action_leave_overrides_activity_clears_transient_and_never_rebounds(
+    world_env: Any,
+) -> None:
+    env = world_env
+    _make_user(env, "leave-act-user", "王同学")
+    user = _make_user(env, "leave-act-owner", "群主")
+    bot = _make_bot(env, "leave-act-bot", "苏禾")
+    _update(
+        env,
+        bot,
+        home_location="家里",
+        home_activity="休息",
+        routine_slots=[
+            {
+                "start": "07:30",
+                "end": "23:30",
+                "location": "实验室",
+                "activity": "做实验",
+            },
+            {
+                "start": "23:30",
+                "end": "07:30",
+                "location": "家里",
+                "activity": "休息",
+            },
+        ],
+    )
+    _update(
+        env,
+        bot,
+        location="实验室",
+        activity="做实验",
+        tier="activity",
+        timezone=TZ,
+    )
+    user_present = env.client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "实验室",
+            "activity": "做实验",
+            "timezone": TZ,
+        },
+    )
+    assert user_present.status_code == 200, user_present.text
+    # Add an active transient layer to prove leave clears transient_* too.
+    _update(
+        env,
+        bot,
+        location="临时走廊",
+        activity="拿东西",
+        tier="transient",
+        ttl_minutes=15,
+        timezone=TZ,
+    )
+    db = env.app.state.db
+    world_chats = db.conn.execute(
+        "SELECT * FROM conversations WHERE kind = 'world' "
+        "AND archived_at IS NULL"
+    ).fetchall()
+    assert world_chats
+
+    left = _update(
+        env,
+        bot,
+        scene_action="leave",
+        activity="往外走",
+        timezone=TZ,
+    )
+    assert left["ok"] is True
+    assert left.get("placeId") is None
+    assert left["movementState"] == "unknown"
+    assert left["self"]["location"] == "unknown"
+    assert left["self"]["activity"] == "unknown"
+    row = db.conn.execute(
+        "SELECT * FROM world_actors WHERE actor_type = 'bot' "
+        "AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()
+    assert row["personal_location"] == "unknown"
+    assert row["personal_activity"] == "unknown"
+    assert row["place_id"] is None
+    assert row["place_arrived_at"] is None
+    assert row["movement_state"] == "unknown"
+    assert row["destination_place_id"] is None
+    assert row["destination_location"] is None
+    assert row["en_route_arrive_at"] is None
+    assert row["expires_at"] is None
+    assert row["transient_location"] is None
+    assert row["transient_activity"] is None
+    assert row["transient_expires_at"] is None
+    closing_row = db.get_conversation(str(world_chats[0]["id"]))
+    assert closing_row is not None
+    assert closing_row["closing_at"] is not None
+
+    # Advancing the routine clock must NOT bounce the leaver back to "实验室".
+    env.clock["now"] += 60_000
+    view = _view(env, bot)
+    assert view["self"]["location"] == "unknown"
+    assert view["self"]["activity"] == "unknown"
+    assert view["placeId"] is None
+    assert view["movementState"] == "unknown"
+    assert "实验室" not in str(view["self"]["location"])
+
+    # Repeated leave is strictly idempotent: no duplicate leave transition.
+    leaves_before = db.conn.execute(
+        "SELECT COUNT(*) AS n FROM world_transitions "
+        "WHERE actor_type = 'bot' AND actor_id = ? "
+        "AND event_kind = 'place_leave'",
+        (bot["id"],),
+    ).fetchone()["n"]
+    updated_before_repeat = db.conn.execute(
+        "SELECT updated_at FROM world_actors WHERE actor_type = 'bot' "
+        "AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()["updated_at"]
+    env.clock["now"] += 5_000
+    repeated = _update(
+        env,
+        bot,
+        scene_action="leave",
+        activity="继续往外走",
+        timezone=TZ,
+    )
+    assert repeated["ok"] is True
+    assert repeated.get("placeId") is None
+    assert repeated["movementState"] == "unknown"
+    leaves_after = db.conn.execute(
+        "SELECT COUNT(*) AS n FROM world_transitions "
+        "WHERE actor_type = 'bot' AND actor_id = ? "
+        "AND event_kind = 'place_leave'",
+        (bot["id"],),
+    ).fetchone()["n"]
+    assert leaves_after == leaves_before
+    updated_after_repeat = db.conn.execute(
+        "SELECT updated_at FROM world_actors WHERE actor_type = 'bot' "
+        "AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()["updated_at"]
+    assert updated_after_repeat == updated_before_repeat
+    _ = user
+
+
+def test_scene_action_leave_stale_fallback_respects_if_not_updated_since(
+    world_env: Any,
+) -> None:
+    env = world_env
+    bot = _make_bot(env, "leave-stale-bot", "南枝")
+    _update(env, bot, location="咖啡馆", activity="喝咖啡", timezone=TZ)
+    stale_since = env.clock["now"]
+    env.clock["now"] += 1_000
+    moved = _update(
+        env, bot, location="图书馆", activity="看书", timezone=TZ
+    )
+    assert moved["placeId"] is not None
+    stale = env.client.put(
+        "/internal/world/me",
+        headers=bot["headers"],
+        json={
+            "sceneAction": "leave",
+            "ifNotUpdatedSince": stale_since,
+            "source": "fallback",
+            "timezone": TZ,
+        },
+    )
+    assert stale.status_code == 200, stale.text
+    body = stale.json()
+    assert body["ignored"] is True
+    assert body["reason"] == "stale_fallback_ignored"
+    view = _view(env, bot)
+    assert view["self"]["location"] == "图书馆"
+    assert view["self"]["activity"] == "看书"
+    assert view["placeId"] is not None

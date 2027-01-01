@@ -75,6 +75,7 @@ class LLMResponse:
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     usage: LLMUsage = field(default_factory=LLMUsage)
     raw_reasoning_stripped: bool = False
+    finish_reason: str = ""
 
 
 @runtime_checkable
@@ -314,11 +315,18 @@ class OpenAICompatibleClient:
         content = _extract_content(raw_message)
         tool_calls = _parse_tool_calls(raw_message)
         usage = parse_usage(data.get("usage"))
+        raw_finish_reason = first.get(
+            "finish_reason", first.get("finishReason")
+        )
+        finish_reason = (
+            str(raw_finish_reason or "").strip().lower()
+        )
         return LLMResponse(
             content=content,
             tool_calls=tool_calls,
             usage=usage,
             raw_reasoning_stripped=reasoning_stripped,
+            finish_reason=finish_reason,
         )
 
     async def complete_json(

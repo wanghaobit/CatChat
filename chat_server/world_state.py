@@ -2917,6 +2917,8 @@ class WorldStateArbitrator:
         tz_map: Mapping[Any, Any] | None = None,
         explicit_tz: str | None = None,
     ) -> tuple[str, str, str, str]:
+        if str(actor.get("movement_state") or "").strip().lower() == "unknown":
+            return "unknown", "unknown", "unknown", "unknown"
         baseline = self._baseline_for_row(
             actor, now_ms, tz_map, explicit_tz=explicit_tz
         )
@@ -5277,6 +5279,46 @@ class WorldStateArbitrator:
             ended_scene_id: str | None = None
             arrived_location_value: str | None = None
             handled_movement = False
+            leave_priority = bool(
+                scene_action_value == "leave"
+                and movement_value != "en_route"
+            )
+            if leave_priority and location is not None and str(location).strip():
+                requested_location = _clean_field(
+                    location, "location", 40
+                )
+                requested_norm = _normalize_place(requested_location)
+                current_norms: set[str] = set()
+                if old_place_id:
+                    current_norms.add(_normalize_place(old_place_id))
+                    old_place_row = self._place_row_by_id(
+                        conn, str(old_place_id)
+                    )
+                    if old_place_row is not None:
+                        current_norms.add(
+                            _normalize_place(
+                                old_place_row.get("display_name")
+                            )
+                        )
+                        current_norms.add(
+                            _normalize_place(
+                                old_place_row.get("normalized_name")
+                            )
+                        )
+                personal_norm = _normalize_place(
+                    row.get("personal_location")
+                )
+                if personal_norm and personal_norm != "unknown":
+                    current_norms.add(personal_norm)
+                if requested_norm and requested_norm not in current_norms:
+                    leave_priority = False
+            elif (
+                leave_priority
+                and place_id is not None
+                and str(place_id).strip()
+                and str(place_id) != str(old_place_id or "")
+            ):
+                leave_priority = False
             if scene_action_value == "end_activity":
                 row = self._ensure_actor_row(
                     conn, actor_type, actor_id, now
@@ -5414,58 +5456,115 @@ class WorldStateArbitrator:
                 new_place_id = None
                 new_movement = "en_route"
                 transition_needed = True
-            elif scene_action_value == "leave" and not status_requested:
+            elif scene_action_value == "leave" and leave_priority:
+                handled_movement = True
                 row = self._ensure_actor_row(
                     conn, actor_type, actor_id, now
                 )
-                if self._actor_mode_scene(conn, row, "physical") is not None:
-                    left_physical = self._leave_scene_tx(
-                        conn,
-                        row,
-                        "physical",
-                        now,
-                        events,
-                        reason="scene_action_leave",
-                    )
-                    row = self._ensure_actor_row(
-                        conn, actor_type, actor_id, now
-                    )
-                conn.execute(
-                    "UPDATE world_actors SET personal_location = 'unknown', "
-                    "personal_activity = 'unknown', expires_at = NULL, "
-                    "place_id = NULL, place_arrived_at = NULL, "
-                    "movement_state = 'unknown', "
-                    "destination_place_id = NULL, "
-                    "destination_location = NULL, "
-                    "en_route_arrive_at = NULL, updated_at = ? "
-                    "WHERE actor_type = ? AND actor_id = ?",
-                    (now, actor_type, actor_id),
+                had_physical_scene = (
+                    self._actor_mode_scene(conn, row, "physical")
+                    is not None
                 )
-                new_place_id, new_movement = (
-                    self._restore_actor_baseline_place_tx(
-                        conn,
-                        actor_type,
-                        actor_id,
-                        now,
-                        None,
-                        timezone,
-                    )
+                transient_location = str(
+                    row.get("transient_location") or ""
+                ).strip()
+                raw_transient_exp = row.get("transient_expires_at")
+                try:
+                    transient_exp = int(raw_transient_exp or 0)
+                except (TypeError, ValueError):
+                    transient_exp = 0
+                had_effective_transient = bool(
+                    transient_location
+                    and transient_location.lower() != "unknown"
+                    and (transient_exp <= 0 or transient_exp > now)
                 )
-                if old_place_id and new_place_id == old_place_id:
-                    # Explicit leave must never keep the actor stuck in the
-                    # exact place they asked to leave.
+                row_place_id = row.get("place_id")
+                old_movement_value = str(
+                    old_movement or row.get("movement_state") or ""
+                ).strip().lower()
+                already_absent = (
+                    not old_place_id
+                    and not row_place_id
+                    and not had_physical_scene
+                    and old_movement_value != "en_route"
+                    and not had_effective_transient
+                )
+                if already_absent:
+                    cleanup_needed = bool(
+                        str(row.get("personal_location") or "")
+                        not in {"", "unknown"}
+                        or str(row.get("personal_activity") or "")
+                        not in {"", "unknown"}
+                        or str(row.get("tier") or "") not in {"", "unknown"}
+                        or str(row.get("confidence") or "")
+                        not in {"", "unknown"}
+                        or row.get("place_id") is not None
+                        or row.get("place_arrived_at") is not None
+                        or str(row.get("movement_state") or "")
+                        not in {"", "unknown"}
+                        or row.get("destination_place_id") is not None
+                        or row.get("destination_location") is not None
+                        or row.get("en_route_arrive_at") is not None
+                        or row.get("expires_at") is not None
+                        or row.get("transient_location") is not None
+                        or row.get("transient_activity") is not None
+                        or row.get("transient_expires_at") is not None
+                    )
+                    if cleanup_needed:
+                        conn.execute(
+                            "UPDATE world_actors SET "
+                            "personal_location = 'unknown', "
+                            "personal_activity = 'unknown', "
+                            "tier = 'unknown', confidence = 'unknown', "
+                            "prev_stable_location = NULL, "
+                            "prev_stable_activity = NULL, "
+                            "last_transition_note = '', expires_at = NULL, "
+                            "place_id = NULL, place_arrived_at = NULL, "
+                            "movement_state = 'unknown', "
+                            "destination_place_id = NULL, "
+                            "destination_location = NULL, "
+                            "en_route_arrive_at = NULL, "
+                            "transient_location = NULL, "
+                            "transient_activity = NULL, "
+                            "transient_expires_at = NULL, updated_at = ? "
+                            "WHERE actor_type = ? AND actor_id = ?",
+                            (now, actor_type, actor_id),
+                        )
+                else:
+                    if had_physical_scene:
+                        left_physical = self._leave_scene_tx(
+                            conn,
+                            row,
+                            "physical",
+                            now,
+                            events,
+                            reason="scene_action_leave",
+                        )
+                        row = self._ensure_actor_row(
+                            conn, actor_type, actor_id, now
+                        )
                     conn.execute(
-                        "UPDATE world_actors SET place_id = NULL, "
-                        "place_arrived_at = NULL, movement_state = 'unknown', "
-                        "updated_at = ? WHERE actor_type = ? AND actor_id = ?",
+                        "UPDATE world_actors SET "
+                        "personal_location = 'unknown', "
+                        "personal_activity = 'unknown', "
+                        "tier = 'unknown', confidence = 'unknown', "
+                        "prev_stable_location = NULL, "
+                        "prev_stable_activity = NULL, "
+                        "last_transition_note = '', expires_at = NULL, "
+                        "place_id = NULL, place_arrived_at = NULL, "
+                        "movement_state = 'unknown', "
+                        "destination_place_id = NULL, "
+                        "destination_location = NULL, "
+                        "en_route_arrive_at = NULL, "
+                        "transient_location = NULL, "
+                        "transient_activity = NULL, "
+                        "transient_expires_at = NULL, updated_at = ? "
+                        "WHERE actor_type = ? AND actor_id = ?",
                         (now, actor_type, actor_id),
                     )
-                    new_place_id = None
-                    new_movement = "unknown"
-                row = self._ensure_actor_row(
-                    conn, actor_type, actor_id, now
-                )
-                transition_needed = True
+                new_place_id = None
+                new_movement = "unknown"
+                transition_needed = not already_absent
             if status_requested and not handled_movement:
                 tier_value = str(tier or "activity").strip().lower()
                 if tier_value not in TIER_DEFAULT_TTL_MINUTES:

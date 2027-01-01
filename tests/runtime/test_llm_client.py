@@ -114,6 +114,7 @@ async def test_openai_client_tools_json_reasoning_and_deepseek_cache() -> None:
     assert response.content == "我先看看记忆。"
     assert "SECRET" not in (response.content or "")
     assert response.raw_reasoning_stripped is True
+    assert response.finish_reason == "tool_calls"
     assert response.usage == LLMUsage(
         prompt_tokens=1000, cached_tokens=860, completion_tokens=120
     )

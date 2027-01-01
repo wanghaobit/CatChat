@@ -912,6 +912,7 @@ async def test_ephemeral_runner_logs_truncated_in_reasoning_and_note_defaults_ac
                 return LLMResponse(
                     content="",
                     raw_reasoning_stripped=True,
+                    finish_reason="length",
                     usage=LLMUsage(prompt_tokens=20, completion_tokens=1536),
                 )
 
@@ -944,3 +945,215 @@ async def test_ephemeral_runner_logs_truncated_in_reasoning_and_note_defaults_ac
         assert adapter.note_calls[-1]["activity"] == "在这里"
     finally:
         store.close()
+
+async def test_llm_response_finish_reason_and_ephemeral_four_diagnostics(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    from agent_runtime.llm_client import OpenAICompatibleClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "ok",
+                            "reasoning_content": "hidden",
+                        },
+                        "finish_reason": " LENGTH ",
+                    }
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+        )
+
+    client = OpenAICompatibleClient(
+        base_url="https://llm.example/v1/chat/completions",
+        api_key="k",
+        model="m",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        response = await client.complete([{"role": "user", "content": "hi"}])
+        assert response.finish_reason == "length"
+        assert response.raw_reasoning_stripped is True
+    finally:
+        await client.aclose()
+
+    bot = _bot_config()
+    _ws, store = _workspace_store(tmp_path / "diag4", bot)
+    try:
+        class _FixedLLM:
+            def __init__(
+                self,
+                *,
+                content: str,
+                finish_reason: str,
+                reasoning: bool = False,
+            ) -> None:
+                self.content = content
+                self.finish_reason = finish_reason
+                self.reasoning = reasoning
+
+            async def complete(
+                self, messages: list[dict[str, Any]], **kwargs: Any
+            ) -> LLMResponse:
+                return LLMResponse(
+                    content=self.content,
+                    raw_reasoning_stripped=self.reasoning,
+                    finish_reason=self.finish_reason,
+                    usage=LLMUsage(
+                        prompt_tokens=5, completion_tokens=3
+                    ),
+                )
+
+        cases = [
+            ("length", "", True, "truncated_in_reasoning"),
+            ("length", '{"has_scene_action":', False, "truncated_json"),
+            ("stop", "", False, "empty_content"),
+            ("stop", "not json", False, "invalid_json"),
+        ]
+        for finish_reason, content, reasoning, expected in cases:
+            llm = _FixedLLM(
+                content=content,
+                finish_reason=finish_reason,
+                reasoning=reasoning,
+            )
+            runner = EphemeralContextRunner(
+                store=store, triage_llm=llm
+            )
+            assert runner.timeout_seconds == 15.0
+            result = await runner.decide(
+                "sys", "user", purpose="diag_test"
+            )
+            assert result is None
+            audit = store.list_audit_logs(
+                event_type="ephemeral_decision"
+            )[0]
+            assert audit["detail"]["error"] == expected
+            assert audit["detail"]["finish_reason"] == finish_reason
+    finally:
+        store.close()
+
+
+def _contained_place_tools(
+    tmp_path: Path,
+    places: list[dict[str, Any]],
+    *,
+    area_place: dict[str, Any] | None = None,
+) -> tuple[WorldTools, _PlaceAdapter, _TriageReplyLLM, SessionStore]:
+    adapter = _PlaceAdapter(
+        places={"placesVersion": 4, "places": places},
+        resolve_responses=(
+            [
+                {
+                    "ok": True,
+                    "placesVersion": 5,
+                    "place": area_place,
+                    "reused": False,
+                    "forcedCreate": False,
+                }
+            ]
+            if area_place is not None
+            else []
+        ),
+    )
+    triage = _TriageReplyLLM(["not a json object"])
+    tools, _ = _tools(tmp_path / "contained", adapter, triage)
+    assert tools.store is not None
+    return tools, adapter, triage, tools.store
+
+
+async def test_l4_failed_substring_fallback_reuses_safe_and_rejects_facets(
+    tmp_path: Path,
+) -> None:
+    lab = {
+        "id": "wp_lab",
+        "name": "实验室",
+        "scope": "local",
+        "visibility": "open",
+        "aliases": [],
+    }
+    lib = {
+        "id": "wp_lib",
+        "name": "图书馆",
+        "scope": "local",
+        "visibility": "open",
+        "aliases": [],
+    }
+    safe_cases = [
+        ("学校实验室", lab),
+        ("学校的实验室", lab),
+        ("实验室", {**lab, "name": "学校实验室"}),
+    ]
+    for index, (raw, place) in enumerate(safe_cases):
+        tools, adapter, triage, store = _contained_place_tools(
+            tmp_path / f"safe-{index}", [place]
+        )
+        try:
+            ctx = _ctx()
+            result = await tools.update_my_presence(
+                location=raw, activity="做实验", ctx=ctx
+            )
+            assert result["ok"] is True
+            assert adapter.update_calls[-1]["placeId"] == "wp_lab"
+            assert adapter.update_calls[-1]["placeScope"] == "local"
+            # Local fallback only: no server resolve call => no alias write.
+            assert adapter.resolve_calls == []
+            assert len(triage.calls) == 1
+            prompt_text = json.dumps(
+                triage.calls[0]["messages"], ensure_ascii=False
+            )
+            assert "优先复用" in prompt_text
+            assert "明显是不同地点" in prompt_text
+            assert "create" in prompt_text
+            audits = store.list_audit_logs(event_type="world_op")
+            assert any(
+                item["detail"].get("placeResolutionLayer")
+                == "L4_substring_fallback"
+                for item in audits
+            )
+        finally:
+            store.close()
+
+    excluded_cases = [
+        ("实验室门口", lab),
+        ("实验室旁边的咖啡厅", lab),
+        ("图书馆停车场", lib),
+    ]
+    for index, (raw, place) in enumerate(excluded_cases):
+        area_place = {
+            "id": f"wp_area_{index}",
+            "name": raw,
+            "scope": "area",
+            "visibility": "open",
+            "aliases": [],
+        }
+        tools, adapter, triage, store = _contained_place_tools(
+            tmp_path / f"excluded-{index}",
+            [place],
+            area_place=area_place,
+        )
+        try:
+            ctx = _ctx()
+            result = await tools.update_my_presence(
+                location=raw, activity="路过", ctx=ctx
+            )
+            assert result["ok"] is True
+            assert adapter.update_calls[-1]["placeScope"] == "area"
+            assert adapter.resolve_calls
+            resolve_call = adapter.resolve_calls[0]
+            assert resolve_call["decision"] == "create"
+            assert resolve_call["scope"] == "area"
+            assert resolve_call.get("placeId") in {None, ""}
+            assert not any(
+                call.get("decision") == "reuse"
+                or call.get("addAlias") is True
+                for call in adapter.resolve_calls
+            )
+        finally:
+            store.close()

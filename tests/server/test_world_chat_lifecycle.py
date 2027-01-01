@@ -1375,10 +1375,12 @@ def test_bot_scene_action_leave_exits_place_and_world_chat(
     res1 = client.put(
         "/internal/world/me",
         headers=b1["headers"],
-        json={"sceneAction": "leave"},
+        json={"sceneAction": "leave", "activity": "往外走"},
     )
     assert res1.status_code == 200, res1.text
     assert res1.json().get("placeId") is None
+    assert res1.json()["self"]["location"] == "unknown"
+    assert res1.json()["self"]["activity"] == "unknown"
     convs_after_b1 = _world_convs(client, user)
     assert len(convs_after_b1) == 1
     assert _bot_member_ids(convs_after_b1[0]) == [b2["id"]]

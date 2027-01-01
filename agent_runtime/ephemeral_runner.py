@@ -59,6 +59,18 @@ def _parse_json_object(value: Any) -> dict[str, Any] | None:
     return None
 
 
+def _result_finish_reason(result: Any) -> str:
+    if isinstance(result, Mapping):
+        raw = result.get(
+            "finish_reason", result.get("finishReason", "")
+        )
+    else:
+        raw = getattr(
+            result, "finish_reason", getattr(result, "finishReason", "")
+        )
+    return str(raw or "").strip().lower()
+
+
 def _usage_tokens(result: Any) -> tuple[int, int, int]:
     usage: Any = None
     if isinstance(result, Mapping):
@@ -96,7 +108,7 @@ class EphemeralContextRunner:
         store: Any | None = None,
         triage_llm: Any | None = None,
         llm_client: Any | None = None,
-        timeout_seconds: float = 8.0,
+        timeout_seconds: float = 15.0,
     ) -> None:
         # Convenience for tests calling EphemeralContextRunner(fake_llm).
         if (
@@ -138,6 +150,7 @@ class EphemeralContextRunner:
         result: Any = None,
         error: str = "",
         parsed: Mapping[str, Any] | None = None,
+        finish_reason: str = "",
     ) -> None:
         store = self.store
         if store is None:
@@ -155,6 +168,7 @@ class EphemeralContextRunner:
             "ok": bool(ok),
             "max_tokens": int(max_tokens),
             "error": str(error or ""),
+            "finish_reason": str(finish_reason or ""),
         }
         if parsed is not None:
             detail["decision"] = dict(parsed)
@@ -289,22 +303,37 @@ class EphemeralContextRunner:
             return None
         raw_content = _extract_content(result)
         parsed = _parse_json_object(raw_content)
+        finish_reason = _result_finish_reason(result)
         if parsed is None:
             empty_content = not str(raw_content or "").strip()
-            reasoning_stripped = bool(
-                getattr(result, "raw_reasoning_stripped", False)
-            )
-            error_kind = (
-                "truncated_in_reasoning"
-                if empty_content and reasoning_stripped
-                else "invalid_json"
-            )
+            if isinstance(result, Mapping):
+                reasoning_stripped = bool(
+                    result.get(
+                        "raw_reasoning_stripped",
+                        result.get("rawReasoningStripped", False),
+                    )
+                )
+            else:
+                reasoning_stripped = bool(
+                    getattr(result, "raw_reasoning_stripped", False)
+                )
+            if finish_reason == "length":
+                error_kind = (
+                    "truncated_in_reasoning"
+                    if empty_content and reasoning_stripped
+                    else "truncated_json"
+                )
+            elif empty_content:
+                error_kind = "empty_content"
+            else:
+                error_kind = "invalid_json"
             self._audit(
                 purpose=purpose,
                 ok=False,
                 max_tokens=max_tokens,
                 result=result,
                 error=error_kind,
+                finish_reason=finish_reason,
             )
             return None
         self._audit(
@@ -313,6 +342,7 @@ class EphemeralContextRunner:
             max_tokens=max_tokens,
             result=result,
             parsed=parsed,
+            finish_reason=finish_reason,
         )
         return parsed
 

@@ -831,6 +831,7 @@ class RuntimeConfig(BaseModel):
     world_fallback_enabled: bool = False
     world_event_extract_enabled: bool = True
     world_user_presence_fallback_enabled: bool = True
+    world_onsite_leave_fallback_enabled: bool = True
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
@@ -858,6 +859,15 @@ class RuntimeConfig(BaseModel):
     )
     @classmethod
     def _coerce_world_user_presence_fallback_bool(
+        cls, value: Any, info: ValidationInfo
+    ) -> bool:
+        return _parse_bool(value, True)
+
+    @field_validator(
+        "world_onsite_leave_fallback_enabled", mode="before"
+    )
+    @classmethod
+    def _coerce_world_onsite_leave_fallback_bool(
         cls, value: Any, info: ValidationInfo
     ) -> bool:
         return _parse_bool(value, True)
@@ -938,6 +948,17 @@ class RuntimeConfig(BaseModel):
             if raw_user_presence != "":
                 self.world_user_presence_fallback_enabled = _parse_bool(
                     raw_user_presence, True
+                )
+        if "world_onsite_leave_fallback_enabled" not in fields_set:
+            raw_onsite_leave = env_first(
+                None,
+                "CATCHAT_WORLD_ONSITE_LEAVE_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_ONSITE_LEAVE_FALLBACK_ENABLED",
+                "",
+            )
+            if raw_onsite_leave != "":
+                self.world_onsite_leave_fallback_enabled = _parse_bool(
+                    raw_onsite_leave, True
                 )
         return self
 
@@ -1026,6 +1047,17 @@ class RuntimeConfig(BaseModel):
                     "worldUserPresenceFallbackEnabled"
                 )
             )
+        if (
+            "world_onsite_leave_fallback_enabled"
+            not in runtime_section
+            and "worldOnsiteLeaveFallbackEnabled"
+            in runtime_section
+        ):
+            merged["world_onsite_leave_fallback_enabled"] = (
+                runtime_section.get(
+                    "worldOnsiteLeaveFallbackEnabled"
+                )
+            )
         raw_state_yaml = merged.get("world_state_enabled")
         if "world_state_enabled" not in merged or raw_state_yaml is None:
             raw_state = env_first(
@@ -1102,6 +1134,28 @@ class RuntimeConfig(BaseModel):
         else:
             merged["world_user_presence_fallback_enabled"] = _parse_bool(
                 raw_user_presence_yaml, True
+            )
+        raw_onsite_leave_yaml = merged.get(
+            "world_onsite_leave_fallback_enabled"
+        )
+        if (
+            "world_onsite_leave_fallback_enabled" not in merged
+            or raw_onsite_leave_yaml is None
+        ):
+            raw_onsite_leave = env_first(
+                source_env,
+                "CATCHAT_WORLD_ONSITE_LEAVE_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_ONSITE_LEAVE_FALLBACK_ENABLED",
+                "",
+            )
+            merged["world_onsite_leave_fallback_enabled"] = (
+                _parse_bool(raw_onsite_leave, True)
+                if raw_onsite_leave != ""
+                else True
+            )
+        else:
+            merged["world_onsite_leave_fallback_enabled"] = _parse_bool(
+                raw_onsite_leave_yaml, True
             )
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section
