@@ -3712,6 +3712,12 @@ class WorldStateArbitrator:
     async def _run_world_timer_once(self, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
+            # Detach this finished timer before ticking so the tick can arm
+            # the *next* deadline. Otherwise schedule_world_timers sees this
+            # still-running task as the current timer and drops the next one.
+            if self._timer_task is asyncio.current_task():
+                self._timer_task = None
+                self._timer_deadline_ms = None
             await self.tick_world_timers()
         except asyncio.CancelledError:
             raise

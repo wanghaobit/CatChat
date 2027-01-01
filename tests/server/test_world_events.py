@@ -1191,6 +1191,112 @@ async def test_en_route_real_async_timer_auto_arrives(tmp_path: Path) -> None:
         await world.shutdown_world_timers()
         db.close()
 
+@pytest.mark.asyncio
+async def test_en_route_timer_reschedules_for_second_deadline(
+    tmp_path: Path,
+) -> None:
+    """Two close en_route deadlines must both arrive via the async timer."""
+    import asyncio
+
+    from chat_server.config import ServerConfig
+    from chat_server.db import ChatDatabase
+    from chat_server.world_state import WorldStateArbitrator
+
+    config = ServerConfig(
+        data_dir=tmp_path / "timer-db-two",
+        jwt_secret="timer-test-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone=TZ,
+        world_en_route_default_seconds=5,
+    )
+    db = ChatDatabase(config)
+    user = db.create_user("timer-user", "王同学", "password")
+    bot1, _token1 = db.create_bot("timer-bot-a", "苏禾", "测试")
+    bot2, _token2 = db.create_bot("timer-bot-b", "南枝", "测试")
+
+    class _Hub:
+        def is_bot_online(self, _bot_id: str) -> bool:
+            return True
+
+        def is_user_online(self, _user_id: str) -> bool:
+            return True
+
+        async def send_to_bot(self, _bot_id: str, _payload: dict[str, Any]) -> None:
+            return None
+
+        async def send_to_user(self, _user_id: str, _payload: dict[str, Any]) -> None:
+            return None
+
+    clock = {"now": 1_800_000_000_000}
+    world = WorldStateArbitrator(db, config, hub=_Hub(), clock=lambda: clock["now"])
+    try:
+        world.update_actor_presence(
+            "user", user["id"], location="301实验室", activity="做实验", timezone=TZ
+        )
+        world.update_actor_presence(
+            "bot", bot1["id"], location="图书馆", activity="看书", timezone=TZ
+        )
+        world.update_actor_presence(
+            "bot", bot2["id"], location="教室", activity="上课", timezone=TZ
+        )
+        start = clock["now"]
+        world.update_actor_presence(
+            "bot",
+            bot1["id"],
+            movement_state="en_route",
+            destination="301实验室",
+            eta_seconds=5,
+            timezone=TZ,
+        )
+        world.update_actor_presence(
+            "bot",
+            bot2["id"],
+            movement_state="en_route",
+            destination="301实验室",
+            eta_seconds=6,
+            timezone=TZ,
+        )
+        assert world._timer_task is not None and not world._timer_task.done()
+
+        clock["now"] = start + 5_000
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 6.5
+        row1 = None
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            row1 = db.conn.execute(
+                "SELECT movement_state, place_id FROM world_actors "
+                "WHERE actor_type = 'bot' AND actor_id = ?",
+                (bot1["id"],),
+            ).fetchone()
+            if row1["movement_state"] == "present":
+                break
+        assert row1 is not None and row1["movement_state"] == "present"
+
+        # The first tick must arm a follow-up timer for the 1-second-later
+        # deadline instead of dropping it after the current task completes.
+        assert world._timer_task is not None and not world._timer_task.done()
+        clock["now"] = start + 6_000
+        deadline = loop.time() + 2.5
+        row2 = None
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            row2 = db.conn.execute(
+                "SELECT movement_state, place_id FROM world_actors "
+                "WHERE actor_type = 'bot' AND actor_id = ?",
+                (bot2["id"],),
+            ).fetchone()
+            if row2["movement_state"] == "present":
+                break
+        assert row2 is not None and row2["movement_state"] == "present"
+        assert row2["place_id"] == "place:301实验室"
+    finally:
+        await world.shutdown_world_timers()
+        db.close()
+
+
 def test_proposal_accept_arrived_false_eta_auto_arrives(env: Any) -> None:
     client = env.client
     admin = env.admin_headers
