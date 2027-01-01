@@ -248,7 +248,7 @@ class EphemeralContextRunner:
         self,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 160,
+        max_tokens: int = 1536,
         purpose: str = "ephemeral",
     ) -> dict[str, Any] | None:
         llm = self._resolve_llm()
@@ -287,14 +287,24 @@ class EphemeralContextRunner:
                 error=str(exc),
             )
             return None
-        parsed = _parse_json_object(_extract_content(result))
+        raw_content = _extract_content(result)
+        parsed = _parse_json_object(raw_content)
         if parsed is None:
+            empty_content = not str(raw_content or "").strip()
+            reasoning_stripped = bool(
+                getattr(result, "raw_reasoning_stripped", False)
+            )
+            error_kind = (
+                "truncated_in_reasoning"
+                if empty_content and reasoning_stripped
+                else "invalid_json"
+            )
             self._audit(
                 purpose=purpose,
                 ok=False,
                 max_tokens=max_tokens,
                 result=result,
-                error="invalid_json",
+                error=error_kind,
             )
             return None
         self._audit(

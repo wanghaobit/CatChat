@@ -564,8 +564,8 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                     "type": "string",
                     "enum": ["leave", "end_activity"],
                     "description": (
-                        "可选：leave 仅离开当前场景 / end_activity "
-                        "结束当前共享物理活动但大家仍留在原地互见"
+                        "可选：leave 离开当前现场/地点并回到常驻点（同步退出当前世界群聊） / "
+                        "end_activity 结束当前共享物理活动但大家仍留在原地互见"
                     ),
                 },
                 "visibility": {
@@ -715,12 +715,13 @@ TOOL_ORDER = list(TOOL_SCHEMAS.keys())
 
 _SEND_REPLY_WORLD_EXTRA_PROPERTIES: dict[str, Any] = {
     "scene_action": _str_prop(
-        "可选：你在当前面对面物理现场刚做出的可观察肢体动作"
-        "（只描述自己的动作，绝不替别人写反应/心理；普通网聊勿填）。"
+        "可选：你在当前面对面物理现场刚做出的、可被他人亲眼看见的外部身体动作"
+        "（只描述自己的可见肢体动作；严禁写自己或他人的心理活动/内心独白，"
+        "也不要把说出口的对话台词写进这里；普通网聊勿填）。"
         "如果动作表示你要离场或走出当前地点，必须同时调用 "
         "update_my_presence，设置 movement_state='en_route' 和 "
-        "destination，或直接更新到新地点；仅填写本字段不会离开现场，"
-        "也不会退出当前世界群聊。"
+        "destination、更新到新地点，或传 scene_action='leave'；仅填写本字段"
+        "不会离开现场，也不会退出当前世界群聊。"
     ),
     "scene_action_targets": _array_str_prop(
         "可选：动作涉及的在场对象昵称列表（如 [\"南枝\"]、[\"用户\"]），"

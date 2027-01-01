@@ -1469,12 +1469,14 @@ async def test_fallback_gate_blocks_recall_hypotheticals_and_async_self_write(
     assert matches_user_presence_gate("刚到家") is True
     for text in (
         "我在会客厅",
+        "@苏禾 我在会客厅",
+        "对了我在会客厅等你",
         "来会客厅找我",
         "萌，来会客厅找我吧",
         "到会客厅等我",
     ):
         assert matches_user_presence_gate(text) is True, text
-    for text in ("来会客厅吧", "我在会上", "我来杯咖啡"):
+    for text in ("来会客厅吧", "我在会上", "我来杯咖啡", "@苏禾 你在会客厅干嘛？"):
         assert matches_user_presence_gate(text) is False, text
 
     _workspace, store, _bot_config = _workspace_store(tmp_path)
@@ -1541,7 +1543,7 @@ async def test_fallback_gate_blocks_recall_hypotheticals_and_async_self_write(
         assert task is not None
         await extractor.wait_for_pending()
         assert len(custom_llm.calls) == 1
-        assert custom_llm.calls[0]["max_tokens"] == 120
+        assert custom_llm.calls[0]["max_tokens"] == 1536
         assert custom_llm.calls[0]["json_mode"] is True
         assert len(fake_tools.update_calls) == 1
         call = fake_tools.update_calls[0]

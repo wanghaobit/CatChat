@@ -827,10 +827,10 @@ class WorldTools:
             '"canonical_name":"新建或标准名","scope":"local"|"area",'
             '"add_alias":true|false}。'
             "local 表示可面对面相遇的具体小地点；area 表示学校、城市、大区域等泛区域。"
-            "如果地名有歧义、无法确定或不确定是否同一地点，"
+            "如果 openPlaces 非空且地名有歧义、无法确定或不确定是否同一地点，"
             "保守选择现有地点：必须 decision=reuse，填写 openPlaces 中"
             "最相近地点的 place_id，并沿用其 scope；不要用 create。"
-            "只有确认现有地点都不符合时才 create。"
+            "只有 openPlaces 为空、房间号明确冲突或确认现有地点都不符合时才 create。"
         )
 
     def _place_user_prompt(
@@ -1047,7 +1047,7 @@ class WorldTools:
                         self._place_user_prompt(
                             raw_location, new_places, excerpts
                         ),
-                        max_tokens=640,
+                        max_tokens=1536,
                         purpose="place_resolve_retry",
                     )
                     if isinstance(retry_decision, Mapping):
@@ -1159,7 +1159,7 @@ class WorldTools:
         decision = await runner.decide(
             self._place_system_prompt(),
             self._place_user_prompt(raw_text, places, excerpts),
-            max_tokens=640,
+            max_tokens=1536,
             purpose="place_resolve",
         )
         if isinstance(decision, Mapping):
@@ -1851,11 +1851,18 @@ class WorldTools:
                     explicit_place_id=place_id,
                     explicit_place_scope=place_scope,
                 )
+        effective_activity = str(activity or "").strip()
+        if (
+            action_value == "present"
+            and not effective_activity
+            and str(location or "").strip()
+        ):
+            effective_activity = "在这里"
         fields: dict[str, Any] = {
             "userId": sender_id,
             "conversationId": conv_id,
             "location": str(location or ""),
-            "activity": str(activity or ""),
+            "activity": effective_activity,
             "presenceAction": str(presence_action or "present"),
         }
         if note_resolution is not None:

@@ -110,8 +110,8 @@ def matches_scene_action_gate(text: Any) -> bool:
 
 
 _USER_PRESENCE_TRIGGER_RE = re.compile(
-    r"^(?:(?:我|俺|咱)(?:现在|目前|刚刚|刚|已经|这才|正?要|准备|马上|正)?"
-    r"|(?:现在|目前|刚刚|刚|已经|这才))?"
+    r"(?:(?:我|俺|咱)(?:现在|目前|刚刚|刚|已经|这才|正?要|准备|马上|正)?"
+    r"|^(?:现在|目前|刚刚|刚|已经|这才)?)"
     r"(?:在|到(?:了)?|来到|到达|去了|去|前往|赶往|动身去|动身到|"
     r"出发去|出发到|离开(?:了)?|回到(?:了)?|回)"
     r"\s*"
@@ -480,7 +480,7 @@ class WorldFallbackExtractor:
             ).strip()
         desired: dict[str, Any] = {
             "json_mode": True,
-            "max_tokens": 120,
+            "max_tokens": 1536,
         }
         if model_override:
             desired["model_override"] = model_override
@@ -993,9 +993,10 @@ class WorldFallbackExtractor:
     ) -> list[dict[str, Any]]:
         system = (
             "你是现场可观察动作提取器。只输出严格 JSON，不要解释或 markdown。"
-            "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的身体动作；"
-            "绝不替别人写反应或心理，不编造未发生动作。"
-            "普通网聊、比喻或没有明确括号动作时填 false。"
+            "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的外部身体动作；"
+            "严禁写入自己或他人的心理活动、内心独白、情绪想法（如“心里一紧”“暗想”“觉得”），"
+            "严禁把说出口的对话台词写进 description，不替别人写反应，不编造未发生动作。"
+            "普通网聊、比喻或没有明确可观察身体动作时填 false。"
             "输出 schema：{"
             "\"has_scene_action\": bool, \"description\": str, "
             "\"targets\": [str], \"kind\": \"ongoing\"|\"instant\", "
@@ -1114,7 +1115,7 @@ class WorldFallbackExtractor:
             raw = await runner.decide(
                 messages[0]["content"],
                 messages[1]["content"],
-                max_tokens=160,
+                max_tokens=1536,
                 purpose="scene_action_extract",
             )
         except Exception as exc:  # noqa: BLE001
@@ -1251,7 +1252,9 @@ class WorldFallbackExtractor:
         system = (
             "你是用户位置同步提取器。只输出严格 JSON，不要解释或 markdown。"
             "只根据用户本人明确说出的此刻所在地点、刚到哪、正要去哪或离开哪，"
+            "以及“来 X 找我 / 到 X 等我 / 回 X 找我”这类表明用户此刻就在 X 的表达，"
             "提取用户当前位置变化；普通闲聊、回忆、假设或计划不算。"
+            "若用户只说了地点没说具体动作，activity 可填“在这里”或“等人”。"
             "输出 schema：{"
             "\"has_user_presence\": bool, "
             "\"presence_action\": \"present\"|\"depart\"|\"leave\", "
@@ -1268,7 +1271,7 @@ class WorldFallbackExtractor:
             payload = await runner.decide(
                 system,
                 user,
-                max_tokens=140,
+                max_tokens=1536,
                 purpose="world_user_presence_fallback",
             )
         except Exception as exc:  # noqa: BLE001 - background fallback

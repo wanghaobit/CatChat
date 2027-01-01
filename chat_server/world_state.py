@@ -5430,28 +5430,42 @@ class WorldStateArbitrator:
                     row = self._ensure_actor_row(
                         conn, actor_type, actor_id, now
                     )
-                if str(row.get("movement_state") or "") == "en_route":
-                    # Cancelling a trip clears any pending auto-arrival.
+                conn.execute(
+                    "UPDATE world_actors SET personal_location = 'unknown', "
+                    "personal_activity = 'unknown', expires_at = NULL, "
+                    "place_id = NULL, place_arrived_at = NULL, "
+                    "movement_state = 'unknown', "
+                    "destination_place_id = NULL, "
+                    "destination_location = NULL, "
+                    "en_route_arrive_at = NULL, updated_at = ? "
+                    "WHERE actor_type = ? AND actor_id = ?",
+                    (now, actor_type, actor_id),
+                )
+                new_place_id, new_movement = (
+                    self._restore_actor_baseline_place_tx(
+                        conn,
+                        actor_type,
+                        actor_id,
+                        now,
+                        None,
+                        timezone,
+                    )
+                )
+                if old_place_id and new_place_id == old_place_id:
+                    # Explicit leave must never keep the actor stuck in the
+                    # exact place they asked to leave.
                     conn.execute(
-                        "UPDATE world_actors SET movement_state = 'present', "
-                        "destination_place_id = NULL, "
-                        "destination_location = NULL, "
-                        "en_route_arrive_at = NULL, updated_at = ? "
-                        "WHERE actor_type = ? AND actor_id = ?",
+                        "UPDATE world_actors SET place_id = NULL, "
+                        "place_arrived_at = NULL, movement_state = 'unknown', "
+                        "updated_at = ? WHERE actor_type = ? AND actor_id = ?",
                         (now, actor_type, actor_id),
                     )
-                    row = self._ensure_actor_row(
-                        conn, actor_type, actor_id, now
-                    )
-                new_place_id = (
-                    str(row.get("place_id"))
-                    if row.get("place_id")
-                    else old_place_id
+                    new_place_id = None
+                    new_movement = "unknown"
+                row = self._ensure_actor_row(
+                    conn, actor_type, actor_id, now
                 )
-                new_movement = str(
-                    row.get("movement_state") or "present"
-                )
-                transition_needed = actor_type == "user"
+                transition_needed = True
             if status_requested and not handled_movement:
                 tier_value = str(tier or "activity").strip().lower()
                 if tier_value not in TIER_DEFAULT_TTL_MINUTES:

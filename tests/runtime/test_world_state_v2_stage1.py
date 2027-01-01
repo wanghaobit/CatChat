@@ -468,7 +468,7 @@ async def test_place_resolver_l4_ambiguous_alias_and_409_single_retry(
         assert "members" not in prompt_text
         assert "保守选择现有地点" in prompt_text
         assert "保守选择 create" not in prompt_text
-        assert triage.calls[0]["max_tokens"] == 640
+        assert triage.calls[0]["max_tokens"] == 1536
     finally:
         if tools.store is not None:
             tools.store.close()
@@ -553,7 +553,7 @@ async def test_place_resolver_l4_ambiguous_alias_and_409_single_retry(
         )
         assert "wp_new" in retry_prompt
         assert "wp_old" not in retry_prompt
-        assert triage2.calls[1]["max_tokens"] == 640
+        assert triage2.calls[1]["max_tokens"] == 1536
     finally:
         if tools2.store is not None:
             tools2.store.close()
@@ -891,5 +891,56 @@ async def test_catchat_adapter_world_config_places_and_resolve_methods(
         assert resolve_bodies[0]["rawLocation"] == "学校实验室"
         assert resolve_bodies[0]["placeId"] == "wp_lab"
         assert resolve_bodies[0]["expectedPlacesVersion"] == 4
+    finally:
+        store.close()
+
+
+async def test_ephemeral_runner_logs_truncated_in_reasoning_and_note_defaults_activity(
+    tmp_path: Path,
+) -> None:
+    bot = _bot_config()
+    _ws, store = _workspace_store(tmp_path / "diag", bot)
+    try:
+        class _ReasoningTruncatedLLM:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            async def complete(
+                self, messages: list[dict[str, Any]], **kwargs: Any
+            ) -> LLMResponse:
+                self.calls.append({"messages": messages, **kwargs})
+                return LLMResponse(
+                    content="",
+                    raw_reasoning_stripped=True,
+                    usage=LLMUsage(prompt_tokens=20, completion_tokens=1536),
+                )
+
+        fake = _ReasoningTruncatedLLM()
+        runner = EphemeralContextRunner(store=store, triage_llm=fake)
+        res = await runner.decide("sys", "user", purpose="place_resolve")
+        assert res is None
+        assert fake.calls[0]["max_tokens"] == 1536
+        audits = store.list_audit_logs(event_type="ephemeral_decision")
+        assert audits
+        assert audits[-1]["detail"]["error"] == "truncated_in_reasoning"
+
+        adapter = _PlaceAdapter(places={"placesVersion": 1, "places": []})
+        tools = WorldTools(adapters={"catchat": adapter}, store=store)
+        ctx = TurnContext(
+            channel_type="catchat_direct",
+            channel_id="conv-1",
+            channel_label="私聊",
+            mandatory_reply=True,
+            batch_events=[{"sender_type": "user", "sender_id": "u-1"}],
+        )
+        note_res = await tools.note_user_presence(
+            location="会客厅",
+            activity="",
+            place_id="wp-hall",
+            ctx=ctx,
+        )
+        assert note_res["ok"] is True
+        assert adapter.note_calls[-1]["location"] == "会客厅"
+        assert adapter.note_calls[-1]["activity"] == "在这里"
     finally:
         store.close()

@@ -1344,3 +1344,54 @@ def test_world_chat_closing_grace_goodbye_cancel_archive_and_disabled(
         and payload.get("reason") == "disabled"
         for bid, payload in env.bot_calls
     )
+
+
+def test_bot_scene_action_leave_exits_place_and_world_chat(
+    env: Any,
+) -> None:
+    client = env.client
+    user = _make_user(client, env.admin_headers, "leave-user", "王同学")
+    b1 = _make_bot(client, env.admin_headers, "leave-b1", "甲")
+    b2 = _make_bot(client, env.admin_headers, "leave-b2", "乙")
+    place_id = _resolve_place(client, b1, "会客厅")
+    _user_present(client, user, "会客厅")
+    _bot_present(client, b1, "会客厅", place_id=place_id)
+    _bot_present(client, b2, "会客厅", place_id=place_id)
+
+    def _bot_member_ids(conv: dict[str, Any]) -> list[str]:
+        return [
+            str(m["profile"]["id"])
+            for m in conv.get("members", [])
+            if m.get("type") == "bot"
+        ]
+
+    convs = _world_convs(client, user)
+    assert len(convs) == 1
+    conv_id = str(convs[0]["id"])
+    assert set(_bot_member_ids(convs[0])) == {b1["id"], b2["id"]}
+
+    # Bot 1 calls sceneAction="leave" without naming a new destination:
+    # must leave the place and be removed from the world chat.
+    res1 = client.put(
+        "/internal/world/me",
+        headers=b1["headers"],
+        json={"sceneAction": "leave"},
+    )
+    assert res1.status_code == 200, res1.text
+    assert res1.json().get("placeId") is None
+    convs_after_b1 = _world_convs(client, user)
+    assert len(convs_after_b1) == 1
+    assert _bot_member_ids(convs_after_b1[0]) == [b2["id"]]
+
+    # Bot 2 also calls sceneAction="leave": last bot leaves -> enters closing.
+    res2 = client.put(
+        "/internal/world/me",
+        headers=b2["headers"],
+        json={"sceneAction": "leave"},
+    )
+    assert res2.status_code == 200, res2.text
+    assert res2.json().get("placeId") is None
+    row = env.app.state.db.get_conversation(conv_id)
+    assert row is not None
+    assert row["closing_at"] is not None
+    assert row["closing_reason"] == "empty"
