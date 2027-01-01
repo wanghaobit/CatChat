@@ -1509,3 +1509,118 @@ async def test_heartbeat_post_feed_real_actor_posts_and_respects_cap(
     finally:
         await actor.stop()
         store.close()
+
+async def test_reminder_tick_retries_failed_injection_and_dedups_event(
+    tmp_path: Path,
+) -> None:
+    _bots_dir, _workspace, store, _bot = _make_workspace(tmp_path)
+
+    class _FlakyPersistingActor:
+        def __init__(self) -> None:
+            self.fail_ids: set[str] = set()
+            self.envelopes: list[InboundEnvelope] = []
+
+        def effective_timezone(self) -> str:
+            return "Asia/Shanghai"
+
+        def ingest_event(self, envelope: Any) -> tuple[int, bool]:
+            if not isinstance(envelope, InboundEnvelope):
+                envelope = InboundEnvelope.model_validate(envelope)
+            self.envelopes.append(envelope)
+            reminder_id = str(envelope.meta.get("reminder_id") or "")
+            if reminder_id in self.fail_ids:
+                self.fail_ids.discard(reminder_id)
+                raise RuntimeError("transient ingest failure")
+            seq, inserted = store.append_event(
+                channel_type=envelope.channel_type,
+                channel_id=envelope.channel_id,
+                channel_label=envelope.channel_label or envelope.channel_id,
+                role="user",
+                sender_type="system",
+                sender_id="reminder",
+                sender_name=envelope.sender_name,
+                content=envelope.text,
+                external_msg_id=envelope.external_msg_id,
+                meta=dict(envelope.meta),
+            )
+            return int(seq), bool(inserted)
+
+    actor = _FlakyPersistingActor()
+    now_s = 1_767_225_600.0
+    scheduler = ReminderScheduler(
+        store=store,
+        actor=actor,
+        poll_interval=0.05,
+        now_func=lambda: now_s,
+    )
+    try:
+        first = scheduler.create_reminder(
+            "第一次提醒",
+            channel="cli",
+            channel_id="terminal",
+            delay_minutes=1,
+        )
+        second = scheduler.create_reminder(
+            "第二次提醒",
+            channel="cli",
+            channel_id="terminal",
+            delay_minutes=1,
+        )
+        due_ms = int(first["next_run_at"])
+        assert int(second["next_run_at"]) == due_ms
+        actor.fail_ids.add(first["id"])
+        before_events = store.count_events()
+
+        fired = await scheduler.tick(now_ms=due_ms)
+        assert fired == 1
+        first_row = store.get_reminder(first["id"])
+        second_row = store.get_reminder(second["id"])
+        assert first_row is not None and first_row["status"] == "active"
+        assert int(first_row["next_run_at"]) == due_ms
+        assert first_row["last_fired_at"] is None
+        assert second_row is not None and second_row["status"] == "fired"
+        assert int(second_row["last_fired_at"]) == due_ms
+        assert store.count_events() == before_events + 1
+        error_logs = store.list_audit_logs(event_type="reminder_op")
+        assert any(
+            log["detail"].get("operation") == "inject_error"
+            and log["detail"].get("reminder_id") == first["id"]
+            for log in error_logs
+        )
+        assert not any(
+            log["detail"].get("reminder_id") == first["id"]
+            for log in store.list_audit_logs(event_type="reminder_fired")
+        )
+
+        fired_retry = await scheduler.tick(now_ms=due_ms)
+        assert fired_retry == 1
+        first_row = store.get_reminder(first["id"])
+        assert first_row is not None and first_row["status"] == "fired"
+        assert int(first_row["last_fired_at"]) == due_ms
+        assert store.count_events() == before_events + 2
+        first_envelopes = [
+            envelope
+            for envelope in actor.envelopes
+            if envelope.meta.get("reminder_id") == first["id"]
+        ]
+        assert len(first_envelopes) == 2
+        expected_external_id = f"reminder:{first['id']}:{due_ms}"
+        assert all(
+            envelope.external_msg_id == expected_external_id
+            for envelope in first_envelopes
+        )
+        assert all(
+            int(envelope.meta.get("next_run_at") or 0) == due_ms
+            for envelope in first_envelopes
+        )
+
+        # Re-injecting the same reminder occurrence must not duplicate events.
+        await scheduler._inject_due(
+            {
+                **dict(first),
+                "next_run_at": due_ms,
+            }
+        )
+        assert store.count_events() == before_events + 2
+    finally:
+        store.close()

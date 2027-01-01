@@ -190,6 +190,7 @@ async def world_view(
         None,
         timezone,
     )
+    world.schedule_world_timers()
     await _dispatch_events(hub, events)
     return view
 
@@ -416,6 +417,7 @@ async def user_world_me(
         None,
         timezone,
     )
+    world.schedule_world_timers()
     await _dispatch_events(hub, events)
     response = dict(view)
     response.pop("events", None)
@@ -467,4 +469,6 @@ async def admin_world_inspect(
     world: WorldStateArbitrator = Depends(_world),
 ) -> dict[str, Any]:
     del admin
-    return await db.write_transaction(world.inspect_world)
+    result = await db.write_transaction(world.inspect_world)
+    world.schedule_world_timers()
+    return result

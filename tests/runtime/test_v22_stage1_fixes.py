@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1997,3 +1999,230 @@ def test_build_messages_skips_interleaved_self_sent_echo(
         assert interleaved_index > assistant_index + 1
     finally:
         store.close()
+
+async def test_presend_dedup_preserves_numeric_semantics(
+    tmp_path: Path,
+) -> None:
+    calls: list[Any] = []
+
+    def handler(record: dict[str, Any]) -> dict[str, Any]:
+        calls.append(record)
+        return {"duplicate": False, "reason": "数值不同，不是重复"}
+
+    actor, adapter, store, _workspace, _bot = _make_actor(
+        tmp_path, FunctionLLM(handler)
+    )
+    try:
+        # Exact layer still matches sentence punctuation variants.
+        assert actor._normalize_dedup_text("今晚吃火锅！") == (
+            actor._normalize_dedup_text("今晚吃火锅。")
+        )
+        assert actor._normalize_dedup_text("打车要15元") != (
+            actor._normalize_dedup_text("打车要1.5元")
+        )
+        assert actor._normalize_dedup_text("-5度") != (
+            actor._normalize_dedup_text("5度")
+        )
+        assert actor._normalize_dedup_text("10:30") != (
+            actor._normalize_dedup_text("1030")
+        )
+        assert actor._normalize_dedup_text("3/4") != (
+            actor._normalize_dedup_text("34")
+        )
+
+        batch = [
+            SimpleNamespace(
+                seq=1,
+                external_msg_id="m-trigger",
+                channel_type="clawchat_group",
+                channel_id="g1",
+                sender_type="user",
+                sender_id="u1",
+                sender_name="王同学",
+                content="今晚吃什么？",
+            )
+        ]
+
+        async def _check(other_text: str, draft: str) -> bool:
+            adapter.state = {
+                "latestMessageId": "m-bot-a",
+                "recentMessages": [
+                    {
+                        "id": "m-trigger",
+                        "senderType": "user",
+                        "senderId": "u1",
+                        "senderName": "王同学",
+                        "text": "今晚吃什么？",
+                    },
+                    {
+                        "id": "m-bot-a",
+                        "senderType": "bot",
+                        "senderId": "other-bot",
+                        "senderName": "苏禾",
+                        "text": other_text,
+                    },
+                ],
+            }
+            checker = actor._freshness_checker(
+                adapter,
+                "clawchat_group",
+                "g1",
+                batch,
+                "m-trigger",
+            )
+            ctx = TurnContext(
+                channel_type="clawchat_group",
+                channel_id="g1",
+                channel_label="群聊",
+            )
+            return await checker(ctx, draft)
+
+        assert await _check("今晚吃火锅！", "今晚吃火锅。") is False
+        assert calls == []
+        assert await _check("打车要1.5元", "打车要15元") is True
+        assert len(calls) == 1
+        assert await _check("-5度", "5度") is True
+        assert len(calls) == 2
+    finally:
+        store.close()
+
+
+async def test_freshness_ignores_own_server_bot_id_when_local_id_differs(
+    tmp_path: Path,
+) -> None:
+    calls: list[Any] = []
+
+    def handler(record: dict[str, Any]) -> dict[str, Any]:
+        calls.append(record)
+        return {"duplicate": True, "reason": "would block if misclassified"}
+
+    actor, adapter, store, _workspace, _bot = _make_actor(
+        tmp_path,
+        FunctionLLM(handler),
+        bot_config=_bot_config(id="suhe"),
+    )
+    try:
+        assert actor.bot_id == "suhe"
+        adapter.server_bot_id = "srv-bot-uuid-1"
+        adapter.state = {
+            "latestMessageId": "m-own-2",
+            "recentMessages": [
+                {
+                    "id": "m-trigger",
+                    "senderType": "user",
+                    "senderId": "u1",
+                    "senderName": "王同学",
+                    "text": "晚上吃什么？",
+                },
+                {
+                    "id": "m-own-1",
+                    "senderType": "bot",
+                    "senderId": "srv-bot-uuid-1",
+                    "senderName": "苏禾",
+                    "text": "我想吃面。",
+                },
+                {
+                    "id": "m-own-self",
+                    "senderType": "self",
+                    "senderId": "any-self-id",
+                    "senderName": "苏禾",
+                    "text": "我也想吃面。",
+                },
+            ],
+        }
+        batch = [
+            SimpleNamespace(
+                seq=1,
+                external_msg_id="m-trigger",
+                channel_type="clawchat_group",
+                channel_id="g1",
+                sender_type="user",
+                sender_id="u1",
+                sender_name="王同学",
+                content="晚上吃什么？",
+            )
+        ]
+        checker = actor._freshness_checker(
+            adapter, "clawchat_group", "g1", batch, "m-trigger"
+        )
+        ctx = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert await checker(ctx, "我想吃面。") is True
+        assert ctx.declined is False
+        assert calls == []
+    finally:
+        store.close()
+
+
+async def test_shell_timeout_and_cancel_kill_process_group_and_stream_bounds(
+    tmp_path: Path,
+) -> None:
+    shell = ShellTools(tmp_path / "shell-safety")
+
+    # Timeout kills shell + child process group quickly and prevents late marker.
+    timeout_marker = tmp_path / "timeout-marker.txt"
+    timeout_script = tmp_path / "timeout_child.py"
+    timeout_child_code = (
+        "import pathlib, time; time.sleep(1.5); "
+        f"pathlib.Path({str(timeout_marker)!r}).write_text('late')"
+    )
+    timeout_script.write_text(
+        "import subprocess, sys, time\n"
+        f"child = {json.dumps(timeout_child_code)}\n"
+        "subprocess.Popen([sys.executable, '-c', child])\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    started = time.monotonic()
+    timed_out = await shell.run_shell(
+        f"{sys.executable} {timeout_script}", timeout_sec=0.5
+    )
+    elapsed = time.monotonic() - started
+    assert timed_out["ok"] is False
+    assert timed_out["error"] == "timeout"
+    assert elapsed < 4.0
+    await asyncio.sleep(1.7)
+    assert not timeout_marker.exists()
+
+    # Cancellation re-raises CancelledError after terminating process group.
+    cancel_marker = tmp_path / "cancel-marker.txt"
+    cancel_script = tmp_path / "cancel_child.py"
+    cancel_script.write_text(
+        "import pathlib, time\n"
+        "time.sleep(1.5)\n"
+        f"pathlib.Path(r'{cancel_marker}').write_text('late')\n",
+        encoding="utf-8",
+    )
+    task = asyncio.create_task(
+        shell.run_shell(
+            f"{sys.executable} {cancel_script}", timeout_sec=30
+        )
+    )
+    await asyncio.sleep(0.25)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(1.6)
+    assert not cancel_marker.exists()
+
+    # Streaming output is bounded per stream while still draining both pipes.
+    bounded = ShellTools(
+        tmp_path / "shell-bounds", max_output_bytes=1024
+    )
+    big = await bounded.run_shell(
+        (
+            f"{sys.executable} -c "
+            "\"import sys; sys.stdout.write('A' * 200000); "
+            "sys.stderr.write('B' * 200000)\""
+        ),
+        timeout_sec=10,
+    )
+    assert big["ok"] is True
+    assert big["truncated"] is True
+    assert len(big["stdout"].encode("utf-8")) <= 1024
+    assert len(big["stderr"].encode("utf-8")) <= 1024
+    assert set(big["stdout"]) <= {"A"}
+    assert set(big["stderr"]) <= {"B"}

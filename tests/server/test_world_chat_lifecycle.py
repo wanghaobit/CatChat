@@ -1397,3 +1397,246 @@ def test_bot_scene_action_leave_exits_place_and_world_chat(
     assert row is not None
     assert row["closing_at"] is not None
     assert row["closing_reason"] == "empty"
+
+def test_multi_user_closing_deadline_not_reset_and_return_cancels(
+    env: Any,
+) -> None:
+    client = env.client
+    clock = {"now": 1_800_000_000_000}
+    env.app.state.world.clock = lambda: clock["now"]
+    db = env.app.state.db
+    u1 = _make_user(client, env.admin_headers, "multi-u1", "王同学")
+    u2 = _make_user(client, env.admin_headers, "multi-u2", "李同学")
+    bot = _make_bot(client, env.admin_headers, "multi-bot", "甲")
+    place_id = _resolve_place(client, bot, "多人宽限室")
+    _user_present(client, u1, "多人宽限室")
+    _user_present(client, u2, "多人宽限室")
+    _bot_present(client, bot, "多人宽限室", place_id=place_id)
+    conv_id = str(_world_convs(client, u1)[0]["id"])
+    assert {m["profile"]["id"] for m in _world_convs(client, u1)[0]["members"]} >= {
+        u1["id"],
+        u2["id"],
+        bot["id"],
+    }
+    env.user_calls.clear()
+    env.bot_calls.clear()
+    env.broadcast_user_calls.clear()
+    env.broadcast_all_calls.clear()
+
+    leave = client.put(
+        "/api/world/me",
+        headers=u1["headers"],
+        json={"action": "leave"},
+    )
+    assert leave.status_code == 200, leave.text
+    row = db.get_conversation(conv_id)
+    assert row["closing_at"] is not None
+    assert row["closing_reason"] == "user_left"
+    original_close_at = int(row["closing_at"])
+    assert original_close_at == clock["now"] + 15_000
+
+    def _event_count(event_type: str, target_conv_id: str) -> int:
+        count = 0
+        for _uid, payload in env.user_calls:
+            if payload.get("type") != event_type:
+                continue
+            if event_type == "conversation.closing":
+                count += int(
+                    payload.get("conversationId") == target_conv_id
+                )
+            else:
+                count += int(
+                    payload.get("conversation", {}).get("id")
+                    == target_conv_id
+                )
+        for _bid, payload in env.bot_calls:
+            if payload.get("type") != event_type:
+                continue
+            if event_type == "conversation.closing":
+                count += int(
+                    payload.get("conversationId") == target_conv_id
+                )
+            else:
+                count += int(
+                    payload.get("conversation", {}).get("id")
+                    == target_conv_id
+                )
+        return count
+
+    closing_before = _event_count("conversation.closing", conv_id)
+    updated_before = _event_count("conversation.updated", conv_id)
+    assert closing_before > 0
+
+    # Repeated refreshes/settlements every 5s must keep the original deadline
+    # and never re-emit conversation.closing / conversation.updated.
+    for _ in range(2):
+        clock["now"] += 5_000
+        assert client.get(
+            "/api/world/me", headers=u2["headers"]
+        ).status_code == 200
+        assert client.get(
+            "/internal/world/view",
+            headers=bot["headers"],
+            params={"timezone": TZ},
+        ).status_code == 200
+        row = db.get_conversation(conv_id)
+        assert row is not None
+        assert int(row["closing_at"]) == original_close_at
+        assert row["closing_reason"] == "user_left"
+        assert row["archived_at"] is None
+        assert _event_count("conversation.closing", conv_id) == closing_before
+        assert _event_count("conversation.updated", conv_id) == updated_before
+
+    # Passing the original deadline archives at the original timestamp.
+    clock["now"] = original_close_at
+    assert client.get(
+        "/api/world/me", headers=u2["headers"]
+    ).status_code == 200
+    archived_row = db.get_conversation(conv_id)
+    assert archived_row is not None
+    assert archived_row["archived_at"] == original_close_at
+    assert archived_row["archive_reason"] == "user_left"
+    assert archived_row["closing_at"] is None
+    archived_events = [
+        payload
+        for uid, payload in env.user_calls
+        if uid == u2["id"]
+        and payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == conv_id
+    ]
+    assert archived_events
+    assert archived_events[-1]["archivedAt"] == original_close_at
+
+    # A fresh chat for remaining user+bot exists; u1 re-enters then leaves and
+    # truly returns within grace -> closing must cancel normally.
+    remaining_convs = _world_convs(client, u2)
+    assert remaining_convs
+    new_conv_id = str(remaining_convs[0]["id"])
+    assert new_conv_id != conv_id
+    _user_present(client, u1, "多人宽限室")
+    joined_convs = _world_convs(client, u1)
+    assert any(str(c["id"]) == new_conv_id for c in joined_convs)
+    leave2 = client.put(
+        "/api/world/me",
+        headers=u1["headers"],
+        json={"action": "leave"},
+    )
+    assert leave2.status_code == 200, leave2.text
+    row2 = db.get_conversation(new_conv_id)
+    assert row2["closing_at"] is not None
+    assert row2["closing_reason"] == "user_left"
+    close_at2 = int(row2["closing_at"])
+    clock["now"] += 5_000
+    assert clock["now"] < close_at2
+    assert client.get(
+        "/api/world/me", headers=u2["headers"]
+    ).status_code == 200
+    row2_after_refresh = db.get_conversation(new_conv_id)
+    assert int(row2_after_refresh["closing_at"]) == close_at2
+
+    env.user_calls.clear()
+    env.bot_calls.clear()
+    _user_present(client, u1, "多人宽限室")
+    cancelled_row = db.get_conversation(new_conv_id)
+    assert cancelled_row is not None
+    assert cancelled_row["closing_at"] is None
+    assert cancelled_row["closing_reason"] is None
+    assert cancelled_row["archived_at"] is None
+    updated_events = [
+        payload
+        for uid, payload in env.user_calls
+        if payload.get("type") == "conversation.updated"
+        and payload.get("conversation", {}).get("id") == new_conv_id
+    ]
+    assert updated_events
+    assert not any(
+        payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == new_conv_id
+        for _uid, payload in env.user_calls
+    )
+
+
+def test_actor_ttl_deadline_and_read_route_schedule_closing_timer(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = {"now": 1_800_000_000_000}
+    env.app.state.world.clock = lambda: clock["now"]
+    db = env.app.state.db
+    world = env.app.state.world
+
+    user = _make_user(client, admin, "timer-u", "王同学")
+    bot = _make_bot(client, admin, "timer-b", "苏禾")
+    place_id = _resolve_place(client, bot, "餐厅")
+
+    # Put user and bot in 餐厅 with a 10-minute user TTL.
+    res_u = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={
+            "action": "present",
+            "location": "餐厅",
+            "activity": "吃饭",
+            "ttlMinutes": 10,
+        },
+    )
+    assert res_u.status_code == 200, res_u.text
+    _bot_present(client, bot, "餐厅", place_id=place_id, activity="聊天")
+
+    convs = _world_convs(client, user)
+    assert len(convs) == 1
+    conv_id = str(convs[0]["id"])
+
+    # 1) _next_world_deadline_ms must include world_actors.expires_at!
+    user_actor = db.conn.execute(
+        "SELECT expires_at FROM world_actors WHERE actor_type = 'user' AND actor_id = ?",
+        (user["id"],),
+    ).fetchone()
+    assert user_actor is not None and user_actor["expires_at"] is not None
+    user_exp = int(user_actor["expires_at"])
+    next_deadline = world._next_world_deadline_ms()
+    assert next_deadline is not None and next_deadline <= user_exp
+
+    # 2) Simulate user backgrounding App until after user_exp, then returning
+    # and hitting GET /api/world/me (read route). The read route must both
+    # materialize closing_at AND invoke schedule_world_timers().
+    schedule_calls: list[int | None] = []
+    orig_schedule = world.schedule_world_timers
+
+    def _spy_schedule(now_ms: int | None = None) -> Any:
+        schedule_calls.append(world._next_world_deadline_ms())
+        return orig_schedule(now_ms=now_ms)
+
+    monkeypatch.setattr(world, "schedule_world_timers", _spy_schedule)
+
+    clock["now"] = user_exp + 60_000
+    me_resp = client.get("/api/world/me", headers=user["headers"])
+    assert me_resp.status_code == 200, me_resp.text
+    closing_row = db.get_conversation(conv_id)
+    assert closing_row is not None
+    assert closing_row["closing_at"] is not None
+    assert closing_row["archived_at"] is None
+    close_at = int(closing_row["closing_at"])
+    assert schedule_calls, "GET /api/world/me must call schedule_world_timers()"
+    assert schedule_calls[-1] is not None and schedule_calls[-1] <= close_at
+
+    # Bot read route GET /internal/world/view also schedules timers.
+    schedule_calls.clear()
+    view_resp = client.get(
+        "/internal/world/view",
+        headers=bot["headers"],
+        params={"timezone": TZ},
+    )
+    assert view_resp.status_code == 200, view_resp.text
+    assert schedule_calls
+
+    # 3) Advancing to close_at and ticking settles and archives the chat.
+    clock["now"] = close_at
+    import asyncio
+
+    asyncio.run(world.tick_world_timers(now_ms=close_at))
+    archived = db.get_conversation(conv_id)
+    assert archived is not None
+    assert archived["archived_at"] == close_at
+    assert archived["closing_at"] is None

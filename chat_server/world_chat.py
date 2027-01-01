@@ -475,51 +475,61 @@ class WorldChatManager:
         )
         existing_user_set = set(existing_users)
         existing_bot_set = set(existing_bots)
+        can_stay_open = bool(
+            place_ok
+            and present_users
+            and present_bots
+            and all(
+                uid in present_user_set for uid in existing_user_set
+            )
+        )
         if conv.get("closing_at") is not None:
             closing_reason = str(conv.get("closing_reason") or "")
             if closing_reason == "ended":
                 return
-            if present_users and present_bots:
-                conn.execute(
-                    "UPDATE conversations SET closing_at = NULL, "
-                    "closing_reason = NULL, updated_at = ? WHERE id = ?",
-                    (int(now_ms), str(conv["id"])),
-                )
-                refreshed = conn.execute(
-                    "SELECT * FROM conversations WHERE id = ?",
-                    (str(conv["id"]),),
-                ).fetchone()
-                if refreshed is not None:
-                    conv = dict(refreshed)
-                self._user_conversation_events_tx(
-                    conn,
-                    conv,
-                    present_users,
-                    event_type="conversation.updated",
-                    events=events,
-                )
-                self._bot_conversation_events_tx(
-                    conn,
-                    conv,
-                    present_bots,
-                    event_type="conversation.updated",
-                    events=events,
-                )
-            else:
+            if not can_stay_open:
+                # Keep the originally scheduled deadline untouched; never
+                # reset the 15s grace timer on repeated reconciliation.
                 return
-        if (
-            not place_ok
-            or not present_users
-            or any(uid not in present_user_set for uid in existing_user_set)
-        ):
-            reason = "user_left" if existing_user_set else "empty"
+            conn.execute(
+                "UPDATE conversations SET closing_at = NULL, "
+                "closing_reason = NULL, updated_at = ? WHERE id = ?",
+                (int(now_ms), str(conv["id"])),
+            )
+            refreshed = conn.execute(
+                "SELECT * FROM conversations WHERE id = ?",
+                (str(conv["id"]),),
+            ).fetchone()
+            if refreshed is not None:
+                conv = dict(refreshed)
+            self._user_conversation_events_tx(
+                conn,
+                conv,
+                present_users,
+                event_type="conversation.updated",
+                events=events,
+            )
+            self._bot_conversation_events_tx(
+                conn,
+                conv,
+                present_bots,
+                event_type="conversation.updated",
+                events=events,
+            )
+        if not can_stay_open:
+            if (
+                not place_ok
+                or not present_users
+                or any(
+                    uid not in present_user_set
+                    for uid in existing_user_set
+                )
+            ):
+                reason = "user_left" if existing_user_set else "empty"
+            else:
+                reason = "empty"
             self._request_close_or_archive_tx(
                 conn, conv, now_ms, reason, events
-            )
-            return
-        if not present_bots:
-            self._request_close_or_archive_tx(
-                conn, conv, now_ms, "empty", events
             )
             return
 
