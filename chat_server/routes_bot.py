@@ -216,6 +216,38 @@ async def get_conversation_state(
 ) -> dict[str, Any]:
     _require_bot_conversation(db, conv_id, bot["id"])
     latest = db.get_latest_message(conv_id)
+    recent_rows, _ = db.list_messages(conv_id, limit=5)
+    sender_names: dict[tuple[str, str], str] = {}
+    recent_messages: list[dict[str, Any]] = []
+    for row in recent_rows:
+        if row.get("deleted_at") is not None:
+            continue
+        s_type = str(row.get("sender_type") or "")
+        s_id = str(row.get("sender_id") or "")
+        cache_key = (s_type, s_id)
+        if cache_key not in sender_names:
+            name = ""
+            if s_type == "bot":
+                profile = db.get_bot(s_id)
+                name = str((profile or {}).get("display_name") or "")
+            elif s_type == "user":
+                profile = db.get_user(s_id)
+                name = str(
+                    (profile or {}).get("display_name")
+                    or (profile or {}).get("username")
+                    or ""
+                )
+            sender_names[cache_key] = name
+        recent_messages.append(
+            {
+                "id": str(row.get("id") or ""),
+                "senderType": s_type,
+                "senderId": s_id,
+                "senderName": sender_names.get(cache_key, ""),
+                "text": str(row.get("text") or ""),
+                "createdAt": int(row.get("created_at") or 0),
+            }
+        )
     return {
         "conversationId": conv_id,
         "latestMessageId": latest["id"] if latest is not None else None,
@@ -224,6 +256,7 @@ async def get_conversation_state(
         ),
         "botsSinceLastUser": coord.get_bots_since_last_user(conv_id),
         "inFlightSpeakers": coord.get_in_flight_speakers(conv_id),
+        "recentMessages": recent_messages,
     }
 
 

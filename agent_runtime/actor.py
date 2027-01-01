@@ -1146,6 +1146,214 @@ class BotActor:
                     context[key] = latest_meta[key]
         return context
 
+    @staticmethod
+    def _normalize_dedup_text(text: Any) -> str:
+        raw = str(text or "").strip().lower()
+        if not raw:
+            return ""
+        return re.sub(
+            r"[\s，。！？、；：,.!?;:~～…—\-()（）【】\[\]\"'“”‘’]+",
+            "",
+            raw,
+        )
+
+    @staticmethod
+    def _build_reply_dedup_prompts(
+        trigger_text: str,
+        newcomer_messages: list[dict[str, str]],
+        draft_text: str,
+    ) -> tuple[str, str]:
+        system = (
+            "你是群聊发送前语义去重判断器。只输出严格 JSON，不要解释或 Markdown："
+            '{"duplicate": true|false, "reason": "不超过60字理由"}。\n'
+            "判断规则：\n"
+            "- 只有当「拟发送回复」与「刚抢先发出的其他伙伴回复」表达了基本相同的核心结论、建议或观点，"
+            "且没有带来明显的新视角、不同意见、新事实补充或必要纠正时，才判 duplicate=true。\n"
+            "- 如果拟发送回复提出不同观点、反驳、质疑、补充了新信息、换了新角度，或明确回应了不同点"
+            "（例如前人说「今晚吃火锅」，拟回复说「今晚吃火锅？昨天不是刚吃过吗？」），"
+            "必须判 duplicate=false，放行发送。"
+        )
+        newcomer_lines = "\n".join(
+            f"- {item.get('sender_name') or '群友'}：{item.get('text', '')[:300]}"
+            for item in newcomer_messages[:4]
+        )
+        user = (
+            f"[触发消息]\n{trigger_text[:300] or '（无）'}\n\n"
+            f"[刚抢先发出的其他伙伴回复]\n{newcomer_lines}\n\n"
+            f"[本 Bot 拟发送回复]\n{draft_text[:500]}\n\n"
+            "请输出 JSON。"
+        )
+        return system, user
+
+    async def _is_semantic_duplicate_reply(
+        self,
+        *,
+        trigger_text: str,
+        newcomer_messages: list[dict[str, str]],
+        draft_text: str,
+    ) -> tuple[bool, str]:
+        """Fail-open semantic duplicate check on concurrent bot replies."""
+        triage_llm = getattr(self, "triage_llm_client", None) or getattr(
+            self, "llm_client", None
+        )
+        if triage_llm is None:
+            return False, ""
+        system_prompt, user_prompt = self._build_reply_dedup_prompts(
+            trigger_text, newcomer_messages, draft_text
+        )
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        result: Any = None
+        for kwargs in (
+            {"json_mode": True},
+            {},
+        ):
+            try:
+                call = triage_llm.complete(messages, **kwargs)
+                result = (
+                    await asyncio.wait_for(call, timeout=10.0)
+                    if inspect.isawaitable(call)
+                    else call
+                )
+                break
+            except TypeError:
+                continue
+            except Exception:  # noqa: BLE001 - fail-open on dedup errors
+                return False, ""
+        if result is None:
+            return False, ""
+        raw_content = (
+            result.get("content", "")
+            if isinstance(result, Mapping)
+            else getattr(result, "content", result)
+        )
+        text = str(raw_content or "").strip()
+        if not text:
+            return False, ""
+        cleaned = re.sub(
+            r"<(?:think|thought|reasoning)>.*?</(?:think|thought|reasoning)>",
+            "",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        ).strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(
+                r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", cleaned
+            ).strip()
+        try:
+            decision = json.loads(cleaned)
+        except Exception:  # noqa: BLE001 - fail-open on invalid JSON
+            return False, ""
+        if not isinstance(decision, Mapping):
+            return False, ""
+        if decision.get("duplicate") is True:
+            reason = str(decision.get("reason") or "").strip()[:120]
+            return True, reason
+        return False, ""
+
+    def _collect_freshness_newcomers(
+        self,
+        state: Mapping[str, Any],
+        channel_type: str,
+        channel_id: str,
+        batch: list[Any],
+        trigger_msg_id: str | None,
+    ) -> list[dict[str, str]]:
+        batch_seqs = {int(_event_attr(event, "seq", 0)) for event in batch}
+        batch_msg_ids = {
+            str(_event_attr(event, "external_msg_id", "") or "").strip()
+            for event in batch
+        }
+        batch_msg_ids.discard("")
+        if trigger_msg_id:
+            batch_msg_ids.add(str(trigger_msg_id).strip())
+
+        newcomers: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+
+        recent_raw = state.get("recentMessages")
+        if isinstance(recent_raw, list) and recent_raw:
+            trigger_str = str(trigger_msg_id or "").strip()
+            start_idx = 0
+            if trigger_str:
+                for idx, item in enumerate(recent_raw):
+                    if (
+                        isinstance(item, Mapping)
+                        and str(item.get("id") or "").strip() == trigger_str
+                    ):
+                        start_idx = idx + 1
+                        break
+            for item in recent_raw[start_idx:]:
+                if not isinstance(item, Mapping):
+                    continue
+                msg_id = str(item.get("id") or "").strip()
+                if msg_id and msg_id in batch_msg_ids:
+                    continue
+                sender_type = str(
+                    item.get("senderType") or item.get("sender_type") or ""
+                ).strip().lower()
+                sender_id = str(
+                    item.get("senderId") or item.get("sender_id") or ""
+                ).strip()
+                sender_name = str(
+                    item.get("senderName") or item.get("sender_name") or ""
+                ).strip()
+                text = str(item.get("text") or "").strip()
+                if msg_id:
+                    seen_ids.add(msg_id)
+                newcomers.append(
+                    {
+                        "id": msg_id,
+                        "sender_type": sender_type,
+                        "sender_id": sender_id,
+                        "sender_name": sender_name,
+                        "text": text,
+                    }
+                )
+
+        if self.store is not None:
+            try:
+                wm = int(self.store.get_last_processed_seq())
+                local_events = self.store.fetch_unprocessed(wm)
+            except Exception:  # noqa: BLE001
+                local_events = []
+            for event in local_events:
+                if (
+                    str(_event_attr(event, "channel_type", "")) != channel_type
+                    or str(_event_attr(event, "channel_id", "")) != channel_id
+                    or int(_event_attr(event, "seq", 0)) in batch_seqs
+                ):
+                    continue
+                msg_id = str(
+                    _event_attr(event, "external_msg_id", "") or ""
+                ).strip()
+                if msg_id and (msg_id in seen_ids or msg_id in batch_msg_ids):
+                    continue
+                if msg_id:
+                    seen_ids.add(msg_id)
+                newcomers.append(
+                    {
+                        "id": msg_id,
+                        "sender_type": str(
+                            _event_attr(event, "sender_type", "") or ""
+                        )
+                        .strip()
+                        .lower(),
+                        "sender_id": str(
+                            _event_attr(event, "sender_id", "") or ""
+                        ).strip(),
+                        "sender_name": str(
+                            _event_attr(event, "sender_name", "") or ""
+                        ).strip(),
+                        "text": str(
+                            _event_attr(event, "content", "") or ""
+                        ).strip(),
+                    }
+                )
+        return newcomers
+
     def _freshness_checker(
         self,
         adapter: Any,
@@ -1154,28 +1362,83 @@ class BotActor:
         batch: list[Any],
         trigger_msg_id: str | None,
     ) -> Any:
-        batch_seqs = {int(_event_attr(event, "seq", 0)) for event in batch}
+        trigger_text = ""
+        if batch:
+            trigger_text = str(
+                _event_attr(batch[-1], "content", "") or ""
+            ).strip()
 
-        async def _check(ctx: TurnContext, _text: str) -> bool:
+        async def _check(ctx: TurnContext, draft_text: str) -> bool:
             state = await self._safe_get_channel_state(adapter, channel_id)
             latest_id = state.get("latestMessageId")
             if (
-                latest_id is not None
-                and trigger_msg_id is not None
-                and str(latest_id) != str(trigger_msg_id)
+                latest_id is None
+                or trigger_msg_id is None
+                or str(latest_id) == str(trigger_msg_id)
             ):
-                wm = int(self.store.get_last_processed_seq())
-                newcomers = [
-                    event
-                    for event in self.store.fetch_unprocessed(wm)
-                    if str(_event_attr(event, "channel_type", "")) == channel_type
-                    and str(_event_attr(event, "channel_id", "")) == channel_id
-                    and int(_event_attr(event, "seq", 0)) not in batch_seqs
-                    and str(_event_attr(event, "sender_type", "")).lower()
-                    == "user"
-                ]
-                if newcomers:
-                    return False
+                return True
+
+            newcomers = self._collect_freshness_newcomers(
+                state, channel_type, channel_id, batch, trigger_msg_id
+            )
+            if any(item["sender_type"] == "user" for item in newcomers):
+                return False
+
+            bot_newcomers = [
+                item
+                for item in newcomers
+                if item["sender_type"] == "bot"
+                and item["sender_id"] != self.bot_id
+                and item["text"]
+            ]
+            clean_draft = str(draft_text or "").strip()
+            if not bot_newcomers or not clean_draft:
+                return True
+
+            # Layer 1: exact normalized text match only (never substring/containment).
+            norm_draft = self._normalize_dedup_text(clean_draft)
+            if norm_draft:
+                for item in bot_newcomers:
+                    if self._normalize_dedup_text(item["text"]) == norm_draft:
+                        ctx.declined = True
+                        if self.store is not None and hasattr(
+                            self.store, "record_audit"
+                        ):
+                            self.store.record_audit(
+                                "duplicate_reply_suppressed",
+                                channel_type=channel_type,
+                                channel_id=channel_id,
+                                detail={
+                                    "layer": "exact_normalized",
+                                    "matched_message_id": item["id"] or None,
+                                    "draft_preview": clean_draft[:120],
+                                },
+                            )
+                        return False
+
+            # Layer 2: lightweight stateless semantic judge (fail-open).
+            is_dup, reason = await self._is_semantic_duplicate_reply(
+                trigger_text=trigger_text,
+                newcomer_messages=bot_newcomers,
+                draft_text=clean_draft,
+            )
+            if is_dup:
+                ctx.declined = True
+                if self.store is not None and hasattr(
+                    self.store, "record_audit"
+                ):
+                    self.store.record_audit(
+                        "duplicate_reply_suppressed",
+                        channel_type=channel_type,
+                        channel_id=channel_id,
+                        detail={
+                            "layer": "semantic",
+                            "reason": reason,
+                            "newcomer_count": len(bot_newcomers),
+                            "draft_preview": clean_draft[:120],
+                        },
+                    )
+                return False
             return True
 
         return _check

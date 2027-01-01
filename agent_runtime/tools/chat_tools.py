@@ -837,6 +837,12 @@ class ChatTools:
                 ctx.freshness_checker, ctx, clean_text
             )
             if not fresh:
+                if getattr(ctx, "declined", False):
+                    return {
+                        "ok": False,
+                        "error": "duplicate_reply_suppressed",
+                        "message": "群里刚有其他伙伴发了相近回复，本轮已自动静默避免复述",
+                    }
                 return {
                     "ok": False,
                     "error": "stale_context",

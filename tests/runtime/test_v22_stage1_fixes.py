@@ -569,6 +569,136 @@ async def test_freshness_ignores_bot_and_self_newcomers(tmp_path: Path) -> None:
     store.close()
 
 
+async def test_presend_dedup_exact_semantic_non_containment_and_fail_open(
+    tmp_path: Path,
+) -> None:
+    calls: list[Any] = []
+    responses: list[Any] = []
+
+    class _SeqLLM:
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            json_mode: bool = False,
+            model_override: str | None = None,
+        ) -> LLMResponse:
+            calls.append(
+                {
+                    "messages": messages,
+                    "json_mode": json_mode,
+                }
+            )
+            nxt = responses.pop(0) if responses else LLMResponse(content="")
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    llm = _SeqLLM()
+    actor, adapter, store, _workspace, _bot = _make_actor(tmp_path, llm)
+    try:
+        adapter.state = {
+            "latestMessageId": "m-bot-a",
+            "recentMessages": [
+                {
+                    "id": "m-trigger",
+                    "senderType": "user",
+                    "senderId": "u1",
+                    "senderName": "王同学",
+                    "text": "今晚吃什么？",
+                },
+                {
+                    "id": "m-bot-a",
+                    "senderType": "bot",
+                    "senderId": "other-bot",
+                    "senderName": "苏禾",
+                    "text": "今晚吃火锅！",
+                },
+            ],
+        }
+        batch = [
+            SimpleNamespace(
+                seq=1,
+                external_msg_id="m-trigger",
+                channel_type="clawchat_group",
+                channel_id="g1",
+                sender_type="user",
+                sender_id="u1",
+                sender_name="王同学",
+                content="今晚吃什么？",
+            )
+        ]
+        checker = actor._freshness_checker(
+            adapter, "clawchat_group", "g1", batch, "m-trigger"
+        )
+
+        # 1) Exact normalized match -> blocked locally with 0 LLM calls & ctx.declined=True.
+        ctx_exact = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert await checker(ctx_exact, "今晚吃火锅。") is False
+        assert ctx_exact.declined is True
+        assert calls == []
+
+        # 2) Substring containment with opposite viewpoint MUST NOT be blocked
+        # locally; goes to semantic judge which returns duplicate=false -> allowed.
+        responses.append(
+            LLMResponse(
+                content='{"duplicate": false, "reason": "提出反驳和不同意见"}'
+            )
+        )
+        ctx_diff = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert (
+            await checker(ctx_diff, "今晚吃火锅？昨天不是刚吃过吗？") is True
+        )
+        assert ctx_diff.declined is False
+        assert len(calls) == 1
+
+        # 3) Semantic duplicate -> blocked with ctx.declined=True and audit recorded.
+        responses.append(
+            LLMResponse(
+                content='{"duplicate": true, "reason": "同样建议吃火锅，无新视角"}'
+            )
+        )
+        ctx_dup = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert await checker(ctx_dup, "要不去吃火锅吧") is False
+        assert ctx_dup.declined is True
+        audits = store.list_audit_logs(event_type="duplicate_reply_suppressed")
+        assert any(a["detail"].get("layer") == "exact_normalized" for a in audits)
+        assert any(a["detail"].get("layer") == "semantic" for a in audits)
+
+        # 4) Semantic judge failure (invalid JSON or exception) -> fail-open (allowed).
+        responses.append(LLMResponse(content="not json"))
+        ctx_bad_json = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert await checker(ctx_bad_json, "我也想吃点辣的") is True
+        assert ctx_bad_json.declined is False
+
+        responses.append(RuntimeError("timeout"))
+        ctx_err = TurnContext(
+            channel_type="clawchat_group",
+            channel_id="g1",
+            channel_label="群聊",
+        )
+        assert await checker(ctx_err, "要不吃烤肉吧") is True
+        assert ctx_err.declined is False
+    finally:
+        store.close()
+
+
 async def test_group_bare_text_reply_sent_but_monologues_blocked(
     tmp_path: Path,
 ) -> None:
