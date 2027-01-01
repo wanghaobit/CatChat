@@ -1168,17 +1168,34 @@ def render_world_anchor(
     has_meaningful_self = bool(location or activity)
     has_pending = bool(pending_proposals)
     has_notices = bool(normalized_notices)
+    state_missing = bool(
+        self_actor_id
+        and not location
+        and not activity
+        and not personal_location
+        and not personal_activity
+        and physical_scene is None
+        and virtual_scene is None
+        and not en_route
+    )
     if not (
         has_meaningful_scene
         or has_meaningful_self
         or has_pending
         or has_notices
         or needs_home
+        or state_missing
     ):
         return ""
 
     lines: list[str] = []
     lines.extend(scene_sentences)
+    if state_missing:
+        lines.append(
+            "[状态缺失] 你的世界位置和活动当前未记录。如果这轮要说明"
+            "自己在哪里、在做什么，或要从当前地点出发，请先调用 "
+            "update_my_presence 落位；只在聊天文字里说不会更新状态。"
+        )
     if note:
         note_text = note.rstrip("。.!！")
         lines.append(f"最近变化：{note_text}。")
@@ -1221,6 +1238,12 @@ def render_world_anchor(
             "[提示] 你尚未设定日常常驻点与作息，可按自己人设用 "
             "update_my_presence 设一次（非必须，顺手即可）。"
         )
+    lines.append(
+        "当你在聊天中说明自己此刻的位置或活动，且世界状态为空、过期或"
+        "已经变化时，必须先调用 update_my_presence；只在普通群或私聊文字里"
+        "说不会更新状态。普通群聊不是物理现场，不能用 send_reply 的 "
+        "scene_action 演线下场景。"
+    )
     lines.append(
         "要离开当前地点或现场时，必须调用 update_my_presence，"
         "把 movement_state 设为 en_route 并填写 destination，"

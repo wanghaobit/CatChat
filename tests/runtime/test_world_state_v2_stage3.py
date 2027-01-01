@@ -264,6 +264,7 @@ def test_send_reply_schema_closed_byte_stable_and_open_world_fields(
         assert props["scene_action_kind"]["default"] == "ongoing"
         assert "update_my_presence" in props["scene_action"]["description"]
         assert "不会离开现场" in props["scene_action"]["description"]
+        assert "普通群聊已硬禁用" in props["scene_action"]["description"]
         assert send_on["parameters"]["required"] == ["text"]
 
         # Hot toggle back off restores byte-identical closed schema.
@@ -283,6 +284,7 @@ async def test_send_reply_scene_action_passthrough_empty_text_and_end(
 ) -> None:
     workspace, store, bot = _workspace_store(tmp_path)
     adapter = _EventAdapter()
+    adapter._conversation_kinds["conv-1"] = "world"
     try:
         registry = ToolRegistry(
             workspace=workspace,
@@ -295,6 +297,7 @@ async def test_send_reply_scene_action_passthrough_empty_text_and_end(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
             channel_label="群聊「测试」",
+            conversation_kind="world",
             mandatory_reply=True,
             batch_events=[
                 {
@@ -399,6 +402,198 @@ async def test_send_reply_scene_action_passthrough_empty_text_and_end(
             end_call.get("eventId") or end_call.get("event_id")
         ) == "we_old_2"
         assert ctx.scene_action_reported is True
+    finally:
+        store.close()
+
+
+async def test_send_reply_scene_action_hard_disabled_in_ordinary_group(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    try:
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「浩哥哥后宫」",
+            conversation_kind="normal",
+            mandatory_reply=True,
+            occurred_at=1_800_000_000_000,
+        )
+        result = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "在东宫屋里待着",
+                        "scene_action": "推门进来坐下",
+                        "scene_action_targets": ["南枝"],
+                        "end_world_event_id": "we_old",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        # The text still goes out, but both physical-scene fields are ignored.
+        assert result["ok"] is True
+        assert adapter.sent[-1]["text"] == "在东宫屋里待着"
+        assert result.get("scene_action_ignored") is True
+        assert "普通群聊" in result.get("warning", "")
+        assert adapter.report_calls == []
+        assert adapter.end_calls == []
+        assert ctx.scene_action_reported is False
+        assert ctx.last_scene_action == ""
+
+        # A scene-action-only call is rejected and sends nothing.
+        before_sent = len(adapter.sent)
+        blocked = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {"scene_action": "转身走出门"},
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert blocked["ok"] is False
+        assert blocked["error"] == "scene_action_disabled_in_ordinary_group"
+        assert len(adapter.sent) == before_sent
+        assert adapter.report_calls == []
+
+        # Explicit world-chat context remains supported.
+        adapter._conversation_kinds["conv-1"] = "world"
+        ctx.conversation_kind = "world"
+        allowed = json.loads(
+            await registry.execute(
+                "send_reply",
+                json.dumps(
+                    {
+                        "text": "我进来了",
+                        "scene_action": "推门进来坐下",
+                        "scene_action_targets": ["南枝"],
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert allowed["ok"] is True
+        assert len(adapter.report_calls) == 1
+        assert adapter.report_calls[-1]["description"] == "推门进来坐下"
+        assert adapter.report_calls[-1]["conversationId"] == "conv-1"
+    finally:
+        store.close()
+
+
+async def test_scene_action_fallback_skips_ordinary_group_even_when_copresent(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _EventAdapter()
+    triage = _TriageLLM(
+        {
+            "has_scene_action": True,
+            "description": "转身坐下",
+            "targets": ["王同学"],
+            "kind": "instant",
+            "reason": "括号动作",
+        }
+    )
+    actor = SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        store=store,
+        triage_llm=triage,
+        adapters={"catchat": adapter},
+        runtime_config=SimpleNamespace(
+            timezone=TZ,
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+            world_event_extract_enabled=True,
+        ),
+        llm_config=SimpleNamespace(triage_model="triage"),
+        effective_timezone=lambda: TZ,
+    )
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        extractor = WorldFallbackExtractor(actor, store=store)
+        adapter._conversation_kinds["conv-1"] = "normal"
+        adapter.world_view = {
+            "self": {"actorId": "b-suhe", "location": "楼梯间"},
+            "physicalScene": {
+                "id": "ws-1",
+                "mode": "physical",
+                "companions": [
+                    {
+                        "actorType": "user",
+                        "actorId": "u-1",
+                        "displayName": "王同学",
+                    }
+                ],
+            },
+            "observableEvents": [],
+        }
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「浩哥哥后宫」",
+            conversation_kind="normal",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "m-user-group",
+                    "content": "坐下吧",
+                    "meta": {"conversation_kind": "normal"},
+                }
+            ],
+        )
+        ctx.last_sent_message_id = "msg-bot-group"
+        assert (
+            extractor.maybe_schedule(
+                ctx=ctx,
+                bot_text="（转身坐下）",
+                source_message_id="m-user-group",
+                event_source_message_id="msg-bot-group",
+                turn_start_ms=444,
+                world_view=adapter.world_view,
+            )
+            is None
+        )
+        assert triage.calls == []
+        assert adapter.report_calls == []
+
+        # The same physical co-presence in a direct chat can still extract.
+        adapter._conversation_kinds["dm-1"] = "normal"
+        direct_ctx = TurnContext(
+            channel_type=CHANNEL_DIRECT,
+            channel_id="dm-1",
+            channel_label="私聊「王同学」",
+            conversation_kind="normal",
+        )
+        direct_ctx.last_sent_message_id = "msg-bot-dm"
+        task = extractor.maybe_schedule(
+            ctx=direct_ctx,
+            bot_text="（转身坐下）",
+            source_message_id="dm-user",
+            event_source_message_id="msg-bot-dm",
+            turn_start_ms=555,
+            world_view=adapter.world_view,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        assert len(triage.calls) == 1
+        assert adapter.report_calls[-1]["conversationId"] == "dm-1"
     finally:
         store.close()
 
@@ -553,6 +748,41 @@ async def test_scene_action_extraction_strict_gates_and_world_chat_path(
         assert len(triage.calls) == 2
         assert len(adapter.report_calls) == 2
         assert adapter.report_calls[-1]["sourceMessageId"] == "msg-bot-co"
+
+        # The same co-presence in an ordinary group never extracts a scene.
+        adapter._conversation_kinds["conv-1"] = "normal"
+        ordinary_group_ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「浩哥哥后宫」",
+            conversation_kind="normal",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "m-user-group",
+                    "content": "你俩聊",
+                    "meta": {"conversation_kind": "normal"},
+                }
+            ],
+        )
+        ordinary_group_ctx.last_sent_message_id = "msg-bot-group"
+        reports_before_group = len(adapter.report_calls)
+        triage_before_group = len(triage.calls)
+        assert (
+            extractor.maybe_schedule(
+                ctx=ordinary_group_ctx,
+                bot_text="（走到王同学身边）",
+                source_message_id="m-user-group",
+                event_source_message_id="msg-bot-group",
+                turn_start_ms=345,
+                world_view=adapter.world_view,
+            )
+            is None
+        )
+        assert len(triage.calls) == triage_before_group
+        assert len(adapter.report_calls) == reports_before_group
+        adapter._conversation_kinds["conv-1"] = "world"
 
         # Explicit scene_action marker suppresses bypass extraction.
         world_ctx.scene_action_reported = True
@@ -771,6 +1001,7 @@ async def test_send_reply_scrubs_or_drops_leaked_scene_action(
 ) -> None:
     workspace, store, bot = _workspace_store(tmp_path)
     adapter = _EventAdapter()
+    adapter._conversation_kinds["conv-1"] = "world"
     try:
         registry = ToolRegistry(
             workspace=workspace,
@@ -783,6 +1014,7 @@ async def test_send_reply_scrubs_or_drops_leaked_scene_action(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
             channel_label="群聊「测试」",
+            conversation_kind="world",
             mandatory_reply=True,
             occurred_at=1_800_000_000_000,
         )
@@ -883,6 +1115,7 @@ async def test_send_reply_uses_receipt_created_at_for_occurred_at(
 ) -> None:
     workspace, store, bot = _workspace_store(tmp_path)
     adapter = _EventAdapter()
+    adapter._conversation_kinds["conv-1"] = "world"
     try:
         registry = ToolRegistry(
             workspace=workspace,
@@ -895,6 +1128,7 @@ async def test_send_reply_uses_receipt_created_at_for_occurred_at(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
             channel_label="群聊「测试」",
+            conversation_kind="world",
             mandatory_reply=True,
             occurred_at=111,
         )
@@ -1239,6 +1473,7 @@ async def test_update_my_presence_schema_and_onsite_summary_cache(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
             channel_label="群聊「测试」",
+            conversation_kind="normal",
         )
         result = json.loads(
             await registry.execute(
@@ -1413,6 +1648,7 @@ async def test_send_reply_records_cleaned_last_scene_action(
 ) -> None:
     workspace, store, bot = _workspace_store(tmp_path)
     adapter = _PresenceAdapter()
+    adapter._conversation_kinds["conv-1"] = "world"
     try:
         registry = ToolRegistry(
             workspace=workspace,
@@ -1425,6 +1661,7 @@ async def test_send_reply_records_cleaned_last_scene_action(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
             channel_label="群聊「现场临时群」",
+            conversation_kind="world",
         )
         result = json.loads(
             await registry.execute(

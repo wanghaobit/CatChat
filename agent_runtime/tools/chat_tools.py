@@ -463,6 +463,58 @@ class ChatTools:
             return next(iter(adapters.values()))
         return None
 
+    def _conversation_kind_for_ctx(self, ctx: Any) -> str:
+        for attr in ("conversation_kind", "conversationKind", "channel_kind"):
+            value = getattr(ctx, attr, None)
+            if str(value or "").strip():
+                return str(value).strip().lower()
+        social = getattr(ctx, "social_context", None)
+        if isinstance(social, Mapping):
+            for key in (
+                "conversation_kind",
+                "conversationKind",
+                "channel_kind",
+            ):
+                value = social.get(key)
+                if str(value or "").strip():
+                    return str(value).strip().lower()
+        events = getattr(ctx, "batch_events", None)
+        if isinstance(events, list):
+            for event in reversed(events):
+                meta: Any = None
+                if isinstance(event, Mapping):
+                    meta = event.get("meta") or event.get("meta_json")
+                else:
+                    meta = getattr(event, "meta", None) or getattr(
+                        event, "meta_json", None
+                    )
+                if isinstance(meta, str) and meta.strip():
+                    try:
+                        parsed = json.loads(meta)
+                    except (TypeError, ValueError):
+                        parsed = None
+                    meta = parsed
+                if not isinstance(meta, Mapping):
+                    continue
+                for key in ("conversation_kind", "conversationKind"):
+                    value = meta.get(key)
+                    if str(value or "").strip():
+                        return str(value).strip().lower()
+        channel_type = str(getattr(ctx, "channel_type", "") or "")
+        channel_id = str(getattr(ctx, "channel_id", "") or "")
+        adapter = self._adapter_for(channel_type, channel_id)
+        kinds = getattr(adapter, "_conversation_kinds", None)
+        if isinstance(kinds, Mapping) and channel_id:
+            value = kinds.get(channel_id)
+            if str(value or "").strip():
+                return str(value).strip().lower()
+        return ""
+
+    def _is_ordinary_group_ctx(self, ctx: Any) -> bool:
+        if not is_group_channel(getattr(ctx, "channel_type", None)):
+            return False
+        return self._conversation_kind_for_ctx(ctx) != "world"
+
     def _audit(self, event_type: str, ctx: Any, detail: dict[str, Any]) -> None:
         store = self.store
         if store is None:
@@ -937,10 +989,45 @@ class ChatTools:
                 scene_action_clean = scene_scrub.clean_text.strip()
                 scene_action_stripped_think = bool(scene_scrub.stripped_think)
         end_event_id = str(end_world_event_id or "").strip()
-        if not raw_text.strip() and scene_action_clean:
-            raw_text = f"（{scene_action_clean}）"
         has_image = bool(image_path is not None and str(image_path).strip())
         has_file = bool(file_path is not None and str(file_path).strip())
+        ordinary_group_scene_blocked = False
+        if (
+            (scene_action_clean or end_event_id)
+            and self._is_ordinary_group_ctx(ctx)
+        ):
+            ordinary_group_scene_blocked = True
+            self._audit(
+                "scene_action_disabled",
+                ctx,
+                {
+                    "tool": "send_reply",
+                    "has_scene_action": bool(scene_action_clean),
+                    "has_end_event_id": bool(end_event_id),
+                    "reason": "ordinary_group_scene_action_disabled",
+                },
+            )
+            # The body still goes out; only the physical-scene fields vanish.
+            scene_action_clean = ""
+            scene_action_suppressed = False
+            scene_action_suppressed_reason = None
+            end_event_id = ""
+        if not raw_text.strip() and scene_action_clean:
+            raw_text = f"（{scene_action_clean}）"
+        if (
+            ordinary_group_scene_blocked
+            and not raw_text.strip()
+            and not has_image
+            and not has_file
+        ):
+            return {
+                "ok": False,
+                "error": "scene_action_disabled_in_ordinary_group",
+                "message": (
+                    "普通群聊已禁用物理现场动作。请只发送普通文本；"
+                    "如需更新位置或活动，请调用 update_my_presence。"
+                ),
+            }
         if has_image and has_file:
             return {
                 "ok": False,
@@ -1208,6 +1295,13 @@ class ChatTools:
             response["image_path"] = resolved_image_path
         if resolved_file_path is not None:
             response["file_path"] = resolved_file_path
+        if ordinary_group_scene_blocked:
+            response["scene_action_ignored"] = True
+            response["warning"] = (
+                "当前是普通群聊，send_reply 的物理场景动作已禁用；未生成或结束"
+                "任何世界现场事件，正文仍正常发送。位置或活动变化请用 "
+                "update_my_presence 上报。"
+            )
         if scene_action_clean or end_event_id or scene_action_suppressed:
             ctx.scene_action_reported = True
             event_result: Any = None

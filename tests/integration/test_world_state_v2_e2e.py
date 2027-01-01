@@ -110,6 +110,7 @@ def _ctx(
     user_id: str = "",
     user_text: str = "",
     occurred_at: int | None = None,
+    conversation_kind: str | None = None,
 ) -> TurnContext:
     events = []
     if user_text:
@@ -125,6 +126,7 @@ def _ctx(
         channel_type=channel_type,
         channel_id=channel_id,
         channel_label=label,
+        conversation_kind=conversation_kind,
         mandatory_reply=True,
         batch_events=events,
         occurred_at=occurred_at,
@@ -312,19 +314,6 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
         )
         assert group_resp.status_code == 201, group_resp.text
         group_id = str(group_resp.json()["conversation"]["id"])
-        stairs_group_resp = await http.post(
-            "/api/conversations",
-            headers=user_headers,
-            json={
-                "type": "group",
-                "title": "楼梯间二人组",
-                "botIds": [bots["xiaohe"]["id"], bots["nanzhi"]["id"]],
-            },
-        )
-        assert stairs_group_resp.status_code == 201, stairs_group_resp.text
-        stairs_group_id = str(
-            stairs_group_resp.json()["conversation"]["id"]
-        )
         direct_ids: dict[str, str] = {}
         for account_id, _ in bot_specs:
             direct_resp = await http.post(
@@ -905,13 +894,38 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
             ctx=ctx_group,
         )
         assert stairs_accept.get("ok") is True
+        # Earlier settlement steps pushed the synthetic world clock ahead of
+        # real message timestamps. Realign before creating this world chat so
+        # its memberships do not appear newer than the messages they can see.
+        clock_state["now"] = int(time.time() * 1000)
+        # A physical scene needs a present user to create its real world chat;
+        # ordinary groups cannot carry scene_action under the new gate.
+        user_to_stairs = await http.put(
+            "/api/world/me",
+            headers=user_headers,
+            json={
+                "action": "present",
+                "location": "教学楼三楼楼梯间",
+                "activity": "看他们",
+            },
+        )
+        assert user_to_stairs.status_code == 200, user_to_stairs.text
+        await _wait_until(
+            lambda: _has_world_conversation(http, user_headers),
+            timeout=8.0,
+            label="world chat at stairwell",
+        )
+        stairs_world_id = str(
+            (await _world_convs(http, user_headers))[0]["id"]
+        )
         hug_time = clock_state["now"]
         ctx_a_stairs = _ctx(
             channel_type=CHANNEL_GROUP,
-            channel_id=stairs_group_id,
-            label="群聊「楼梯间二人组」",
+            channel_id=stairs_world_id,
+            label="群聊「📍 教学楼三楼楼梯间」",
             user_id=user_id,
             occurred_at=hug_time,
+            conversation_kind="world",
         )
         hug_result = await actors["xiaohe"].chat_tools.send_reply(
             "我好想你",
@@ -933,7 +947,7 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
         # message and assert expiresAt is derived from its server timestamp.
         sent_msgs = (
             await http.get(
-                f"/api/conversations/{stairs_group_id}/messages",
+                f"/api/conversations/{stairs_world_id}/messages",
                 headers=user_headers,
             )
         ).json().get("messages", [])
@@ -1027,10 +1041,11 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
         # B ends the hug early via end_world_event_id.
         ctx_b_end = _ctx(
             channel_type=CHANNEL_GROUP,
-            channel_id=stairs_group_id,
-            label="群聊「楼梯间二人组」",
+            channel_id=stairs_world_id,
+            label="群聊「📍 教学楼三楼楼梯间」",
             user_id=user_id,
             occurred_at=clock_state["now"],
+            conversation_kind="world",
         )
         end_result = await actors["nanzhi"].chat_tools.send_reply(
             "推开你",
@@ -1056,7 +1071,7 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
             "/internal/world/events",
             headers=bots["xiaohe"]["headers"],
             json={
-                "conversationId": stairs_group_id,
+                "conversationId": stairs_world_id,
                 "occurredAt": hug_time,
                 "description": "迟到的旧拥抱",
                 "targetIds": [f"bot:{bots['nanzhi']['id']}"],
@@ -1184,6 +1199,15 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
             lambda: _has_world_conversation(http, user_headers),
             timeout=8.0,
             label="active world chat before disable",
+        )
+        # The stairwell chat is now in its 15s closing window; retire it so
+        # the active world chat selected below is the new lab chat.
+        await _settle_closing_world_chats(
+            http,
+            chat_app,
+            clock_state,
+            bots["xiaohe"]["headers"],
+            user_headers,
         )
         active_world_id = str(
             (await _world_convs(http, user_headers))[0]["id"]

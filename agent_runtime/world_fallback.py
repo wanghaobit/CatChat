@@ -16,6 +16,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from .channels.base import is_group_channel
 from .ephemeral_runner import EphemeralContextRunner
 from .tools.world_tools import WorldTools, _with_snake_aliases
 
@@ -801,6 +802,21 @@ class WorldFallbackExtractor:
                 return True
         label = str(getattr(ctx, "channel_label", "") or "")
         return bool("现场临时群" in label or "群聊「📍" in label)
+
+    def _is_ordinary_group_context(
+        self, ctx: Any, explicit_kind: str | None = None
+    ) -> bool:
+        if self._is_world_chat_context(ctx, explicit_kind):
+            return False
+        channel_type = (
+            str(getattr(ctx, "channel_type", "") or "")
+            if ctx is not None
+            else ""
+        )
+        if not is_group_channel(channel_type):
+            return False
+        # A group that is not explicitly a world chat is an ordinary group.
+        return True
 
     @staticmethod
     def _member_identity_values(member: Any) -> tuple[str, str]:
@@ -2041,6 +2057,9 @@ class WorldFallbackExtractor:
         is_world_chat_context = self._is_world_chat_context(
             ctx, conversation_kind
         )
+        is_ordinary_group_context = self._is_ordinary_group_context(
+            ctx, conversation_kind
+        )
         last_scene_action = str(
             getattr(ctx, "last_scene_action", "")
             or kwargs.get("last_scene_action")
@@ -2050,6 +2069,7 @@ class WorldFallbackExtractor:
         can_extract_scene_action = bool(
             self.event_extract_enabled
             and not scene_action_reported
+            and not is_ordinary_group_context
             and matches_scene_action_gate(bot_text)
             and (
                 is_world_chat_context

@@ -852,20 +852,17 @@ def test_delete_message_ends_sourced_world_event_and_refreshes_views(
     _user_present(client, user, "撤回实验室")
     _bot_present(client, actor, "撤回实验室", place_id=place_id)
     _bot_present(client, target, "撤回实验室", place_id=place_id)
-    group_resp = client.post(
-        "/api/conversations",
-        headers=admin,
-        json={
-            "type": "group",
-            "title": "撤回事件群",
-            "userIds": [user["id"]],
-            "botIds": [actor["id"], target["id"]],
-        },
-    )
-    assert group_resp.status_code == 201, group_resp.text
-    group_id = group_resp.json()["conversation"]["id"]
+    # The auto-created world chat is the physical-scene channel. An ordinary
+    # group can no longer carry scene events, so this regression now uses the
+    # world chat for its sourced action.
+    world_rows = env.app.state.db.conn.execute(
+        "SELECT id FROM conversations WHERE kind = 'world' "
+        "AND archived_at IS NULL ORDER BY created_at ASC"
+    ).fetchall()
+    assert world_rows
+    world_id = str(world_rows[0]["id"])
     msg_resp = client.post(
-        f"/internal/conversations/{group_id}/messages",
+        f"/internal/conversations/{world_id}/messages",
         headers=actor["headers"],
         json={"type": "text", "text": "我去抱住她"},
     )
@@ -874,7 +871,7 @@ def test_delete_message_ends_sourced_world_event_and_refreshes_views(
     event = _report_event(
         client,
         actor,
-        conversationId=group_id,
+        conversationId=world_id,
         sourceMessageId=message_id,
         occurredAt=clock["now"],
         description="抱住了南枝",
@@ -886,7 +883,7 @@ def test_delete_message_ends_sourced_world_event_and_refreshes_views(
     ]
     env.user_calls.clear()
     deleted = client.delete(
-        f"/api/conversations/{group_id}/messages/{message_id}",
+        f"/api/conversations/{world_id}/messages/{message_id}",
         headers=admin,
     )
     assert deleted.status_code == 200, deleted.text
@@ -913,6 +910,130 @@ def test_delete_message_ends_sourced_world_event_and_refreshes_views(
     assert event["id"] not in [
         item["id"] for item in _view_user(client, user)["observableEvents"]
     ]
+
+def test_world_event_report_rejects_ordinary_group_but_allows_world_chat(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "gate-user", "王同学")
+    actor = _make_bot(client, admin, "gate-bot", "苏禾")
+    place_id = _resolve_place(client, actor, "门禁实验室")
+    _user_present(client, user, "门禁实验室")
+    _bot_present(client, actor, "门禁实验室", place_id=place_id)
+
+    world_rows = env.app.state.db.conn.execute(
+        "SELECT id FROM conversations WHERE kind = 'world' "
+        "AND archived_at IS NULL ORDER BY created_at ASC"
+    ).fetchall()
+    assert world_rows
+    world_id = str(world_rows[0]["id"])
+
+    normal_group = client.post(
+        "/api/conversations",
+        headers=admin,
+        json={
+            "type": "group",
+            "title": "普通场景群",
+            "userIds": [user["id"]],
+            "botIds": [actor["id"]],
+        },
+    )
+    assert normal_group.status_code == 201, normal_group.text
+    normal_group_id = normal_group.json()["conversation"]["id"]
+
+    direct_report = _report_event(
+        client,
+        actor,
+        conversationId=normal_group_id,
+        occurredAt=clock["now"],
+        description="推门进来坐下",
+        kind="instant",
+    )
+    assert direct_report.status_code == 400, direct_report.text
+    assert direct_report.json()["error"]["code"] == "SCENE_ACTION_DISABLED"
+
+    group_message = client.post(
+        f"/internal/conversations/{normal_group_id}/messages",
+        headers=actor["headers"],
+        json={"type": "text", "text": "我进来了"},
+    )
+    assert group_message.status_code in {200, 201}, group_message.text
+    group_message_id = group_message.json()["message"]["id"]
+    source_report = _report_event(
+        client,
+        actor,
+        sourceMessageId=group_message_id,
+        occurredAt=clock["now"],
+        description="在椅子上坐下",
+        kind="instant",
+    )
+    assert source_report.status_code == 400, source_report.text
+    assert source_report.json()["error"]["code"] == "SCENE_ACTION_DISABLED"
+
+    # World chat keeps working and ordinary self-presence updates are intact.
+    world_message = client.post(
+        f"/internal/conversations/{world_id}/messages",
+        headers=actor["headers"],
+        json={"type": "text", "text": "我进来了"},
+    )
+    assert world_message.status_code in {200, 201}, world_message.text
+    allowed = _report_event(
+        client,
+        actor,
+        conversationId=world_id,
+        sourceMessageId=world_message.json()["message"]["id"],
+        occurredAt=clock["now"],
+        description="在椅子上坐下",
+        kind="instant",
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert allowed.json()["ok"] is True
+
+    update = client.put(
+        "/internal/world/me",
+        headers=actor["headers"],
+        json={
+            "location": "门禁实验室",
+            "activity": "做实验",
+            "movementState": "present",
+            "timezone": TZ,
+        },
+    )
+    assert update.status_code == 200, update.text
+
+
+def test_bots_alone_do_not_create_world_chat_until_user_is_present(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    user = _make_user(client, admin, "alone-user", "王同学")
+    bot_a = _make_bot(client, admin, "alone-a", "苏禾")
+    bot_b = _make_bot(client, admin, "alone-b", "南枝")
+    place_id = _resolve_place(client, bot_a, "双人走廊")
+    _bot_present(client, bot_a, "双人走廊", place_id=place_id)
+    _bot_present(client, bot_b, "双人走廊", place_id=place_id)
+
+    # Two bots may share a place, but without a present user there is no
+    # world/hidden group chat.
+    rows = env.app.state.db.conn.execute(
+        "SELECT id FROM conversations WHERE kind = 'world' "
+        "AND world_place_id = ? AND archived_at IS NULL",
+        (place_id,),
+    ).fetchall()
+    assert rows == []
+
+    # Once a user is physically present, the normal open-place chat appears.
+    _user_present(client, user, "双人走廊")
+    rows = env.app.state.db.conn.execute(
+        "SELECT id FROM conversations WHERE kind = 'world' "
+        "AND world_place_id = ? AND archived_at IS NULL",
+        (place_id,),
+    ).fetchall()
+    assert len(rows) == 1
+
 
 def test_presence_without_tier_updates_formal_place_and_creates_chat(
     env: Any,

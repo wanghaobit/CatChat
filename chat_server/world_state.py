@@ -3237,6 +3237,48 @@ class WorldStateArbitrator:
             raise validation_error("occurredAt 必须是毫秒时间戳") from exc
         with self.db._db_lock, self.db.conn:
             conn = self.db.conn
+            # Ordinary group chats are not physical scenes. Reject both a
+            # direct conversation id and a source message from such a group;
+            # the server is the final authority even if an older runtime or a
+            # custom caller still sends a scene report.
+            if conv_id:
+                conv_row = conn.execute(
+                    "SELECT type, kind FROM conversations WHERE id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if conv_row is not None:
+                    conversation = dict(conv_row)
+                    if (
+                        str(conversation.get("type") or "") == "group"
+                        and str(conversation.get("kind") or "normal")
+                        != "world"
+                    ):
+                        raise ApiError(
+                            "SCENE_ACTION_DISABLED",
+                            "普通群聊不支持物理现场场景动作；位置和活动"
+                            "请使用 update_my_presence 更新。",
+                            400,
+                        )
+            if source_msg:
+                source_row = conn.execute(
+                    "SELECT c.type AS type, c.kind AS kind "
+                    "FROM messages m JOIN conversations c "
+                    "ON c.id = m.conversation_id WHERE m.id = ?",
+                    (source_msg,),
+                ).fetchone()
+                if source_row is not None:
+                    source_conv = dict(source_row)
+                    if (
+                        str(source_conv.get("type") or "") == "group"
+                        and str(source_conv.get("kind") or "normal")
+                        != "world"
+                    ):
+                        raise ApiError(
+                            "SCENE_ACTION_DISABLED",
+                            "普通群聊中的消息不能作为物理现场事件来源；"
+                            "位置和活动请使用 update_my_presence 更新。",
+                            400,
+                        )
             materialized = self._materialize_tx(conn, now, tz_map)
             caller_row = self._fetch_actor(conn, "bot", caller_id)
             if (

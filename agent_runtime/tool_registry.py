@@ -31,6 +31,7 @@ class TurnContext:
     channel_type: str
     channel_id: str
     channel_label: str
+    conversation_kind: str | None = None
     batch_index_to_msg_id: dict[int, str] = field(default_factory=dict)
     mandatory_reply: bool = False
     sent_count: int = 0
@@ -548,9 +549,10 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "update_my_presence": (
         (
             "更新你自己的当前位置/动作，或设定自己的常驻点与分时段作息。"
-            "Default-No：只有你真实发生位置/动作变化或需要维护常驻点时调用，"
-            "日常闲聊不要调用；本工具不会自动修改公开状态小标签，"
-            "如需更新状态标签请自行按需调用 update_status。"
+            "Default-No：已有效落位且没有真实变化时不要调用；只有你真实发生"
+            "位置/动作变化、需要维护常驻点，或当前世界状态为空/过期而你在对话中"
+            "说明自己此刻的位置/活动时才调用，不要为无关闲聊反复调用；"
+            "本工具不会自动修改公开状态小标签，如需更新状态标签请自行按需调用 update_status。"
             "要离开当前地点或现场时（包括“出门转转、先走了”），"
             "必须调用本工具：把 movement_state 设为 en_route 并填写 "
             "destination，或直接更新到新地点；只在聊天或 scene_action "
@@ -719,6 +721,8 @@ _SEND_REPLY_WORLD_EXTRA_PROPERTIES: dict[str, Any] = {
         "可选：你在当前面对面物理现场刚做出的、可被他人亲眼看见的外部身体动作"
         "（只描述自己的可见肢体动作；严禁写自己或他人的心理活动/内心独白，"
         "也不要把说出口的对话台词写进这里；普通网聊勿填）。"
+        "普通群聊已硬禁用本字段：传入会被忽略，不会生成/结束世界事件，"
+        "也不会改变位置、活动或成员关系，不能用来在普通群里演线下场景。"
         "如果动作表示你要离场或走出当前地点，必须同时调用 "
         "update_my_presence，设置 movement_state='en_route' 和 "
         "destination、更新到新地点，或传 scene_action='leave'；仅填写本字段"

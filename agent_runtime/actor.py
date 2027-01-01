@@ -2058,10 +2058,24 @@ class BotActor:
                     }
 
         # Phase 2: ReAct tool loop.
+        turn_kind = ""
+        adapter_kinds = getattr(adapter, "_conversation_kinds", None)
+        if isinstance(adapter_kinds, Mapping):
+            turn_kind = str(
+                adapter_kinds.get(channel_id) or ""
+            ).strip().lower()
+        if not turn_kind and batch:
+            turn_meta = _event_meta(batch[-1])
+            turn_kind = str(
+                turn_meta.get("conversation_kind")
+                or turn_meta.get("conversationKind")
+                or ""
+            ).strip().lower()
         ctx = TurnContext(
             channel_type=channel_type,
             channel_id=channel_id,
             channel_label=channel_label,
+            conversation_kind=turn_kind or None,
             batch_index_to_msg_id=index_map,
             mandatory_reply=mandatory_reply,
             latest_trigger_msg_id=latest_trigger_msg_id,
@@ -2218,6 +2232,7 @@ class BotActor:
         special_metas: list[dict[str, Any]] | None = None,
         group_members: Any = None,
         members_hint: str | None = None,
+        world_state_enabled: bool = False,
         **kwargs: Any,
     ) -> str:
         bots_since = social_context.get("bots_since_last_user", 0)
@@ -2453,6 +2468,14 @@ class BotActor:
                 "\n[现场临时群] 当前会话是由面对面同处自动拉起的现场"
                 "临时群，只用于眼前现场的自然交流，不要当作普通群聊。"
             )
+        elif world_state_enabled and is_group_channel(channel_type):
+            rendered += (
+                "\n[普通群聊] 当前是普通群聊，不是面对面的物理现场；"
+                "不要用 send_reply 的 scene_action 演线下动作，普通群聊"
+                "不会生成世界现场群。若这轮真实发生位置/活动变化，或你"
+                "当前状态为空/过期而需要说明自己在哪里、在做什么，"
+                "请用 update_my_presence 上报；只在群文字里说不会更新状态。"
+            )
         reminder_meta = next(
             (meta for meta in directive_metas if _is_reminder_meta(meta)),
             None,
@@ -2634,6 +2657,7 @@ class BotActor:
             }
             if special_metas:
                 directive_kwargs["special_metas"] = special_metas
+            directive_kwargs["world_state_enabled"] = self.world_state_enabled
             if is_group_channel(ctx.channel_type) or str(ctx.channel_type).lower() in {"onebot", "group"}:
                 directive_kwargs["group_members"] = (
                     await self._resolve_group_member_names(

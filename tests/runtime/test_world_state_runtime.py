@@ -324,6 +324,39 @@ def test_runtime_world_config_yaml_priority_and_env_fallback(
     assert RuntimeConfig().world_state_enabled is True
 
 
+def test_group_turn_directive_marks_ordinary_group_not_physical_scene() -> None:
+    base = {
+        "channel_type": CHANNEL_GROUP,
+        "channel_label": "群聊「浩哥哥后宫」",
+        "trigger": "mandatory",
+        "mandatory_reply": True,
+        "social_context": {},
+    }
+    ordinary = BotActor._render_turn_directive(
+        **base,
+        latest_meta={"conversation_kind": "normal"},
+        world_state_enabled=True,
+    )
+    assert "[普通群聊]" in ordinary
+    assert "scene_action" in ordinary
+    assert "update_my_presence" in ordinary
+
+    world = BotActor._render_turn_directive(
+        **base,
+        latest_meta={"conversation_kind": "world"},
+        world_state_enabled=True,
+    )
+    assert "[现场临时群]" in world
+    assert "[普通群聊]" not in world
+
+    disabled = BotActor._render_turn_directive(
+        **base,
+        latest_meta={"conversation_kind": "normal"},
+        world_state_enabled=False,
+    )
+    assert "[普通群聊]" not in disabled
+
+
 def test_world_disabled_tools_and_prompt_are_byte_identical(
     tmp_path: Path,
 ) -> None:
@@ -694,6 +727,22 @@ def test_zone_a_and_zone_b_byte_identical_and_world_block_rendering(
         )
         assert "<world>" not in str(empty_messages[-1]["content"])
         assert empty_messages[:-1] == base[:-1]
+
+        # A real bot actor whose state expired sees an explicit missing-state
+        # reminder instead of a silently empty world block.
+        missing_self_view = {
+            **empty_view,
+            "self": {
+                **empty_view["self"],
+                "actorId": "b-suhe",
+                "displayName": "苏禾",
+            },
+        }
+        missing_text = render_world_anchor(missing_self_view, None, now)
+        assert "<world>" in missing_text
+        assert "[状态缺失]" in missing_text
+        assert "update_my_presence" in missing_text
+        assert "普通群聊不是物理现场" in missing_text
 
         # needsHomeSetup alone is meaningful (light hint block).
         hint_only = {
