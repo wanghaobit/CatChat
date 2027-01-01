@@ -629,5 +629,6 @@
     <string name="world_chat_leave_now">Leave now</string>
     <string name="world_chat_closing_badge">Closing soon</string>
     <string name="world_observable_title">Live onsite</string>
+    <string name="world_observable_empty">No live onsite activity</string>
     <string name="world_chat_observable_prefix">Live onsite</string>
 </resources>

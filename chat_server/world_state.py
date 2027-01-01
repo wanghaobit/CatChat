@@ -975,6 +975,22 @@ class WorldStateArbitrator:
             "aliases": self._place_aliases_tx(conn, place_id),
         }
 
+    def _find_unique_open_alias_place_tx(
+        self, conn: Any, normalized_alias: str
+    ) -> dict[str, Any] | None:
+        alias_key = str(normalized_alias or "").strip()
+        if not alias_key:
+            return None
+        rows = conn.execute(
+            "SELECT DISTINCT p.* FROM world_place_aliases a "
+            "JOIN world_places p ON p.id = a.place_id "
+            "WHERE a.normalized_alias = ? AND p.visibility = 'open'",
+            (alias_key,),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        return dict(rows[0])
+
     def resolve_or_create_place_tx(
         self,
         conn: Any,
@@ -1013,8 +1029,14 @@ class WorldStateArbitrator:
             "LIMIT 1",
             (normalized_key, place_id, normalized_key),
         ).fetchone()
-        if existing_row is not None:
-            existing = dict(existing_row)
+        existing: dict[str, Any] | None = (
+            dict(existing_row) if existing_row is not None else None
+        )
+        if existing is None and visibility == "open":
+            existing = self._find_unique_open_alias_place_tx(
+                conn, normalized
+            )
+        if existing is not None:
             updates: list[str] = []
             params: list[Any] = []
             if (
@@ -1061,6 +1083,10 @@ class WorldStateArbitrator:
                 int(now_ms),
             ),
         )
+        if visibility == "open":
+            self._bump_places_version_tx(
+                conn, int(now_ms), place_id=place_id
+            )
         row = conn.execute(
             "SELECT * FROM world_places WHERE id = ?", (place_id,)
         ).fetchone()
@@ -1223,8 +1249,14 @@ class WorldStateArbitrator:
             "ORDER BY CASE WHEN normalized_name = ? THEN 0 ELSE 1 END LIMIT 1",
             (normalized_key, place_id, normalized_key),
         ).fetchone()
-        if existing_row is not None:
-            existing = dict(existing_row)
+        existing: dict[str, Any] | None = (
+            dict(existing_row) if existing_row is not None else None
+        )
+        if existing is None and actual_visibility == "open":
+            existing = self._find_unique_open_alias_place_tx(
+                conn, canonical_norm
+            )
+        if existing is not None:
             if str(existing.get("visibility") or "open") == "open":
                 conn.execute(
                     "UPDATE world_places SET updated_at = ? WHERE id = ?",
@@ -1343,6 +1375,33 @@ class WorldStateArbitrator:
                         now_ms=now,
                     )
                 )
+                if (
+                    created
+                    and add_alias
+                    and str(place.get("visibility") or "open") == "open"
+                ):
+                    target_norm = normalize_location_name(
+                        place.get("normalized_name") or ""
+                    )
+                    display_norm = normalize_location_name(
+                        place.get("display_name") or ""
+                    )
+                    if (
+                        normalized_raw
+                        and normalized_raw != target_norm
+                        and normalized_raw != display_norm
+                    ):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO world_place_aliases("
+                            "normalized_alias, place_id, raw_alias, created_at"
+                            ") VALUES (?, ?, ?, ?)",
+                            (
+                                normalized_raw,
+                                str(place["id"]),
+                                raw_text,
+                                int(now),
+                            ),
+                        )
                 return {
                     "ok": True,
                     "placesVersion": int(version),
@@ -5185,6 +5244,8 @@ class WorldStateArbitrator:
             if destination is not None and str(destination).strip()
             else None
         )
+        if destination_value and movement_value is None:
+            movement_value = "en_route"
         if (
             movement_value == "present"
             and location is None

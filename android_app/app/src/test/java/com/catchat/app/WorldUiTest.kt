@@ -17,6 +17,7 @@ import com.catchat.app.data.remote.WorldUserView
 import com.catchat.app.data.remote.WsEvent
 import com.catchat.app.data.repo.WorldRepository
 import com.catchat.app.ui.common.filterActiveObservableEvents
+import com.catchat.app.ui.common.formatObservableEventSummary
 import com.catchat.app.ui.common.shouldShowWorldBanner
 import com.catchat.app.ui.common.shouldShowWorldLeaveAction
 import com.catchat.app.ui.common.worldCompanionNames
@@ -915,5 +916,55 @@ class WorldUiTest {
                 "container.chatRepository.refreshConversations()"
             )
         )
+    }
+
+    @Test
+    fun observableEventSummaryIncludesActorNameAndUsesDedicatedDialog() {
+        val normalEvent = WorldObservableEvent(
+            id = "we_1",
+            actorId = "b-1",
+            actorName = "苏禾",
+            description = "正在煮咖啡"
+        )
+        assertEquals("苏禾：正在煮咖啡", formatObservableEventSummary(normalEvent))
+
+        val alreadyPrefixed = WorldObservableEvent(
+            id = "we_2",
+            actorId = "b-1",
+            actorName = "苏禾",
+            description = "苏禾在厨房倒水"
+        )
+        assertEquals(
+            "苏禾在厨房倒水",
+            formatObservableEventSummary(alreadyPrefixed)
+        )
+
+        val fallbackNameEvent = WorldObservableEvent(
+            id = "we_3",
+            actorId = "b-2",
+            actorName = "",
+            description = "靠在门边看书"
+        )
+        assertEquals(
+            "南枝：靠在门边看书",
+            formatObservableEventSummary(fallbackNameEvent, fallbackActorName = "南枝")
+        )
+        assertEquals(
+            "靠在门边看书",
+            formatObservableEventSummary(fallbackNameEvent)
+        )
+
+        val roomFile = sequenceOf(
+            java.io.File("src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt"),
+            java.io.File("app/src/main/java/com/catchat/app/ui/room/ChatRoomScreen.kt")
+        ).first { it.isFile }
+        val roomSource = roomFile.readText()
+        // Clicking the world chat title still opens the members dialog.
+        assertTrue(roomSource.contains("Modifier.clickable { showWorldMembersDialog = true }"))
+        // Clicking the live onsite strip opens the dedicated observable events dialog.
+        assertTrue(roomSource.contains("showWorldObservableDialog"))
+        assertTrue(roomSource.contains("onClick = { showWorldObservableDialog = true }"))
+        assertTrue(roomSource.contains("formatObservableEventSummary("))
+        assertTrue(roomSource.contains("world_observable_empty"))
     }
 }

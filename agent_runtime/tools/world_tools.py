@@ -828,8 +828,14 @@ class WorldTools:
             '"add_alias":true|false}。'
             "local 表示可面对面相遇的具体小地点；area 表示学校、城市、大区域等泛区域。"
             "优先复用 openPlaces 中语义相近的已有地点；"
+            "特别注意：同一建筑/背景下的同一功能房间，即使带有不同区域/路径/修饰前缀"
+            "（如「厨房」「豪宅厨房」「主走廊·厨房」、「客厅」「一楼客厅」、「学校实验室」「实验室」），"
+            "应以最终到达的核心空间为主体判断归并，必须选择 decision=reuse 并设 add_alias=true，"
+            "绝不要因前缀不同另建重复地点。"
             "但如果确认待解析地名明显是不同地点（如门口、旁边咖啡厅、停车场、"
             "不同房间号等），应当选择 decision=create，不要强行复用。"
+            "新建地点时，canonical_name 优先使用简洁通用的核心房间/地点名"
+            "（如优先用「厨房」而非「主走廊·厨房」），除非有房间号或明确区分需要（如「301实验室」）。"
             "若地名确有歧义、无法确定是否同一地点，可保守选择现有地点，"
             "填写 openPlaces 中最相近地点的 place_id 并沿用其 scope。"
             "只有 openPlaces 为空、房间号明确冲突或确认现有地点都不符合时才 create。"
@@ -950,6 +956,42 @@ class WorldTools:
             "fallbackReason": reason,
         }
 
+    @staticmethod
+    def _match_exact_or_unique_alias(
+        raw_text: str, places: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        normalized = _normalize_place_key(raw_text)
+        if not normalized:
+            return None
+        name_matches = [
+            place
+            for place in places
+            if _normalize_place_key(place.get("name")) == normalized
+        ]
+        if len(name_matches) == 1:
+            return WorldTools._resolution_from_place(
+                name_matches[0], "L2_standard_name"
+            )
+        alias_matches: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for place in places:
+            aliases = place.get("aliases") or []
+            if not isinstance(aliases, list):
+                continue
+            if any(
+                _normalize_place_key(alias) == normalized
+                for alias in aliases
+            ):
+                place_id_key = str(place.get("id") or "")
+                if place_id_key not in seen_ids:
+                    seen_ids.add(place_id_key)
+                    alias_matches.append(place)
+        if len(alias_matches) == 1:
+            return WorldTools._resolution_from_place(
+                alias_matches[0], "L3_unique_alias"
+            )
+        return None
+
     async def _submit_l4_place_decision(
         self,
         ctx: Any,
@@ -959,9 +1001,15 @@ class WorldTools:
         places_version: int | None,
         excerpts: list[str],
         runner: Any,
-        allow_conflict_retry: bool,
-        layer: str,
+        allow_conflict_retry: bool = True,
+        conflict_retries_left: int | None = None,
+        layer: str = "L4_ephemeral",
     ) -> dict[str, Any] | None:
+        retries_left = (
+            int(conflict_retries_left)
+            if conflict_retries_left is not None
+            else (2 if allow_conflict_retry else 0)
+        )
         action = str(decision.get("decision") or "").strip().lower()
         if action not in {"reuse", "create"}:
             return None
@@ -1013,7 +1061,7 @@ class WorldTools:
             error_code = str(result.get("error") or "").strip()
             status = result.get("status")
             if (
-                allow_conflict_retry
+                retries_left > 0
                 and error_code == "PLACES_VERSION_CONFLICT"
             ):
                 details = result.get("details")
@@ -1061,18 +1109,39 @@ class WorldTools:
                                 places_version=conflict_version,
                                 excerpts=excerpts,
                                 runner=runner,
-                                allow_conflict_retry=False,
+                                allow_conflict_retry=(retries_left - 1) > 0,
+                                conflict_retries_left=retries_left - 1,
                                 layer=f"{layer}_retry",
                             )
                         )
                         if retry_result is not None:
                             return retry_result
+                        fallback_match = (
+                            self._match_exact_or_unique_alias(
+                                raw_location, new_places
+                            )
+                            or self._match_unique_contained_place(
+                                raw_location, new_places
+                            )
+                        )
+                        if fallback_match is not None:
+                            return fallback_match
                         return {
                             "placeId": None,
                             "placeScope": "area",
                             "layer": "L4_area_fallback",
                             "fallbackReason": "places_version_conflict",
                         }
+                    fallback_match = (
+                        self._match_exact_or_unique_alias(
+                            raw_location, new_places
+                        )
+                        or self._match_unique_contained_place(
+                            raw_location, new_places
+                        )
+                    )
+                    if fallback_match is not None:
+                        return fallback_match
                     return await self._degrade_place_to_area(
                         ctx,
                         raw_location,
@@ -1231,35 +1300,10 @@ class WorldTools:
             places_version = int(places_result.get("placesVersion"))
         except (TypeError, ValueError):
             places_version = None
-        # L2: normalized exact standard name
-        name_matches = [
-            place
-            for place in places
-            if _normalize_place_key(place.get("name")) == normalized
-        ]
-        if len(name_matches) == 1:
-            return self._resolution_from_place(
-                name_matches[0], "L2_standard_name"
-            )
-        # L3: unique alias match; ambiguous aliases proceed to L4.
-        alias_matches: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        for place in places:
-            aliases = place.get("aliases") or []
-            if not isinstance(aliases, list):
-                continue
-            if any(
-                _normalize_place_key(alias) == normalized
-                for alias in aliases
-            ):
-                place_id_key = str(place.get("id") or "")
-                if place_id_key not in seen_ids:
-                    seen_ids.add(place_id_key)
-                    alias_matches.append(place)
-        if len(alias_matches) == 1:
-            return self._resolution_from_place(
-                alias_matches[0], "L3_unique_alias"
-            )
+        # L2/L3: normalized exact standard name, then unique alias match.
+        direct_match = self._match_exact_or_unique_alias(raw_text, places)
+        if direct_match is not None:
+            return direct_match
         # L4: one stateless ephemeral branch, then versioned resolve API.
         excerpts = self._recent_place_excerpts(ctx, 3)
         runner = self._get_ephemeral_runner()
@@ -1408,21 +1452,28 @@ class WorldTools:
             if_not_updated_since = kwargs.get("ifNotUpdatedSince")
         tz_value = timezone if timezone is not None else self._timezone(ctx)
         resolution: dict[str, Any] | None = None
-        if scene_action not in {"leave", "end_activity"}:
-            target_location: Any = None
-            if movement_state == "en_route":
-                if destination and str(destination).strip():
-                    target_location = destination
-            elif location is not None and str(location).strip():
-                target_location = location
-            if target_location is not None:
-                resolution = await self._resolve_write_place(
-                    ctx,
-                    target_location,
-                    visibility=visibility,
-                    explicit_place_id=place_id,
-                    explicit_place_scope=place_scope,
-                )
+        target_location: Any = None
+        has_destination = bool(destination and str(destination).strip())
+        has_location = bool(location is not None and str(location).strip())
+        movement_norm = str(movement_state or "").strip().lower()
+        scene_action_norm = str(scene_action or "").strip().lower()
+        if has_destination:
+            # Always resolve an explicit destination even when scene_action is
+            # "leave" or "end_activity" (e.g. leave current place en_route to X).
+            target_location = destination
+        elif has_location and (
+            scene_action_norm not in {"leave", "end_activity"}
+            or movement_norm == "present"
+        ):
+            target_location = location
+        if target_location is not None:
+            resolution = await self._resolve_write_place(
+                ctx,
+                target_location,
+                visibility=visibility,
+                explicit_place_id=place_id,
+                explicit_place_scope=place_scope,
+            )
         fields: dict[str, Any] = {}
         for key, value in (
             ("location", location),
@@ -1947,22 +1998,18 @@ class WorldTools:
         tz_value = timezone if timezone is not None else self._timezone(ctx)
         action_value = str(presence_action or "present").strip().lower()
         note_resolution: dict[str, Any] | None = None
-        if action_value != "leave":
-            note_target: Any = None
-            if action_value == "depart":
-                if destination and str(destination).strip():
-                    note_target = destination
-                elif str(location or "").strip():
-                    note_target = location
-            elif str(location or "").strip():
-                note_target = location
-            if note_target is not None:
-                note_resolution = await self._resolve_write_place(
-                    ctx,
-                    note_target,
-                    explicit_place_id=place_id,
-                    explicit_place_scope=place_scope,
-                )
+        note_target: Any = None
+        if destination and str(destination).strip():
+            note_target = destination
+        elif action_value != "leave" and str(location or "").strip():
+            note_target = location
+        if note_target is not None:
+            note_resolution = await self._resolve_write_place(
+                ctx,
+                note_target,
+                explicit_place_id=place_id,
+                explicit_place_scope=place_scope,
+            )
         effective_activity = str(activity or "").strip()
         if (
             action_value == "present"

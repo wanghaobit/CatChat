@@ -184,6 +184,23 @@ fun filterActiveObservableEvents(
     event.expiresAt <= 0L || event.expiresAt > serverNowMs
 }
 
+fun formatObservableEventSummary(
+    event: WorldObservableEvent,
+    fallbackActorName: String? = null
+): String {
+    val description = cleanWorldText(event.description)
+    if (description.isEmpty()) return ""
+    val actorName = cleanWorldText(event.actorName).ifEmpty {
+        cleanWorldText(fallbackActorName)
+    }
+    if (actorName.isEmpty()) return description
+    return if (description.startsWith(actorName)) {
+        description
+    } else {
+        "$actorName：$description"
+    }
+}
+
 fun worldHasPerceivedState(view: WorldUserView?): Boolean {
     if (view == null || !view.enabled) return false
     return worldEffectiveLocation(view).isNotEmpty() ||
@@ -467,7 +484,10 @@ fun WorldStatusSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         observableEvents.forEach { event ->
-                            Text(text = "• ${cleanWorldText(event.description)}")
+                            val line = formatObservableEventSummary(event)
+                            if (line.isNotEmpty()) {
+                                Text(text = "• $line")
+                            }
                         }
                     }
                     if (

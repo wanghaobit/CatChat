@@ -892,3 +892,140 @@ def test_hot_enable_broadcast_dispatches_conversation_and_world_events(
         payload["conversation"]["kind"] == "world"
         for payload in bot_conversation_events
     )
+
+
+def test_unique_alias_is_reused_without_shadowing_and_direct_create_bumps_version(
+    v2_env: Any,
+) -> None:
+    env = v2_env
+    client = env.client
+    admin = env.admin_headers
+    user = _make_user(client, admin, "kitchen-user", "王同学")
+    bot_a = _make_bot(client, admin, "kitchen-a", "苏禾")
+    bot_b = _make_bot(client, admin, "kitchen-b", "南枝")
+    bot_c = _make_bot(client, admin, "kitchen-c", "程飒")
+
+    v0 = client.get(
+        "/internal/world/places", headers=bot_a["headers"]
+    ).json()["placesVersion"]
+
+    # 1) Direct write without pre-resolved placeId (e.g. legacy caller or
+    # en_route destination) creates a new open place AND bumps placesVersion
+    # so a concurrent L4 create receives 409 PLACES_VERSION_CONFLICT.
+    res_a = client.put(
+        "/internal/world/me",
+        headers=bot_a["headers"],
+        json={
+            "sceneAction": "leave",
+            "destination": "豪宅厨房",
+            "timezone": TZ,
+        },
+    )
+    assert res_a.status_code == 200, res_a.text
+    assert res_a.json()["movementState"] == "en_route"
+    a_dest_id = res_a.json()["destinationPlaceId"]
+    assert a_dest_id == "place:豪宅厨房"
+
+    v1 = client.get(
+        "/internal/world/places", headers=bot_b["headers"]
+    ).json()["placesVersion"]
+    assert v1 > v0
+
+    # Concurrent L4 create with stale v0 must be rejected with 409 + newPlaces.
+    stale_create = client.post(
+        "/internal/world/places/resolve",
+        headers=bot_b["headers"],
+        json={
+            "rawLocation": "主走廊·厨房",
+            "decision": "create",
+            "scope": "local",
+            "expectedPlacesVersion": v0,
+        },
+    )
+    assert stale_create.status_code == 409, stale_create.text
+    details = stale_create.json()["error"]["details"]
+    assert details["placesVersion"] == v1
+    assert any(p["id"] == a_dest_id for p in details["newPlaces"])
+
+    # 2) Register unique alias "厨房" -> a_dest_id.
+    alias_res = client.post(
+        "/internal/world/places/resolve",
+        headers=bot_b["headers"],
+        json={
+            "rawLocation": "厨房",
+            "decision": "reuse",
+            "placeId": a_dest_id,
+            "addAlias": True,
+            "expectedPlacesVersion": v1,
+        },
+    )
+    assert alias_res.status_code == 200, alias_res.text
+
+    # 3) Later callers sending bare "厨房" without placeId (bot en_route,
+    # user /api/world/me, or resolve(decision="create")) must ALL reuse
+    # a_dest_id instead of creating a shadowing place:厨房.
+    res_c = client.put(
+        "/internal/world/me",
+        headers=bot_c["headers"],
+        json={
+            "sceneAction": "leave",
+            "destination": "厨房",
+            "timezone": TZ,
+        },
+    )
+    assert res_c.status_code == 200, res_c.text
+    assert res_c.json()["destinationPlaceId"] == a_dest_id
+
+    res_u = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "present", "location": "厨房", "activity": "倒水"},
+    )
+    assert res_u.status_code == 200, res_u.text
+    assert res_u.json()["placeId"] == a_dest_id
+
+    v_now = client.get(
+        "/internal/world/places", headers=bot_c["headers"]
+    ).json()["placesVersion"]
+    create_dup = client.post(
+        "/internal/world/places/resolve",
+        headers=bot_c["headers"],
+        json={
+            "rawLocation": "厨房",
+            "decision": "create",
+            "scope": "local",
+            "expectedPlacesVersion": v_now,
+        },
+    )
+    assert create_dup.status_code == 200, create_dup.text
+    assert create_dup.json()["reused"] is True
+    assert create_dup.json()["place"]["id"] == a_dest_id
+
+    # Verify no shadowing "place:厨房" row was created.
+    places = client.get(
+        "/internal/world/places", headers=bot_a["headers"]
+    ).json()["places"]
+    kitchen_ids = [p["id"] for p in places if "厨房" in p["name"]]
+    assert kitchen_ids == [a_dest_id]
+
+    # 4) Creating a new place with a cleaner canonicalName records rawLocation
+    # as an alias automatically.
+    v_before_canon = client.get(
+        "/internal/world/places", headers=bot_a["headers"]
+    ).json()["placesVersion"]
+    canon_create = client.post(
+        "/internal/world/places/resolve",
+        headers=bot_a["headers"],
+        json={
+            "rawLocation": "一楼会客厅",
+            "canonicalName": "会客厅",
+            "decision": "create",
+            "scope": "local",
+            "addAlias": True,
+            "expectedPlacesVersion": v_before_canon,
+        },
+    )
+    assert canon_create.status_code == 200, canon_create.text
+    canon_place = canon_create.json()["place"]
+    assert canon_place["id"] == "place:会客厅"
+    assert "一楼会客厅" in canon_place["aliases"]

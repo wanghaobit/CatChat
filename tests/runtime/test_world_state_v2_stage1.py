@@ -1157,3 +1157,145 @@ async def test_l4_failed_substring_fallback_reuses_safe_and_rejects_facets(
             )
         finally:
             store.close()
+
+
+async def test_update_my_presence_resolves_destination_even_when_scene_action_is_leave(
+    tmp_path: Path,
+) -> None:
+    kitchen = {
+        "id": "place:主走廊厨房",
+        "name": "主走廊厨房",
+        "scope": "local",
+        "visibility": "open",
+        "aliases": ["厨房"],
+    }
+    tools, adapter, triage, store = _contained_place_tools(
+        tmp_path / "leave-dest", [kitchen]
+    )
+    try:
+        ctx = _ctx()
+        # Reproduces the exact D (17:22:39) call: scene_action="leave" +
+        # destination="厨房". Must NOT bypass _resolve_write_place and must
+        # match L3 unique alias directly without calling L4.
+        result = await tools.update_my_presence(
+            scene_action="leave",
+            movement_state="en_route",
+            destination="厨房",
+            ctx=ctx,
+        )
+        assert result["ok"] is True
+        assert adapter.update_calls[-1]["placeId"] == "place:主走廊厨房"
+        assert adapter.update_calls[-1]["placeScope"] == "local"
+        assert triage.calls == []
+        audits = store.list_audit_logs(event_type="world_op")
+        assert audits[-1]["detail"]["placeId"] == "place:主走廊厨房"
+        assert audits[-1]["detail"]["placeResolutionLayer"] == "L3_unique_alias"
+
+        # Also works when movement_state is omitted alongside leave+destination.
+        result2 = await tools.update_my_presence(
+            scene_action="leave",
+            destination="厨房",
+            ctx=ctx,
+        )
+        assert result2["ok"] is True
+        assert adapter.update_calls[-1]["placeId"] == "place:主走廊厨房"
+
+        # Pure leave without destination still skips place resolution.
+        result3 = await tools.update_my_presence(
+            scene_action="leave",
+            ctx=ctx,
+        )
+        assert result3["ok"] is True
+        assert adapter.update_calls[-1].get("placeId") is None
+    finally:
+        store.close()
+
+
+async def test_l4_conflict_retry_falls_back_to_new_place_alias_when_retry_llm_fails(
+    tmp_path: Path,
+) -> None:
+    bot = _bot_config(id="bot-race", account_id="bot-race", display_name="南枝")
+    _workspace, store = _workspace_store(tmp_path / "race", bot)
+    # First L4 decides create -> server returns 409 with newPlaces containing
+    # alias "厨房". Retry L4 fails (invalid JSON), so local unique-alias fallback
+    # reuses place:豪宅厨房 instead of degrading to a duplicate area place.
+    triage = _TriageReplyLLM(
+        [
+            {
+                "decision": "create",
+                "canonical_name": "厨房",
+                "scope": "local",
+                "add_alias": True,
+            },
+            "not valid json",
+        ]
+    )
+
+    class _ConflictAdapter:
+        def __init__(self) -> None:
+            self.update_calls: list[dict[str, Any]] = []
+            self.resolve_calls: list[dict[str, Any]] = []
+
+        async def get_world_places(self) -> dict[str, Any]:
+            return {"placesVersion": 0, "places": []}
+
+        async def resolve_world_place(
+            self, payload: dict[str, Any]
+        ) -> dict[str, Any]:
+            self.resolve_calls.append(dict(payload))
+            return {
+                "ok": False,
+                "status": 409,
+                "error": "PLACES_VERSION_CONFLICT",
+                "details": {
+                    "placesVersion": 1,
+                    "newPlaces": [
+                        {
+                            "id": "place:豪宅厨房",
+                            "name": "豪宅厨房",
+                            "scope": "local",
+                            "visibility": "open",
+                            "aliases": ["厨房"],
+                        }
+                    ],
+                },
+            }
+
+        async def update_my_presence(
+            self, payload: dict[str, Any]
+        ) -> dict[str, Any]:
+            self.update_calls.append(dict(payload))
+            return {"ok": True}
+
+    adapter = _ConflictAdapter()
+    actor = SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        timezone="Asia/Shanghai",
+        llm_client=triage,
+        triage_llm_client=triage,
+        adapters={"catchat": adapter},
+    )
+    tools = WorldTools(
+        actor=actor,
+        store=store,
+        ephemeral_runner=EphemeralContextRunner(actor=actor, store=store),
+    )
+    try:
+        res = await tools.update_my_presence(
+            scene_action="leave",
+            movement_state="en_route",
+            destination="厨房",
+            ctx=_ctx(),
+        )
+        assert res["ok"] is True
+        assert adapter.update_calls[-1]["placeId"] == "place:豪宅厨房"
+        assert adapter.update_calls[-1]["placeScope"] == "local"
+        assert len(triage.calls) == 2
+        prompt_text = json.dumps(
+            triage.calls[0]["messages"], ensure_ascii=False
+        )
+        assert "主走廊·厨房" in prompt_text
+    finally:
+        store.close()

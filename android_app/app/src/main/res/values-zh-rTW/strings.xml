@@ -629,5 +629,6 @@
     <string name="world_chat_leave_now">立即離開</string>
     <string name="world_chat_closing_badge">即將解散</string>
     <string name="world_observable_title">現場動態</string>
+    <string name="world_observable_empty">暫無現場動態</string>
     <string name="world_chat_observable_prefix">現場動態</string>
 </resources>

@@ -118,6 +118,7 @@ import com.catchat.app.ui.common.copyUriToTempImageFile
 import com.catchat.app.ui.common.filterSlashCommands
 import com.catchat.app.ui.common.formatBotStatusLabel
 import com.catchat.app.ui.common.formatChatTime
+import com.catchat.app.ui.common.formatObservableEventSummary
 import com.catchat.app.ui.common.filterActiveObservableEvents
 import com.catchat.app.ui.common.isOwnMessage
 import com.catchat.app.ui.common.isReadOnlyWorldMembersMode
@@ -341,6 +342,7 @@ fun ChatRoomScreen(
     }
     var selectedMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var showWorldMembersDialog by remember(conversationId) { mutableStateOf(false) }
+    var showWorldObservableDialog by remember(conversationId) { mutableStateOf(false) }
     var archiveHandled by remember(conversationId) { mutableStateOf(false) }
     var closingRemainingSeconds by remember(conversationId) {
         mutableStateOf(0)
@@ -524,6 +526,7 @@ fun ChatRoomScreen(
             ) {
                 archiveHandled = true
                 showWorldMembersDialog = false
+                showWorldObservableDialog = false
                 showToast(
                     context,
                     context.getString(
@@ -1091,6 +1094,7 @@ fun ChatRoomScreen(
                     remainingSeconds = closingRemainingSeconds,
                     onLeaveNow = {
                         showWorldMembersDialog = false
+                        showWorldObservableDialog = false
                         onBack()
                     }
                 )
@@ -1098,7 +1102,12 @@ fun ChatRoomScreen(
             if (isWorldChat && observableEvents.isNotEmpty()) {
                 WorldObservableEventsStrip(
                     events = observableEvents,
-                    onClick = { showWorldMembersDialog = true }
+                    resolveActorName = { event ->
+                        event.actorName.takeIf { it.isNotBlank() }
+                            ?: botMap[event.actorId]?.displayName?.takeIf { it.isNotBlank() }
+                            ?: userMap[event.actorId]?.displayName?.takeIf { it.isNotBlank() }
+                    },
+                    onClick = { showWorldObservableDialog = true }
                 )
             }
             if (receiptEntries.isNotEmpty()) {
@@ -1335,6 +1344,73 @@ fun ChatRoomScreen(
         )
     }
 
+    if (showWorldObservableDialog) {
+        AlertDialog(
+            onDismissRequest = { showWorldObservableDialog = false },
+            title = { Text(stringResource(R.string.world_observable_title)) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (observableEvents.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.world_observable_empty),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        observableEvents.forEach { event ->
+                            val liveBotProfile = botMap[event.actorId]
+                            val liveUserProfile = userMap[event.actorId]
+                            val actorName = event.actorName
+                                .takeIf { it.isNotBlank() }
+                                ?: liveBotProfile?.displayName?.takeIf { it.isNotBlank() }
+                                ?: liveUserProfile?.displayName?.takeIf { it.isNotBlank() }
+                                ?: context.getString(R.string.chat_members)
+                            val actorAvatar = liveBotProfile?.avatarUrl
+                                ?: liveUserProfile?.avatarUrl
+                            Row(
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                UserAvatar(
+                                    url = actorAvatar,
+                                    displayName = actorName,
+                                    size = 34.dp
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = actorName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = event.description.trim(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showWorldObservableDialog = false }) {
+                    Text(stringResource(R.string.common_close))
+                }
+            }
+        )
+    }
+
     if (showTargetBotPicker) {
         val botMembers = members.filter { it.type == "bot" }
         AlertDialog(
@@ -1509,14 +1585,19 @@ private fun WorldChatClosingBanner(
 @Composable
 private fun WorldObservableEventsStrip(
     events: List<WorldObservableEvent>,
+    resolveActorName: (WorldObservableEvent) -> String? = { it.actorName },
     onClick: () -> Unit
 ) {
-    val context = LocalContext.current
-    val descriptions = events
-        .map { it.description.trim() }
+    val summaries = events
+        .map { event ->
+            formatObservableEventSummary(
+                event = event,
+                fallbackActorName = resolveActorName(event)
+            )
+        }
         .filter { it.isNotEmpty() }
         .take(2)
-    if (descriptions.isEmpty()) return
+    if (summaries.isEmpty()) return
     val prefix = stringResource(R.string.world_chat_observable_prefix)
     Surface(
         modifier = Modifier
@@ -1541,7 +1622,7 @@ private fun WorldObservableEventsStrip(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                text = descriptions.joinToString(" · "),
+                text = summaries.joinToString(" · "),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
