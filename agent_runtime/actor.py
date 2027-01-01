@@ -2233,6 +2233,7 @@ class BotActor:
         group_members: Any = None,
         members_hint: str | None = None,
         world_state_enabled: bool = False,
+        conversation_kind: str | None = None,
         **kwargs: Any,
     ) -> str:
         bots_since = social_context.get("bots_since_last_user", 0)
@@ -2458,12 +2459,13 @@ class BotActor:
                     "调用 stay_silent(reason) 不打扰。这是偶遇机会，不是对方"
                     "发来的私聊消息；不要假装对方先开口，也不要发到无关群聊。"
                 )
-        conversation_kind = str(
-            latest_meta.get("conversation_kind")
+        resolved_conversation_kind = str(
+            conversation_kind
+            or latest_meta.get("conversation_kind")
             or latest_meta.get("conversationKind")
             or ""
         ).strip().lower()
-        if conversation_kind == "world":
+        if resolved_conversation_kind == "world":
             rendered += (
                 "\n[现场临时群] 当前会话是由面对面同处自动拉起的现场"
                 "临时群，只用于眼前现场的自然交流，不要当作普通群聊。"
@@ -2658,6 +2660,8 @@ class BotActor:
             if special_metas:
                 directive_kwargs["special_metas"] = special_metas
             directive_kwargs["world_state_enabled"] = self.world_state_enabled
+            if ctx.conversation_kind:
+                directive_kwargs["conversation_kind"] = ctx.conversation_kind
             if is_group_channel(ctx.channel_type) or str(ctx.channel_type).lower() in {"onebot", "group"}:
                 directive_kwargs["group_members"] = (
                     await self._resolve_group_member_names(

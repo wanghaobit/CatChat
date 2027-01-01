@@ -2716,3 +2716,34 @@ async def test_step_a2_actor_encounter_greet_default_no_and_private_reply(
         await actor.stop()
     finally:
         store.close()
+
+
+def test_render_turn_directive_honors_ctx_conversation_kind_for_world_chat() -> None:
+    # Even when latest_meta has no conversation_kind (e.g. reminder/system event
+    # in a world chat), passing ctx.conversation_kind="world" must render the
+    # world-chat directive rather than mislabeling it as an ordinary group.
+    world_directive = BotActor._render_turn_directive(
+        channel_type="catchat_group",
+        channel_label="群聊「📍 301实验室」",
+        trigger="reminder_due",
+        mandatory_reply=True,
+        social_context={},
+        latest_meta={},
+        world_state_enabled=True,
+        conversation_kind="world",
+    )
+    assert "[现场临时群]" in world_directive
+    assert "[普通群聊]" not in world_directive
+
+    normal_directive = BotActor._render_turn_directive(
+        channel_type="catchat_group",
+        channel_label="群聊「日常摸鱼群」",
+        trigger="message",
+        mandatory_reply=False,
+        social_context={},
+        latest_meta={},
+        world_state_enabled=True,
+        conversation_kind="normal",
+    )
+    assert "[普通群聊]" in normal_directive
+    assert "[现场临时群]" not in normal_directive

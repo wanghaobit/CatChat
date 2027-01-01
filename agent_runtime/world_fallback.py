@@ -813,10 +813,8 @@ class WorldFallbackExtractor:
             if ctx is not None
             else ""
         )
-        if not is_group_channel(channel_type):
-            return False
         # A group that is not explicitly a world chat is an ordinary group.
-        return True
+        return is_group_channel(channel_type)
 
     @staticmethod
     def _member_identity_values(member: Any) -> tuple[str, str]:
