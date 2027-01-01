@@ -1261,6 +1261,35 @@ async def delete_message(
     return {"messageId": msg_id, "deletedAt": deleted_at}
 
 
+@router.get("/api/messages/deletions")
+async def list_message_deletions(
+    since_ts: int = Query(default=0, ge=0, alias="sinceTs"),
+    since_id: str = Query(default="", alias="sinceId"),
+    conversation_id: str | None = Query(default=None, alias="conversationId"),
+    limit: int = Query(default=200, ge=1, le=500),
+    user: dict[str, Any] = Depends(get_current_user),
+    db: ChatDatabase = Depends(get_db),
+) -> dict[str, Any]:
+    conv_filter: str | None = None
+    if conversation_id is not None and str(conversation_id).strip():
+        conv_filter = str(conversation_id).strip()
+        _get_conversation_or_404(db, conv_filter)
+        _require_member(db, conv_filter, user["id"])
+    deletions, has_more = db.list_deleted_messages_since(
+        viewer_type="user",
+        viewer_id=str(user["id"]),
+        since_ts=since_ts,
+        since_id=since_id,
+        conversation_id=conv_filter,
+        limit=limit,
+    )
+    return {
+        "serverNow": db.now_ms(),
+        "deletions": deletions,
+        "hasMore": has_more,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3.4 Uploads and media
 # ---------------------------------------------------------------------------

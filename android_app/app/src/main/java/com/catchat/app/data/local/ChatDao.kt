@@ -18,6 +18,14 @@ const val MIN_MESSAGE_CURSOR_SQL =
         "AND sendStatus = 'SENT' AND serverId IS NOT NULL " +
         "ORDER BY createdAt ASC, serverId ASC LIMIT 1"
 
+const val MARK_FAILED_MESSAGE_SQL =
+    "UPDATE messages SET sendStatus = 'FAILED' WHERE id = :localId " +
+        "AND sendStatus = 'SENDING' AND serverId IS NULL"
+
+const val RECOVER_STUCK_SENDING_MESSAGES_SQL =
+    "UPDATE messages SET sendStatus = 'FAILED' " +
+        "WHERE sendStatus = 'SENDING' AND serverId IS NULL"
+
 @Dao
 interface ChatDao {
     // ------------------------------------------------------------------
@@ -120,8 +128,11 @@ interface ChatDao {
     @Query("UPDATE messages SET sendStatus = :status WHERE id = :localId")
     suspend fun updateSendStatus(localId: String, status: String)
 
-    @Query("UPDATE messages SET sendStatus = 'FAILED' WHERE id = :localId")
+    @Query(MARK_FAILED_MESSAGE_SQL)
     suspend fun markFailed(localId: String)
+
+    @Query(RECOVER_STUCK_SENDING_MESSAGES_SQL)
+    suspend fun recoverStuckSendingMessages(): Int
 
     @Query("UPDATE messages SET hiddenLocally = 1 WHERE id = :id")
     suspend fun markHiddenLocally(id: String)

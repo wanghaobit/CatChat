@@ -4,6 +4,7 @@ import com.catchat.app.data.local.FeedDao
 import com.catchat.app.data.local.FeedPostEntity
 import com.catchat.app.data.local.FeedReplyEntity
 import com.catchat.app.data.remote.ApiClient
+import com.catchat.app.data.remote.ApiException
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.CreateFeedPostRequest
 import com.catchat.app.data.remote.CreateFeedReplyRequest
@@ -239,10 +240,41 @@ class FeedRepository(
                 authorType = authorType,
                 authorId = authorId
             )
-            feedDao.upsertPosts(response.posts.map { postToEntity(it) })
+            val entities = response.posts.map { postToEntity(it) }
+            feedDao.upsertPosts(entities)
+            val unfilteredFirstPage =
+                before == null &&
+                    beforeId == null &&
+                    tag.isNullOrBlank() &&
+                    query.isNullOrBlank() &&
+                    authorType == null &&
+                    authorId == null
+            if (unfilteredFirstPage) {
+                reconcileFirstPageFeed(response.posts, response.hasMore)
+            }
             response.hasMore
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private suspend fun reconcileFirstPageFeed(
+        posts: List<FeedPost>,
+        hasMore: Boolean
+    ) {
+        if (posts.isEmpty() && hasMore) return
+        val keepIds = posts.map { it.id }.toSet()
+        val oldestCreatedAt = posts.minOfOrNull { it.createdAt }
+        val localPosts = feedDao.getAllPosts()
+        val stale = localPosts.filter { local ->
+            if (local.id in keepIds) return@filter false
+            if (!hasMore) return@filter true
+            val windowFloor = oldestCreatedAt ?: return@filter false
+            local.createdAt >= windowFloor
+        }
+        for (post in stale) {
+            feedDao.deleteRepliesForPost(post.id)
+            feedDao.deletePost(post.id)
         }
     }
 
@@ -258,9 +290,25 @@ class FeedRepository(
             } else {
                 rawEntity
             }
+            if (replyEntities.size < 500) {
+                if (replyEntities.isEmpty()) {
+                    feedDao.deleteRepliesForPost(postId)
+                } else {
+                    feedDao.deleteRepliesNotIn(
+                        postId,
+                        replyEntities.map { it.id }
+                    )
+                }
+            }
             feedDao.upsertPost(entity)
             feedDao.upsertReplies(replyEntities)
             entity
+        } catch (error: ApiException) {
+            if (error.statusCode == 404) {
+                feedDao.deleteRepliesForPost(postId)
+                feedDao.deletePost(postId)
+            }
+            null
         } catch (_: Exception) {
             null
         }

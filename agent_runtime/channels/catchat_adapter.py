@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import mimetypes
+import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -208,6 +209,7 @@ class CatChatAdapter(ChannelAdapter):
         self._conversation_types: dict[str, str] = {}
         self._conversation_labels: dict[str, str] = {}
         self._conversation_members: dict[str, list[dict[str, Any]]] = {}
+        self._memory_kv: dict[str, str] = {}
         self.status_emoji = str(
             getattr(bot_config, "status_emoji", "") or ""
         )
@@ -451,6 +453,15 @@ class CatChatAdapter(ChannelAdapter):
                     if isinstance(bot, Mapping) and bot.get("id"):
                         self.server_bot_id = str(bot["id"])
                     delay = 0.5
+                    try:
+                        await self.sync_missed_messages_and_deletions()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - sync is best effort
+                        self._audit(
+                            "error",
+                            {"kind": "catchat_sync", "error": str(exc)},
+                        )
                     self._connected.set()
                     ping_task = asyncio.create_task(self._ping_loop(ws))
                     while not self._stop_flag:
@@ -727,6 +738,390 @@ class CatChatAdapter(ChannelAdapter):
                 emoji_value, text_value, updated_value
             )
 
+    # ------------------------------------------------------------------
+    # Persistent catchup cursors / offline sync (#02/#03)
+    # ------------------------------------------------------------------
+    _INBOUND_CURSOR_KEY = "catchat_inbound_cursor"
+    _DELETION_CURSOR_KEY = "catchat_deletion_cursor"
+
+    @staticmethod
+    def _cursor_timestamp(value: Any) -> int | None:
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
+
+    def _kv_get(self, key: str) -> str | None:
+        store = (
+            getattr(self.actor, "store", None)
+            if self.actor is not None
+            else None
+        )
+        if store is not None:
+            getter = getattr(store, "get_kv", None)
+            if callable(getter):
+                try:
+                    value = getter(key)
+                    return None if value is None else str(value)
+                except Exception as exc:  # noqa: BLE001
+                    self._audit(
+                        "error",
+                        {"kind": "runtime_kv_get", "key": key, "error": str(exc)},
+                    )
+            getter = getattr(store, "get_state", None)
+            if callable(getter):
+                try:
+                    value = getter(key)
+                    return None if value is None else str(value)
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        return self._memory_kv.get(key)
+
+    def _kv_set(self, key: str, value: Any) -> None:
+        stored = value if isinstance(value, str) else str(value)
+        store = (
+            getattr(self.actor, "store", None)
+            if self.actor is not None
+            else None
+        )
+        if store is not None:
+            setter = getattr(store, "set_kv", None)
+            if callable(setter):
+                try:
+                    setter(key, stored)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._audit(
+                        "error",
+                        {"kind": "runtime_kv_set", "key": key, "error": str(exc)},
+                    )
+            setter = getattr(store, "set_state", None)
+            if callable(setter):
+                try:
+                    setter(key, stored)
+                    return
+                except Exception:  # noqa: BLE001, S110
+                    pass
+        self._memory_kv[str(key)] = stored
+
+    def _read_cursor(self, key: str) -> dict[str, Any] | None:
+        raw = self._kv_get(key)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, Mapping):
+            return None
+        ts = self._cursor_timestamp(parsed.get("ts"))
+        if ts is None:
+            return None
+        return {"ts": ts, "id": str(parsed.get("id") or "")}
+
+    def _write_cursor(self, key: str, ts: Any, cursor_id: Any) -> bool:
+        parsed_ts = self._cursor_timestamp(ts)
+        if parsed_ts is None:
+            return False
+        parsed_id = str(cursor_id or "")
+        existing = self._read_cursor(key)
+        if existing is not None:
+            if parsed_ts < int(existing["ts"]):
+                return False
+            if (
+                parsed_ts == int(existing["ts"])
+                and parsed_id <= str(existing["id"])
+            ):
+                return False
+        payload = json.dumps(
+            {"ts": parsed_ts, "id": parsed_id}, ensure_ascii=False
+        )
+        self._kv_set(key, payload)
+        return True
+
+    def _advance_inbound_cursor_from_message(
+        self, message: Mapping[str, Any]
+    ) -> None:
+        message_id = str(message.get("id") or "").strip()
+        ts = self._cursor_timestamp(
+            message.get("createdAt", message.get("created_at"))
+        )
+        if not message_id or ts is None:
+            return
+        self._write_cursor(self._INBOUND_CURSOR_KEY, ts, message_id)
+
+    def _advance_deletion_cursor_from_frame(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        message_id = str(
+            frame.get("messageId") or frame.get("message_id") or ""
+        ).strip()
+        ts = self._cursor_timestamp(
+            frame.get("deletedAt", frame.get("deleted_at"))
+        )
+        if not message_id or ts is None:
+            return
+        self._write_cursor(self._DELETION_CURSOR_KEY, ts, message_id)
+
+    async def _fetch_sync_server_now(self, path: str) -> int | None:
+        try:
+            payload = await self._request(
+                "GET", path, params={"sinceTs": 0}, retries=0
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - old gateway / network degrade
+            self._audit(
+                "error",
+                {
+                    "kind": "catchat_sync_baseline",
+                    "endpoint": path,
+                    "status": getattr(exc, "status_code", None),
+                    "error": str(exc),
+                },
+            )
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        return self._cursor_timestamp(
+            payload.get("serverNow", payload.get("server_now"))
+        )
+
+    async def _sync_inbound_catchup(self) -> int:
+        cursor = self._read_cursor(self._INBOUND_CURSOR_KEY)
+        if cursor is None:
+            server_now = await self._fetch_sync_server_now(
+                "/internal/messages/catchup"
+            )
+            if server_now is None:
+                server_now = int(time.time() * 1000)
+            self._write_cursor(
+                self._INBOUND_CURSOR_KEY, server_now, ""
+            )
+            return 0
+        delivered = 0
+        for _page in range(5):
+            try:
+                payload = await self._request(
+                    "GET",
+                    "/internal/messages/catchup",
+                    params={
+                        "sinceTs": int(cursor["ts"]),
+                        "sinceId": str(cursor["id"]),
+                        "limit": 50,
+                    },
+                    retries=0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - old gateway / network degrade
+                self._audit(
+                    "error",
+                    {
+                        "kind": "message_catchup",
+                        "status": getattr(exc, "status_code", None),
+                        "error": str(exc),
+                    },
+                )
+                break
+            items = (
+                payload.get("messages")
+                if isinstance(payload, Mapping)
+                else None
+            )
+            if not isinstance(items, list) or not items:
+                break
+            advanced = False
+            stop = False
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                message = item.get("message")
+                if not isinstance(message, Mapping):
+                    continue
+                try:
+                    await self._handle_message_inbound(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._audit(
+                        "error",
+                        {
+                            "kind": "message_catchup_item",
+                            "message_id": str(message.get("id") or ""),
+                            "error": str(exc),
+                        },
+                    )
+                    stop = True
+                    break
+                delivered += 1
+                before = self._read_cursor(self._INBOUND_CURSOR_KEY)
+                self._advance_inbound_cursor_from_message(message)
+                after = self._read_cursor(self._INBOUND_CURSOR_KEY)
+                if after is not None and after != before:
+                    advanced = True
+            updated_cursor = self._read_cursor(self._INBOUND_CURSOR_KEY)
+            if updated_cursor is not None:
+                cursor = updated_cursor
+            if stop:
+                break
+            if not bool(
+                payload.get("hasMore")
+                if isinstance(payload, Mapping)
+                else False
+            ):
+                break
+            if not advanced:
+                break
+        return delivered
+
+    async def _sync_deletion_catchup(self) -> int:
+        cursor = self._read_cursor(self._DELETION_CURSOR_KEY)
+        if cursor is None:
+            server_now = await self._fetch_sync_server_now(
+                "/internal/messages/deletions"
+            )
+            if server_now is None:
+                server_now = int(time.time() * 1000)
+            self._write_cursor(
+                self._DELETION_CURSOR_KEY, server_now, ""
+            )
+            return 0
+        delivered = 0
+        for _page in range(5):
+            try:
+                payload = await self._request(
+                    "GET",
+                    "/internal/messages/deletions",
+                    params={
+                        "sinceTs": int(cursor["ts"]),
+                        "sinceId": str(cursor["id"]),
+                    },
+                    retries=0,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - old gateway / network degrade
+                self._audit(
+                    "error",
+                    {
+                        "kind": "deletion_catchup",
+                        "status": getattr(exc, "status_code", None),
+                        "error": str(exc),
+                    },
+                )
+                break
+            items = (
+                payload.get("deletions")
+                if isinstance(payload, Mapping)
+                else None
+            )
+            if not isinstance(items, list) or not items:
+                break
+            advanced = False
+            stop = False
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                conv_id = str(
+                    item.get("conversationId")
+                    or item.get("conversation_id")
+                    or ""
+                ).strip()
+                message_id = str(
+                    item.get("messageId")
+                    or item.get("message_id")
+                    or ""
+                ).strip()
+                if not conv_id or not message_id:
+                    continue
+                deleted_at = self._cursor_timestamp(
+                    item.get("deletedAt", item.get("deleted_at"))
+                )
+                frame = {
+                    "type": "message.deleted",
+                    "conversationId": conv_id,
+                    "messageId": message_id,
+                    "deletedAt": deleted_at or 0,
+                    "deletedByType": item.get("deletedByType")
+                    or item.get("deleted_by_type"),
+                    "deletedById": item.get("deletedById")
+                    or item.get("deleted_by_id"),
+                }
+                try:
+                    await self._handle_message_deleted(frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._audit(
+                        "error",
+                        {
+                            "kind": "deletion_catchup_item",
+                            "message_id": message_id,
+                            "error": str(exc),
+                        },
+                    )
+                    stop = True
+                    break
+                delivered += 1
+                before = self._read_cursor(self._DELETION_CURSOR_KEY)
+                if deleted_at is not None:
+                    self._write_cursor(
+                        self._DELETION_CURSOR_KEY,
+                        deleted_at,
+                        message_id,
+                    )
+                after = self._read_cursor(self._DELETION_CURSOR_KEY)
+                if after is not None and after != before:
+                    advanced = True
+            updated_cursor = self._read_cursor(self._DELETION_CURSOR_KEY)
+            if updated_cursor is not None:
+                cursor = updated_cursor
+            if stop:
+                break
+            if not bool(
+                payload.get("hasMore")
+                if isinstance(payload, Mapping)
+                else False
+            ):
+                break
+            if not advanced:
+                break
+        return delivered
+
+    async def sync_missed_messages_and_deletions(
+        self,
+    ) -> dict[str, int]:
+        """Best-effort reconnect catchup for missed messages and deletions."""
+
+        message_count = 0
+        deletion_count = 0
+        try:
+            message_count = await self._sync_inbound_catchup()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never break caller loop
+            self._audit(
+                "error",
+                {"kind": "catchat_sync", "error": str(exc)},
+            )
+        try:
+            deletion_count = await self._sync_deletion_catchup()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never break caller loop
+            self._audit(
+                "error",
+                {"kind": "catchat_sync", "error": str(exc)},
+            )
+        return {
+            "messages": int(message_count),
+            "deletions": int(deletion_count),
+        }
+
     async def _emit(self, envelope: InboundEnvelope) -> None:
         sink = None
         if self.actor is not None and hasattr(self.actor, "ingest_event"):
@@ -875,7 +1270,26 @@ class CatChatAdapter(ChannelAdapter):
             if isinstance(attachment, Mapping)
             else []
         )
+        raw_mentioned = message.get(
+            "mentionedBotIds", message.get("mentioned_bot_ids", [])
+        )
+        mentioned_ids = (
+            [str(item) for item in raw_mentioned]
+            if isinstance(raw_mentioned, (list, tuple, set))
+            else []
+        )
         was_mentioned = bool(group_context.get("wasMentioned"))
+        if not was_mentioned:
+            own_ids = {
+                str(value)
+                for value in (
+                    self.server_bot_id,
+                    getattr(self.bot_config, "id", None),
+                )
+                if value
+            }
+            if own_ids.intersection(mentioned_ids):
+                was_mentioned = True
         meta: dict[str, Any] = {
             "conversation_id": conv_id,
             "conversation_type": conv_type_raw,
@@ -884,7 +1298,7 @@ class CatChatAdapter(ChannelAdapter):
             "bots_since_last_user": group_context.get("botsSinceLastUser", 0),
             "in_flight_speakers": group_context.get("inFlightSpeakers", []),
             "wasMentioned": was_mentioned,
-            "mentioned_bot_ids": message.get("mentionedBotIds", []),
+            "mentioned_bot_ids": mentioned_ids,
             "reply_to_id": message.get("replyToId"),
             "message_type": message.get("type", "text"),
         }
@@ -912,6 +1326,7 @@ class CatChatAdapter(ChannelAdapter):
             meta=meta,
         )
         await self._emit(envelope)
+        self._advance_inbound_cursor_from_message(message)
 
     async def _handle_message_deleted(self, frame: Mapping[str, Any]) -> None:
         conv_id = str(frame.get("conversationId") or frame.get("conversation_id") or "")
@@ -939,6 +1354,7 @@ class CatChatAdapter(ChannelAdapter):
             },
         )
         await self._emit(envelope)
+        self._advance_deletion_cursor_from_frame(frame)
 
     async def _handle_feed_post_created(self, frame: Mapping[str, Any]) -> None:
         post = frame.get("post")

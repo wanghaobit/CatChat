@@ -85,9 +85,19 @@ private class V23FakeSessionStore : SessionStore {
         accessToken = null
         currentUserJson = null
         storedUser = null
+        deletionCursorTs = 0L
+        deletionCursorId = ""
     }
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
+
+    override var deletionCursorTs: Long = 0L
+    override var deletionCursorId: String = ""
+
+    override fun clearDeletionCursor() {
+        deletionCursorTs = 0L
+        deletionCursorId = ""
+    }
 }
 
 private class InMemoryChatDao : ChatDao {
@@ -305,7 +315,25 @@ private class InMemoryChatDao : ChatDao {
     }
 
     override suspend fun markFailed(localId: String) {
-        updateSendStatus(localId, "FAILED")
+        messages[localId]?.let {
+            if (it.sendStatus == "SENDING" && it.serverId == null) {
+                messages[localId] = it.copy(sendStatus = "FAILED")
+                emitMessages()
+            }
+        }
+    }
+
+    override suspend fun recoverStuckSendingMessages(): Int {
+        var changed = 0
+        messages.entries.forEach { entry ->
+            val value = entry.value
+            if (value.sendStatus == "SENDING" && value.serverId == null) {
+                entry.setValue(value.copy(sendStatus = "FAILED"))
+                changed += 1
+            }
+        }
+        if (changed > 0) emitMessages()
+        return changed
     }
 
     override suspend fun markHiddenLocally(id: String) {
@@ -1135,6 +1163,9 @@ class V23UiAndSyncTest {
                 """.trimIndent()
             )
             enqueueJson(
+                """{"serverNow": 1500, "deletions": [], "hasMore": false}"""
+            )
+            enqueueJson(
                 """{"messages":[${messageJson("m-bg", 2000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
             )
             repo.syncOnReconnect()
@@ -1144,12 +1175,17 @@ class V23UiAndSyncTest {
             assertEquals(0, conversation?.unreadCount)
             assertNotNull(dao.findByServerId("m-bg"))
             val firstRequest = server.takeRequest()
-            val secondRequest = server.takeRequest()
+            val deletionRequest = server.takeRequest()
+            val messageRequest = server.takeRequest()
             assertTrue(
                 firstRequest.path.orEmpty().startsWith("/api/conversations")
             )
             assertTrue(
-                secondRequest.path.orEmpty()
+                deletionRequest.path.orEmpty()
+                    .startsWith("/api/messages/deletions")
+            )
+            assertTrue(
+                messageRequest.path.orEmpty()
                     .startsWith("/api/conversations/c-bg/messages")
             )
             // With an existing cursor, a newly fetched message increments unread.
@@ -1181,11 +1217,15 @@ class V23UiAndSyncTest {
                 """.trimIndent()
             )
             enqueueJson(
+                """{"serverNow": 3500, "deletions": [], "hasMore": false}"""
+            )
+            enqueueJson(
                 """{"messages":[${messageJson("m-bg-2", 3000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
             )
             repo.syncOnReconnect()
             assertEquals(1, dao.getConversation("c-bg")?.unreadCount)
             assertNotNull(dao.findByServerId("m-bg-2"))
+            assertNotNull(server.takeRequest())
             assertNotNull(server.takeRequest())
             assertNotNull(server.takeRequest())
         }
@@ -1436,14 +1476,21 @@ class V23UiAndSyncTest {
             }
             """.trimIndent()
         )
+        enqueueJson(
+            """{"serverNow": 5500, "deletions": [], "hasMore": false}"""
+        )
         enqueueJson("""{"bots":[]}""")
         enqueueJson("""{"users":[]}""")
 
         repo.syncAll()
 
-        // Only /api/conversations, /api/bots, /api/users — ZERO /messages fetches!
-        assertEquals(3, server.requestCount)
+        // Conversations + deletion sync + bots/users — ZERO /messages fetches!
+        assertEquals(4, server.requestCount)
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/conversations"))
+        assertTrue(
+            server.takeRequest().path.orEmpty()
+                .startsWith("/api/messages/deletions")
+        )
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/bots"))
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/users"))
     }

@@ -433,16 +433,19 @@ class ReminderScheduler:
     # Scheduling loop
     # ------------------------------------------------------------------
     async def _inject_due(self, reminder: dict[str, Any]) -> None:
+        due_at = int(reminder.get("next_run_at") or 0)
         envelope = InboundEnvelope(
             channel=str(reminder["channel"]),
             channel_id=str(reminder["channel_id"]),
             event_type="reminder.due",
+            external_msg_id=f"reminder:{reminder['id']}:{due_at}",
             is_direct_addressed=True,
             sender_name="系统提醒",
             text=f"[定时提醒到期] {reminder['content']}",
             meta={
                 "reminder_id": reminder["id"],
                 "schedule_type": reminder["schedule_type"],
+                "next_run_at": due_at,
             },
         )
         sink = getattr(self.actor, "ingest_event", None)
@@ -462,7 +465,10 @@ class ReminderScheduler:
                 continue
             schedule_type = str(reminder.get("schedule_type") or "once")
             spec = str(reminder.get("schedule_spec") or "")
-            next_run_at = int(reminder.get("next_run_at") or current_ms)
+            original_next_run_at = int(
+                reminder.get("next_run_at") or current_ms
+            )
+            fire_next_run_at = original_next_run_at
             if schedule_type == "once":
                 status = "fired"
             elif schedule_type == "interval":
@@ -471,9 +477,11 @@ class ReminderScheduler:
                 except (TypeError, ValueError):
                     minutes = 1
                 interval_ms = minutes * 60_000
-                if next_run_at <= current_ms:
-                    steps = ((current_ms - next_run_at) // interval_ms) + 1
-                    next_run_at += steps * interval_ms
+                if fire_next_run_at <= current_ms:
+                    steps = (
+                        (current_ms - fire_next_run_at) // interval_ms
+                    ) + 1
+                    fire_next_run_at += steps * interval_ms
                 status = "active"
             elif schedule_type == "cron":
                 tz = str(reminder.get("timezone") or "")
@@ -481,28 +489,48 @@ class ReminderScheduler:
                     current_ms / 1000.0, tz=resolve_timezone(tz)
                 )
                 try:
-                    next_run_at = next_cron_run_ms(spec, now_dt)
+                    fire_next_run_at = next_cron_run_ms(spec, now_dt)
                 except ValueError:
                     status = "fired"
                 else:
                     status = "active"
             else:
                 status = "fired"
+            reminder_payload = dict(reminder)
+            reminder_payload["next_run_at"] = original_next_run_at
+            try:
+                await self._inject_due(reminder_payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._audit(
+                    "reminder_op",
+                    {
+                        "operation": "inject_error",
+                        "reminder_id": reminder["id"],
+                        "schedule_type": schedule_type,
+                        "next_run_at": original_next_run_at,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    },
+                    channel=str(reminder.get("channel") or ""),
+                    channel_id=str(reminder.get("channel_id") or ""),
+                )
+                continue
             updated = self.store.update_reminder_after_fire(
                 reminder["id"],
                 status=status,
-                next_run_at=next_run_at,
+                next_run_at=fire_next_run_at,
                 last_fired_at=current_ms,
             )
             if updated is None:
                 continue
-            await self._inject_due(dict(updated))
             self._audit(
                 "reminder_fired",
                 {
                     "reminder_id": reminder["id"],
                     "schedule_type": schedule_type,
-                    "next_run_at": next_run_at,
+                    "next_run_at": fire_next_run_at,
                     "status": status,
                 },
                 channel=str(reminder.get("channel") or ""),

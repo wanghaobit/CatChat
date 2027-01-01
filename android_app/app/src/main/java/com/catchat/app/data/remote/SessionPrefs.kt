@@ -100,6 +100,16 @@ interface SessionStore {
         set(_) {}
 
     fun clearLastLoginAvatarCache() {}
+
+    var deletionCursorTs: Long
+        get() = 0L
+        set(_) {}
+
+    var deletionCursorId: String
+        get() = ""
+        set(_) {}
+
+    fun clearDeletionCursor() {}
 }
 
 class SessionPrefs(context: Context) : SessionStore {
@@ -206,11 +216,15 @@ class SessionPrefs(context: Context) : SessionStore {
     }
 
     override fun saveLogin(serverUrl: String, accessToken: String, user: UserProfile) {
+        val previousScope = deletionCursorScopeKey()
         this.serverUrl = serverUrl
         this.accessToken = accessToken
         this.lastSyncedServerUrl = ServerUrls.normalize(serverUrl)
         this.lastSyncedUserId = user.id
         saveUser(user)
+        if (previousScope != deletionCursorScopeKey()) {
+            clearDeletionCursor()
+        }
     }
 
     override fun clearToken() {
@@ -218,8 +232,48 @@ class SessionPrefs(context: Context) : SessionStore {
             .remove(KEY_ACCESS_TOKEN)
             .remove(KEY_CURRENT_USER)
             .apply()
+        clearDeletionCursor()
         currentUserJson = null
         _currentUserFlow.value = null
+    }
+
+    private fun deletionCursorScopeKey(): String? {
+        val userId = currentUser()?.id?.takeIf { it.isNotBlank() } ?: return null
+        val normalizedServer = ServerUrls.normalize(serverUrl)
+        return "$normalizedServer|$userId"
+    }
+
+    private fun deletionCursorKey(field: String): String? =
+        deletionCursorScopeKey()?.let {
+            "${KEY_DELETION_CURSOR_PREFIX}${it}_$field"
+        }
+
+    override var deletionCursorTs: Long
+        get() = deletionCursorKey("ts")?.let {
+            prefs.getLong(it, 0L)
+        } ?: 0L
+        set(value) {
+            val key = deletionCursorKey("ts") ?: return
+            prefs.edit().putLong(key, value.coerceAtLeast(0L)).apply()
+        }
+
+    override var deletionCursorId: String
+        get() = deletionCursorKey("id")?.let {
+            prefs.getString(it, "").orEmpty()
+        } ?: ""
+        set(value) {
+            val key = deletionCursorKey("id") ?: return
+            prefs.edit().putString(key, value).apply()
+        }
+
+    override fun clearDeletionCursor() {
+        val keys = prefs.all.keys.filter {
+            it.startsWith(KEY_DELETION_CURSOR_PREFIX)
+        }
+        if (keys.isEmpty()) return
+        val editor = prefs.edit()
+        keys.forEach { editor.remove(it) }
+        editor.apply()
     }
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
@@ -320,6 +374,7 @@ class SessionPrefs(context: Context) : SessionStore {
         const val KEY_LAST_LOGIN_AVATAR_URL = "last_login_avatar_url"
         const val KEY_LAST_SYNCED_SERVER_URL = "last_synced_server_url"
         const val KEY_LAST_SYNCED_USER_ID = "last_synced_user_id"
+        private const val KEY_DELETION_CURSOR_PREFIX = "deletion_cursor_"
         const val LAST_LOGIN_AVATAR_FILENAME = "last_login_avatar.img"
 
         fun shouldMigrateLegacySession(

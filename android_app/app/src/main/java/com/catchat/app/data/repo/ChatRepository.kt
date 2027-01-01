@@ -7,6 +7,7 @@ import com.catchat.app.data.local.MessageCursor
 import com.catchat.app.data.local.MessageEntity
 import com.catchat.app.data.local.UserEntity
 import com.catchat.app.data.remote.ApiClient
+import com.catchat.app.data.remote.ApiException
 import com.catchat.app.data.remote.AppJson
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.data.remote.BotProfile
@@ -18,6 +19,7 @@ import com.catchat.app.data.remote.ConversationSettings
 import com.catchat.app.data.remote.CreateConversationRequest
 import com.catchat.app.data.remote.Message
 import com.catchat.app.data.remote.SendMessageRequest
+import com.catchat.app.data.remote.ServerUrls
 import com.catchat.app.data.remote.SessionStore
 import com.catchat.app.data.remote.SlashCommandDescriptor
 import com.catchat.app.data.remote.UserProfile
@@ -110,6 +112,20 @@ class ChatRepository(
     private val exhaustedOlderConversations = mutableSetOf<String>()
     private val knownEmptyConversationUpdatedAt = mutableMapOf<String, Long>()
     private var started = false
+    private var deletionCursorScopeKey: String? = null
+    private var deletionCursorTsCache: Long = 0L
+    private var deletionCursorIdCache: String = ""
+    private var stuckSendingRecoveryDone = false
+
+    init {
+        scope.launch { recoverStuckOutboxIfNeeded() }
+    }
+
+    private suspend fun recoverStuckOutboxIfNeeded() {
+        if (stuckSendingRecoveryDone || !prefs.isLoggedIn()) return
+        stuckSendingRecoveryDone = true
+        runCatching { chatDao.recoverStuckSendingMessages() }
+    }
 
     private fun fetchLock(conversationId: String): Mutex =
         synchronized(fetchNewMessagesLocks) {
@@ -142,6 +158,7 @@ class ChatRepository(
     fun start() {
         if (started) return
         started = true
+        scope.launch { recoverStuckOutboxIfNeeded() }
         scope.launch {
             realtimeClient.events.collect { event -> handleRealtimeEvent(event) }
         }
@@ -182,6 +199,29 @@ class ChatRepository(
             knownEmptyConversationUpdatedAt.clear()
         }
         _typingActors.value = emptyMap()
+        deletionCursorScopeKey = null
+        deletionCursorTsCache = 0L
+        deletionCursorIdCache = ""
+        runCatching { prefs.deletionCursorTs = 0L }
+        runCatching { prefs.deletionCursorId = "" }
+        runCatching { prefs.clearDeletionCursor() }
+    }
+
+    private fun purgeLocalConversationState(conversationId: String) {
+        val id = conversationId.trim()
+        if (id.isEmpty()) return
+        activeConversations.remove(id)
+        clearTyping(id)
+        slashCommandCache.remove(id)
+        synchronized(exhaustedOlderConversations) {
+            exhaustedOlderConversations.remove(id)
+        }
+        synchronized(knownEmptyConversationUpdatedAt) {
+            knownEmptyConversationUpdatedAt.remove(id)
+        }
+        synchronized(fetchNewMessagesLocks) {
+            fetchNewMessagesLocks.remove(id)
+        }
     }
 
     suspend fun cachedConversation(conversationId: String): ConversationEntity? =
@@ -261,6 +301,7 @@ class ChatRepository(
                     val existing = chatDao.findByServerId(messageId)
                         ?: chatDao.getMessage(messageId)
                     chatDao.markDeletedOnServer(messageId)
+                    advanceDeletionCursor(event.deletedAt, messageId)
                     val conversationId = event.conversationId
                         ?.takeIf { it.isNotBlank() }
                         ?: existing?.conversationId
@@ -468,8 +509,8 @@ class ChatRepository(
             senderName = message.sender.displayName,
             senderAvatarUrl = message.sender.avatarUrl,
             messageType = message.type,
-            text = message.text,
-            attachmentJson = attachmentJson,
+            text = if (message.deleted) null else message.text,
+            attachmentJson = if (message.deleted) null else attachmentJson,
             localMediaPath = null,
             replyToId = message.replyToId,
             mentionedBotIdsJson = AppJson.encodeToString(message.mentionedBotIds),
@@ -478,7 +519,7 @@ class ChatRepository(
             hiddenLocally = false,
             deletedOnServer = message.deleted,
             createdAt = message.createdAt,
-            cardJson = cardJson
+            cardJson = if (message.deleted) null else cardJson
         )
     }
 
@@ -544,32 +585,54 @@ class ChatRepository(
         val existingByServer = chatDao.findByServerId(message.id)
         val existing = existingByNonce ?: existingByServer
         val merged = if (existing != null) {
-            existing.copy(
-                serverId = message.id.takeIf { it.isNotBlank() } ?: existing.serverId,
-                senderType = incoming.senderType,
-                senderId = incoming.senderId,
-                senderName = incoming.senderName,
-                senderAvatarUrl = incoming.senderAvatarUrl,
-                messageType = incoming.messageType,
-                text = incoming.text,
-                attachmentJson = incoming.attachmentJson ?: existing.attachmentJson,
-                replyToId = incoming.replyToId,
-                mentionedBotIdsJson = incoming.mentionedBotIdsJson,
-                clientNonce = existing.clientNonce ?: incoming.clientNonce,
-                sendStatus = OutboxState.SENT,
-                hiddenLocally = existing.hiddenLocally,
-                deletedOnServer = incoming.deletedOnServer,
-                createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
-                localMediaPath = existing.localMediaPath,
-                cardJson = if (incoming.deletedOnServer) {
-                    null
-                } else {
-                    incoming.cardJson ?: existing.cardJson
-                }
-            )
+            if (existing.deletedOnServer || incoming.deletedOnServer) {
+                existing.copy(
+                    serverId = message.id.takeIf { it.isNotBlank() } ?: existing.serverId,
+                    senderType = incoming.senderType,
+                    senderId = incoming.senderId,
+                    senderName = incoming.senderName,
+                    senderAvatarUrl = incoming.senderAvatarUrl,
+                    messageType = incoming.messageType,
+                    text = null,
+                    attachmentJson = null,
+                    replyToId = incoming.replyToId,
+                    mentionedBotIdsJson = incoming.mentionedBotIdsJson,
+                    clientNonce = existing.clientNonce ?: incoming.clientNonce,
+                    sendStatus = OutboxState.SENT,
+                    hiddenLocally = existing.hiddenLocally,
+                    deletedOnServer = true,
+                    createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
+                    localMediaPath = existing.localMediaPath,
+                    cardJson = null
+                )
+            } else {
+                existing.copy(
+                    serverId = message.id.takeIf { it.isNotBlank() } ?: existing.serverId,
+                    senderType = incoming.senderType,
+                    senderId = incoming.senderId,
+                    senderName = incoming.senderName,
+                    senderAvatarUrl = incoming.senderAvatarUrl,
+                    messageType = incoming.messageType,
+                    text = incoming.text,
+                    attachmentJson = incoming.attachmentJson ?: existing.attachmentJson,
+                    replyToId = incoming.replyToId,
+                    mentionedBotIdsJson = incoming.mentionedBotIdsJson,
+                    clientNonce = existing.clientNonce ?: incoming.clientNonce,
+                    sendStatus = OutboxState.SENT,
+                    hiddenLocally = existing.hiddenLocally,
+                    deletedOnServer = false,
+                    createdAt = if (message.createdAt > 0L) message.createdAt else existing.createdAt,
+                    localMediaPath = existing.localMediaPath,
+                    cardJson = incoming.cardJson ?: existing.cardJson
+                )
+            }
         } else {
             if (incoming.deletedOnServer) {
-                incoming.copy(cardJson = null)
+                incoming.copy(
+                    text = null,
+                    attachmentJson = null,
+                    cardJson = null
+                )
             } else {
                 incoming
             }
@@ -645,13 +708,158 @@ class ChatRepository(
     }
 
     // ------------------------------------------------------------------
+    // Deletion cursor / offline deletion sync
+    // ------------------------------------------------------------------
+    private fun cursorAfter(
+        leftAt: Long,
+        leftId: String,
+        rightAt: Long,
+        rightId: String
+    ): Boolean =
+        leftAt > rightAt || (leftAt == rightAt && leftId > rightId)
+
+    private fun currentDeletionScope(): String {
+        val server = runCatching {
+            ServerUrls.normalize(prefs.serverUrl)
+        }.getOrDefault(prefs.serverUrl)
+        val userId = currentUser()?.id.orEmpty()
+        return "$server|$userId"
+    }
+
+    private fun readDeletionCursor(): Pair<Long, String> {
+        val scope = currentDeletionScope()
+        val storedTs = runCatching { prefs.deletionCursorTs }
+            .getOrDefault(0L)
+            .coerceAtLeast(0L)
+        val storedId = runCatching { prefs.deletionCursorId }
+            .getOrDefault("")
+            .orEmpty()
+        if (deletionCursorScopeKey != scope) {
+            deletionCursorScopeKey = scope
+            deletionCursorTsCache = storedTs
+            deletionCursorIdCache = storedId
+        } else if (
+            cursorAfter(
+                storedTs,
+                storedId,
+                deletionCursorTsCache,
+                deletionCursorIdCache
+            )
+        ) {
+            deletionCursorTsCache = storedTs
+            deletionCursorIdCache = storedId
+        }
+        return deletionCursorTsCache to deletionCursorIdCache
+    }
+
+    private fun writeDeletionCursor(
+        ts: Long,
+        cursorId: String
+    ): Boolean {
+        val validTs = ts.coerceAtLeast(0L)
+        if (validTs <= 0L) return false
+        val normalizedId = cursorId.orEmpty()
+        val (currentTs, currentId) = readDeletionCursor()
+        if (
+            !cursorAfter(
+                validTs,
+                normalizedId,
+                currentTs,
+                currentId
+            )
+        ) {
+            return false
+        }
+        deletionCursorScopeKey = currentDeletionScope()
+        deletionCursorTsCache = validTs
+        deletionCursorIdCache = normalizedId
+        runCatching { prefs.deletionCursorTs = validTs }
+        runCatching { prefs.deletionCursorId = normalizedId }
+        return true
+    }
+
+    private fun advanceDeletionCursor(
+        deletedAt: Long?,
+        messageId: String?
+    ): Boolean {
+        val ts = deletedAt ?: return false
+        val id = messageId?.trim().orEmpty()
+        if (ts <= 0L || id.isEmpty()) return false
+        return writeDeletionCursor(ts, id)
+    }
+
+    private suspend fun syncDeletedMessages() {
+        var (cursorTs, cursorId) = readDeletionCursor()
+        var baselineNeeded = cursorTs <= 0L && cursorId.isBlank()
+        var pages = 0
+        while (pages < 5) {
+            val response = try {
+                apiClient.getMessageDeletions(
+                    sinceTs = if (baselineNeeded) 0L else cursorTs,
+                    sinceId = if (baselineNeeded) "" else cursorId,
+                    limit = 200
+                )
+            } catch (_: ApiException) {
+                return
+            } catch (_: Exception) {
+                return
+            }
+            pages += 1
+            val items = response.deletions
+            val touchedConversations = linkedSetOf<String>()
+            var advanced = false
+            for (item in items) {
+                val existing = chatDao.findByServerId(item.messageId)
+                    ?: chatDao.getMessage(item.messageId)
+                chatDao.markDeletedOnServer(item.messageId)
+                val conversationId = existing?.conversationId
+                    ?.takeIf { it.isNotBlank() }
+                    ?: item.conversationId
+                if (conversationId.isNotBlank()) {
+                    touchedConversations.add(conversationId)
+                }
+                if (advanceDeletionCursor(item.deletedAt, item.messageId)) {
+                    advanced = true
+                }
+            }
+            val updated = readDeletionCursor()
+            cursorTs = updated.first
+            cursorId = updated.second
+            for (conversationId in touchedConversations) {
+                refreshConversationPreview(conversationId)
+            }
+            if (items.isEmpty()) {
+                if (baselineNeeded) {
+                    val baselineTs = response.serverNow
+                        .takeIf { it > 0L }
+                        ?: System.currentTimeMillis()
+                    writeDeletionCursor(baselineTs, "")
+                }
+                break
+            }
+            baselineNeeded = false
+            if (!response.hasMore || !advanced) break
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Sync / reconnect catch-up
     // ------------------------------------------------------------------
     suspend fun refreshConversations(): List<Conversation> {
         val list = apiClient.getConversations()
+        val activeServerIds = list.map { it.id }.toSet()
         for (conversation in list) {
             upsertConversationDto(conversation)
         }
+        for (local in chatDao.getAllConversations()) {
+            if (local.id in activeServerIds) continue
+            if (local.type == "group") {
+                purgeLocalConversationState(local.id)
+                chatDao.deleteMessagesForConversation(local.id)
+                chatDao.deleteConversation(local.id)
+            }
+        }
+        runCatching { syncDeletedMessages() }
         return list
     }
 
@@ -664,7 +872,7 @@ class ChatRepository(
     }
 
     suspend fun removeConversationLocally(conversationId: String) {
-        activeConversations.remove(conversationId)
+        purgeLocalConversationState(conversationId)
         chatDao.deleteMessagesForConversation(conversationId)
         chatDao.deleteConversation(conversationId)
     }
@@ -1151,7 +1359,7 @@ class ChatRepository(
             mergeIncomingMessage(serverMessage, incrementUnreadIfNew = false)
             cleanupSentOutgoingMedia(local.id, nonce)
         } catch (_: Exception) {
-            chatDao.updateSendStatus(local.id, OutboxState.FAILED)
+            chatDao.markFailed(local.id)
         }
     }
 
@@ -1193,8 +1401,9 @@ class ChatRepository(
 
     suspend fun recallMessage(conversationId: String, serverId: String): Boolean {
         return try {
-            apiClient.deleteMessage(conversationId, serverId)
+            val response = apiClient.deleteMessage(conversationId, serverId)
             chatDao.markDeletedOnServer(serverId)
+            advanceDeletionCursor(response.deletedAt, serverId)
             refreshConversationPreview(conversationId)
             true
         } catch (_: Exception) {

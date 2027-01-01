@@ -1151,8 +1151,12 @@ class BotActor:
         raw = str(text or "").strip().lower()
         if not raw:
             return ""
+        # Strip chat filler punctuation/whitespace while preserving
+        # numeric semantics: decimals (1.5), times (10:30), ratios (3/4),
+        # signed numbers (+3 / -5), percent and currency symbols.
         return re.sub(
-            r"[\s，。！？、；：,.!?;:~～…—\-()（）【】\[\]\"'“”‘’]+",
+            r"[\s，,。！？!?;；、~～…—()（）【】\[\]\"'“”‘’]"
+            r"|\.(?!\d)|(?<!\d)\.|:(?!\d)|(?<!\d):|-(?!\d)",
             "",
             raw,
         )
@@ -1384,11 +1388,44 @@ class BotActor:
             if any(item["sender_type"] == "user" for item in newcomers):
                 return False
 
+            own_bot_ids: set[str] = set()
+            if self.bot_id:
+                own_bot_ids.add(str(self.bot_id).strip())
+            own_getter = getattr(self, "_own_bot_ids", None)
+            if callable(own_getter):
+                try:
+                    extra_ids = own_getter()
+                    if isinstance(extra_ids, str):
+                        extra_ids = [extra_ids]
+                    for extra in extra_ids or []:
+                        extra_text = str(extra or "").strip()
+                        if extra_text:
+                            own_bot_ids.add(extra_text)
+                except Exception:  # noqa: BLE001, S110 - best effort identity set
+                    pass
+            candidate_adapters: list[Any] = []
+            if adapter is not None:
+                candidate_adapters.append(adapter)
+            adapters = getattr(self, "adapters", None)
+            if isinstance(adapters, Mapping):
+                candidate_adapters.extend(adapters.values())
+            for candidate_adapter in candidate_adapters:
+                if candidate_adapter is None:
+                    continue
+                for attr in ("server_bot_id", "bot_id"):
+                    try:
+                        value = getattr(candidate_adapter, attr, None)
+                    except Exception:  # noqa: BLE001
+                        value = None
+                    value_text = str(value or "").strip()
+                    if value_text:
+                        own_bot_ids.add(value_text)
             bot_newcomers = [
                 item
                 for item in newcomers
-                if item["sender_type"] == "bot"
-                and item["sender_id"] != self.bot_id
+                if item["sender_type"] != "self"
+                and item["sender_type"] == "bot"
+                and item["sender_id"] not in own_bot_ids
                 and item["text"]
             ]
             clean_draft = str(draft_text or "").strip()
