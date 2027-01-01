@@ -1093,6 +1093,12 @@ def render_world_anchor(
         else []
     )
     for event in observable_events:
+        event_actor_type = str(
+            _mapping_get(event, "actorType", "actor_type") or ""
+        ).strip().lower()
+        event_actor_id = str(
+            _mapping_get(event, "actorId", "actor_id") or ""
+        ).strip()
         actor_name = _meaningful_text(
             _mapping_get(
                 event,
@@ -1101,9 +1107,7 @@ def render_world_anchor(
                 "displayName",
                 "display_name",
             )
-        ) or _meaningful_text(
-            _mapping_get(event, "actorId", "actor_id")
-        )
+        ) or _meaningful_text(event_actor_id)
         description = _meaningful_text(
             _mapping_get(
                 event,
@@ -1119,15 +1123,29 @@ def render_world_anchor(
             _mapping_get(event, "id", "eventId", "event_id")
         )
         kind = str(_mapping_get(event, "kind") or "ongoing").strip().lower()
-        subject = f"你看到{actor_name}" if actor_name else "你看到有人"
-        phrase = (
-            f"{subject}正在这里「{description}」"
-            if kind != "instant"
-            else f"{subject}在这里「{description}」"
+        is_self_event = bool(
+            self_actor_id
+            and event_actor_type == "bot"
+            and event_actor_id == self_actor_id
         )
+        if is_self_event:
+            phrase = f"你的当前现场状态：「{description}」"
+        else:
+            subject = f"你看到{actor_name}" if actor_name else "你看到有人"
+            phrase = (
+                f"{subject}正在这里「{description}」"
+                if kind != "instant"
+                else f"{subject}在这里「{description}」"
+            )
         if event_id:
             phrase += f"[{event_id}]"
-        phrase += "。"
+        if is_self_event:
+            phrase += (
+                "（每人仅保持一条现场状态；如在原动作上叠加新动作或表情，"
+                "请在 scene_action 中写合并后的客观简洁状态）。"
+            )
+        else:
+            phrase += "。"
         if phrase not in scene_sentences:
             scene_sentences.append(phrase)
 

@@ -1944,3 +1944,58 @@ async def test_onsite_leave_never_triggers_in_normal_conversation(
         assert adapter.update_calls == []
     finally:
         store.close()
+
+
+def test_world_anchor_and_scene_action_prompts_enforce_objective_single_appendable_state() -> None:
+    anchor = render_world_anchor(
+        {
+            "self": {
+                "actorType": "bot",
+                "actorId": "bot-a",
+                "location": "客厅",
+                "activity": "休息",
+                "movementState": "present",
+            },
+            "observableEvents": [
+                {
+                    "id": "we_self",
+                    "actorType": "bot",
+                    "actorId": "bot-a",
+                    "actorName": "苏禾",
+                    "description": "坐在椅子上",
+                    "kind": "ongoing",
+                },
+                {
+                    "id": "we_other",
+                    "actorType": "bot",
+                    "actorId": "bot-b",
+                    "actorName": "南枝",
+                    "description": "抱着王同学",
+                    "kind": "ongoing",
+                },
+            ],
+        }
+    )
+    assert "你的当前现场状态：「坐在椅子上」[we_self]" in anchor
+    assert "你看到南枝正在这里「抱着王同学」[we_other]。" in anchor
+
+    messages = WorldFallbackExtractor._build_scene_action_messages(
+        "（低头刷着手机，眼圈红红的）",
+        "你怎么了？",
+        channel_label="群聊「📍 客厅」",
+        current_self_action="坐在椅子上",
+        participant_names=["王同学", "南枝"],
+    )
+    system_prompt = messages[0]["content"]
+    user_prompt = messages[1]["content"]
+    assert "严禁出现「我」「你」" in system_prompt
+    assert "单状态可追加" in system_prompt
+    assert "Bot 当前已有现场状态：坐在椅子上" in user_prompt
+    assert "在场人物名字：王同学、南枝" in user_prompt
+
+    from agent_runtime.tool_registry import send_reply_parameters
+
+    schema = send_reply_parameters(world_state_enabled=True)
+    desc = schema["properties"]["scene_action"]["description"]
+    assert "严禁使用第一人称「我」或第二人称「你」" in desc
+    assert "单人单状态、可追加" in desc

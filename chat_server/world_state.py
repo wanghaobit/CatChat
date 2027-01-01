@@ -2296,7 +2296,7 @@ class WorldStateArbitrator:
         rows = conn.execute(
             "SELECT * FROM world_events WHERE place_id = ? "
             "AND status = 'active' AND expires_at > ? "
-            "ORDER BY occurred_at ASC, id ASC",
+            "ORDER BY occurred_at DESC, created_at DESC, id DESC",
             (str(place["id"]), int(now_ms)),
         ).fetchall()
         visible: list[dict[str, Any]] = []
@@ -3498,6 +3498,26 @@ class WorldStateArbitrator:
                     (int(now), end_id),
                 )
                 ended_ids.append(end_id)
+            superseded_rows = conn.execute(
+                "SELECT id FROM world_events WHERE place_id = ? "
+                "AND actor_type = 'bot' AND actor_id = ? "
+                "AND status = 'active'",
+                (place_id_value, caller_id),
+            ).fetchall()
+            superseded_ids = [
+                str(r["id"]) for r in superseded_rows if r["id"]
+            ]
+            if superseded_ids:
+                conn.execute(
+                    "UPDATE world_events SET status = 'ended', "
+                    "ended_at = ? WHERE place_id = ? "
+                    "AND actor_type = 'bot' AND actor_id = ? "
+                    "AND status = 'active'",
+                    (int(occurred_value), place_id_value, caller_id),
+                )
+                for sid in superseded_ids:
+                    if sid not in ended_ids:
+                        ended_ids.append(sid)
             event_id = f"we_{uuid.uuid4().hex[:16]}"
             conn.execute(
                 "INSERT INTO world_events("

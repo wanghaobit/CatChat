@@ -372,10 +372,10 @@ def test_instant_isolated_from_later_arrivals_ongoing_visible_and_expires(
 
     instant = _report_event(
         client,
-        bot_a,
+        bot_b,
         occurredAt=clock["now"],
-        description="拍了拍南枝的肩膀",
-        targetIds=[f"bot:{bot_b['id']}"],
+        description="拍了拍苏禾的肩膀",
+        targetIds=[f"bot:{bot_a['id']}"],
         kind="instant",
     ).json()["event"]
     assert instant["kind"] == "instant"
@@ -472,12 +472,12 @@ def test_end_permission_mutual_exclusion_and_departure_auto_end(
     ).json()["event"]
     unrelated = _report_event(
         client,
-        bot_a,
+        bot_c,
         occurredAt=clock["now"],
         description="喝了口水",
         kind="ongoing",
     ).json()["event"]
-    # Unrelated action must not kill the ongoing hug.
+    # Another actor's unrelated action must not kill bot_a's ongoing hug.
     active_ids = [
         e["id"] for e in _inspect(client, admin)["worldEvents"]
     ]
@@ -1569,3 +1569,83 @@ def test_en_route_bot_arrival_avoids_double_wakeup_while_user_arrival_greets(
         and payload.get("type") == "world.encounter.greet_candidate"
         for bid, payload in env.bot_calls
     )
+
+
+def test_single_active_event_per_actor_and_newest_first_ordering(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "single-u", "王同学")
+    bot_a = _make_bot(client, admin, "single-a", "苏禾")
+    bot_b = _make_bot(client, admin, "single-b", "南枝")
+    place_id = _resolve_place(client, bot_a, "客厅")
+    _user_present(client, user, "客厅")
+    _bot_present(client, bot_a, "客厅", place_id=place_id)
+    _bot_present(client, bot_b, "客厅", place_id=place_id)
+
+    t1 = clock["now"]
+    ev1 = _report_event(
+        client,
+        bot_a,
+        occurredAt=t1,
+        description="坐在椅子上",
+        kind="ongoing",
+    ).json()["event"]
+
+    clock["now"] = t1 + 5_000
+    ev_b = _report_event(
+        client,
+        bot_b,
+        occurredAt=clock["now"],
+        description="靠在门边倒水",
+        kind="ongoing",
+    ).json()["event"]
+
+    # Newest first: bot_b is newer than bot_a.
+    user_events = _view_user(client, user)["observableEvents"]
+    assert [e["id"] for e in user_events] == [ev_b["id"], ev1["id"]]
+
+    # bot_a appends to its state: supersedes ev1, leaving at most 1 active
+    # state for bot_a, and moves bot_a to the front as the newest event.
+    clock["now"] = t1 + 10_000
+    ev2 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="坐在椅子上看着手机",
+        kind="ongoing",
+    ).json()
+    assert ev2["ok"] is True
+    assert ev1["id"] in (ev2.get("endedEventIds") or [])
+
+    clock["now"] = t1 + 15_000
+    ev3 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="坐在椅子上看着手机，伤心的表情",
+        kind="ongoing",
+    ).json()["event"]
+
+    final_events = _view_user(client, user)["observableEvents"]
+    assert [e["id"] for e in final_events] == [ev3["id"], ev_b["id"]]
+    assert final_events[0]["description"] == "坐在椅子上看着手机，伤心的表情"
+    assert len([e for e in final_events if e["actorId"] == bot_a["id"]]) == 1
+
+    # Delayed stale fallback with old timestamp t1 must be ignored and must
+    # not overwrite ev3.
+    stale = _report_event(
+        client,
+        bot_a,
+        occurredAt=t1,
+        description="坐在椅子上",
+        kind="ongoing",
+    ).json()
+    assert stale["ignored"] is True
+    assert stale["reason"] == "stale_event_ignored"
+    assert [e["id"] for e in _view_user(client, user)["observableEvents"]] == [
+        ev3["id"],
+        ev_b["id"],
+    ]

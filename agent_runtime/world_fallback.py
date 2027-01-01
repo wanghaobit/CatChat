@@ -1075,6 +1075,8 @@ class WorldFallbackExtractor:
         user_text: str,
         channel_label: str = "",
         include_leave: bool = False,
+        current_self_action: str = "",
+        participant_names: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         leave_schema = (
             ", \"is_leaving\": bool, \"leave_destination\": str"
@@ -1089,7 +1091,15 @@ class WorldFallbackExtractor:
         )
         system = (
             "你是现场可观察动作提取器。只输出严格 JSON，不要解释或 markdown。"
-            "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的外部身体动作；"
+            "只提取 Bot 自己在当前物理现场发起、可被同地他人亲眼看见的客观动作、神态或互动状态；"
+            "【客观简短格式】将任何第一/第二人称叙事转写为简洁客观短语，"
+            "严禁出现「我」「你」，严禁故事性/抒情式长句"
+            "（例如把「我往你那靠了靠，抱在你怀里」改写为「抱着王同学」或「靠在王同学怀里」）；"
+            "涉及对象时优先使用在场人物真实名字（系统会自动在前面加上 Bot 自己的名字）。"
+            "【单状态可追加】每人只维持一条当前现场状态：如果提供了 Bot 当前已有现场状态，"
+            "且本轮只是在原动作上追加细节、动作或神态（如原状态「坐在椅子上」→「坐在椅子上看着手机」→"
+            "「坐在椅子上看着手机，伤心的表情」），请输出追加合并后的完整简洁状态；"
+            "若已彻底切换为新姿势/新动作（如站起身去倒水），则直接输出新状态。"
             "严禁写入自己或他人的心理活动、内心独白、情绪想法（如“心里一紧”“暗想”“觉得”），"
             "严禁把说出口的对话台词写进 description，不替别人写反应，不编造未发生动作。"
             "普通网聊、比喻或没有明确可观察身体动作时填 false。"
@@ -1101,10 +1111,23 @@ class WorldFallbackExtractor:
             f"{leave_schema}"
             "}。"
         )
+        extra_lines: list[str] = []
+        clean_current = " ".join(str(current_self_action or "").split()).strip()
+        if clean_current:
+            extra_lines.append(f"Bot 当前已有现场状态：{clean_current}")
+        names = [
+            str(n).strip()
+            for n in (participant_names or [])
+            if str(n or "").strip()
+        ]
+        if names:
+            extra_lines.append(f"在场人物名字：{'、'.join(names[:8])}")
+        extra_block = ("\n".join(extra_lines) + "\n") if extra_lines else ""
         user = (
             f"Bot 刚发出的消息：{str(bot_text or '')[:1200]}\n"
             f"对方最近的消息：{str(user_text or '')[:1200]}\n"
             f"所在会话：{channel_label or '现场'}\n"
+            f"{extra_block}"
             "只输出 JSON 提取结果。"
         )
         return [
@@ -1411,6 +1434,12 @@ class WorldFallbackExtractor:
             str(captured.get("user_text") or ""),
             str(captured.get("channel_label") or ""),
             include_leave=include_leave,
+            current_self_action=str(
+                captured.get("current_self_scene_action") or ""
+            ),
+            participant_names=list(
+                captured.get("participant_names") or []
+            ),
         )
         try:
             raw = await runner.decide(
@@ -2171,6 +2200,53 @@ class WorldFallbackExtractor:
                 timezone = str(
                     getattr(self.actor, "timezone", "") or ""
                 ).strip()
+        current_self_scene_action = ""
+        participant_names: list[str] = []
+        last_user_name = str(last_user.get("sender_name") or "").strip()
+        if last_user_name:
+            participant_names.append(last_user_name)
+        if isinstance(world_view, Mapping):
+            self_map = world_view.get("self")
+            self_bot_id = str(
+                (self_map.get("actorId") if isinstance(self_map, Mapping) else None)
+                or getattr(self.actor, "bot_id", "")
+                or ""
+            ).strip()
+            raw_obs = world_view.get("observableEvents") or world_view.get(
+                "observable_events"
+            )
+            if isinstance(raw_obs, list) and self_bot_id:
+                for ev in raw_obs:
+                    if not isinstance(ev, Mapping):
+                        continue
+                    ev_type = str(
+                        ev.get("actorType") or ev.get("actor_type") or ""
+                    ).strip().lower()
+                    ev_id = str(
+                        ev.get("actorId") or ev.get("actor_id") or ""
+                    ).strip()
+                    if ev_type == "bot" and ev_id == self_bot_id:
+                        desc = " ".join(
+                            str(ev.get("description") or "").split()
+                        ).strip()
+                        if desc:
+                            current_self_scene_action = desc
+                            break
+            for key in ("physicalCompanions", "nearbyActors"):
+                items = world_view.get(key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    name = str(
+                        item.get("displayName")
+                        or item.get("display_name")
+                        or item.get("name")
+                        or ""
+                    ).strip()
+                    if name and name not in participant_names:
+                        participant_names.append(name)
         captured = {
             "ctx": ctx,
             "bot_text": str(bot_text or ""),
@@ -2188,6 +2264,8 @@ class WorldFallbackExtractor:
             "timezone": timezone,
             "include_onsite_leave": include_onsite_leave,
             "last_scene_action": last_scene_action,
+            "current_self_scene_action": current_self_scene_action,
+            "participant_names": participant_names,
         }
         last_task: asyncio.Task[Any] | None = None
         if can_presence_fallback:

@@ -967,4 +967,46 @@ class WorldUiTest {
         assertTrue(roomSource.contains("formatObservableEventSummary("))
         assertTrue(roomSource.contains("world_observable_empty"))
     }
+
+    @Test
+    fun worldObservableEventsForPlaceSortsNewestFirstAndDedupsPerActor() {
+        val olderA = WorldObservableEvent(
+            id = "we_a_old",
+            placeId = "place:room",
+            actorType = "bot",
+            actorId = "b-a",
+            actorName = "苏禾",
+            description = "坐在椅子上",
+            createdAt = 1_000L,
+            expiresAt = 160_000L
+        )
+        val midB = WorldObservableEvent(
+            id = "we_b",
+            placeId = "place:room",
+            actorType = "bot",
+            actorId = "b-b",
+            actorName = "南枝",
+            description = "抱着王同学",
+            createdAt = 2_000L,
+            expiresAt = 160_000L
+        )
+        val newestA = WorldObservableEvent(
+            id = "we_a_new",
+            placeId = "place:room",
+            actorType = "bot",
+            actorId = "b-a",
+            actorName = "苏禾",
+            description = "坐在椅子上看着手机，伤心的表情",
+            createdAt = 3_000L,
+            expiresAt = 170_000L
+        )
+        val view = WorldUserView(
+            enabled = true,
+            placeId = "place:room",
+            observableEvents = listOf(olderA, midB, newestA)
+        )
+        val result = worldObservableEventsForPlace(view, "place:room")
+        assertEquals(listOf("we_a_new", "we_b"), result.map { it.id })
+        assertEquals("坐在椅子上看着手机，伤心的表情", result[0].description)
+    }
 }

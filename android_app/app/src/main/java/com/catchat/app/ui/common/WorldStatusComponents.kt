@@ -168,12 +168,27 @@ fun worldObservableEventsForPlace(
 ): List<WorldObservableEvent> {
     if (view == null || !view.enabled) return emptyList()
     val expectedPlaceId = cleanWorldText(placeId)
-    return view.observableEvents.filter { event ->
-        cleanWorldText(event.description).isNotEmpty() &&
-            (
-                expectedPlaceId.isEmpty() ||
-                    cleanWorldText(event.placeId) == expectedPlaceId
-                )
+    val sorted = view.observableEvents
+        .filter { event ->
+            cleanWorldText(event.description).isNotEmpty() &&
+                (
+                    expectedPlaceId.isEmpty() ||
+                        cleanWorldText(event.placeId) == expectedPlaceId
+                    )
+        }
+        .sortedWith(
+            compareByDescending<WorldObservableEvent> { it.createdAt }
+                .thenByDescending { it.expiresAt }
+        )
+    val seenActors = mutableSetOf<String>()
+    return sorted.filter { event ->
+        val actorId = cleanWorldText(event.actorId)
+        if (actorId.isEmpty()) {
+            true
+        } else {
+            val actorKey = "${event.actorType.trim().lowercase()}:$actorId"
+            seenActors.add(actorKey)
+        }
     }
 }
 
