@@ -746,6 +746,11 @@ def test_emergency_breaker_15_streak_duplicates_and_human_reset(
         headers=bot["headers"],
     ).json()
     assert state["botsSinceLastUser"] == 15
+    recent_msgs = state.get("recentMessages")
+    assert isinstance(recent_msgs, list) and len(recent_msgs) == 5
+    assert recent_msgs[-1]["id"] == state["latestMessageId"]
+    assert recent_msgs[-1]["senderType"] == "bot"
+    assert recent_msgs[-1]["text"] == "连续自主消息 14"
 
     # Non-autonomous messages are not blocked by the autonomous breaker.
     manual = client.post(
