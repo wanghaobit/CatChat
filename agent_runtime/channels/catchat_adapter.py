@@ -167,6 +167,21 @@ def _strip_notice_prefix(text: str) -> str:
 def _world_event_notice(
     event_type: str, frame: Mapping[str, Any]
 ) -> str:
+    if event_type == "world.arrival.synced":
+        summary = str(
+            frame.get("onsiteSummary")
+            or frame.get("onsite_summary")
+            or ""
+        ).strip()
+        if summary:
+            return summary
+        place_name = str(
+            frame.get("placeName")
+            or frame.get("place_name")
+            or frame.get("location")
+            or "现场"
+        ).strip() or "现场"
+        return f"你已到达「{place_name}」"
     if event_type == "world.encounter.greet_candidate":
         place_name = str(
             frame.get("placeName")
@@ -806,11 +821,14 @@ class CatChatAdapter(ChannelAdapter):
                 await self._handle_conversation_updated(frame)
             elif frame_type == "conversation.archived":
                 self._handle_conversation_archived_frame(frame)
+            elif frame_type == "conversation.closing":
+                self._handle_conversation_closing_frame(frame)
             elif frame_type in {
                 "world.proposal.received",
                 "world.scene.updated",
                 "world.proposal.resolved",
                 "world.encounter.greet_candidate",
+                "world.arrival.synced",
             }:
                 await self._handle_world_event(frame)
         except Exception as exc:  # noqa: BLE001 - malformed frame must not kill ws
@@ -1029,6 +1047,19 @@ class CatChatAdapter(ChannelAdapter):
         self._world_view_cache_timezone = None
         self.world_view = None
 
+    def set_world_view_cache(
+        self,
+        view: Mapping[str, Any] | None,
+        timezone: str | None = None,
+    ) -> None:
+        if not isinstance(view, Mapping):
+            return
+        cache = dict(view)
+        self._world_view_cache = cache
+        if timezone is not None:
+            self._world_view_cache_timezone = str(timezone).strip() or None
+        self.world_view = cache
+
     invalidate_world_view = invalidate_world_view_cache
 
     @property
@@ -1125,15 +1156,22 @@ class CatChatAdapter(ChannelAdapter):
             "world.scene.updated",
             "world.proposal.resolved",
             "world.encounter.greet_candidate",
+            "world.arrival.synced",
         }:
             return
         # Any world mutation invalidates the lightweight in-memory view cache.
         self.invalidate_world_view_cache()
+        if event_type == "world.arrival.synced":
+            arrival_view = frame.get("view")
+            if isinstance(arrival_view, Mapping):
+                self.set_world_view_cache(arrival_view)
         proposal = frame.get("proposal")
         proposal_data = proposal if isinstance(proposal, Mapping) else {}
         conv_id = str(
             frame.get("conversationId")
             or frame.get("conversation_id")
+            or frame.get("worldConversationId")
+            or frame.get("world_conversation_id")
             or proposal_data.get("conversationId")
             or proposal_data.get("conversation_id")
             or "world"
@@ -1148,6 +1186,8 @@ class CatChatAdapter(ChannelAdapter):
             channel_type = (
                 CHANNEL_DIRECT if raw_type in {"direct", "dm"} else CHANNEL_GROUP
             )
+        if event_type == "world.arrival.synced" and channel_type is None:
+            channel_type = CHANNEL_GROUP
         notice_text = _world_event_notice(event_type, frame)
         proposal_id = str(
             frame.get("proposalId")
@@ -1178,6 +1218,12 @@ class CatChatAdapter(ChannelAdapter):
                 "reason": frame.get("reason"),
                 "place_id": frame.get("placeId") or frame.get("place_id"),
                 "user_id": frame.get("userId") or frame.get("user_id"),
+                "onsite_summary": frame.get("onsiteSummary")
+                or frame.get("onsite_summary"),
+                "world_conversation_id": (
+                    frame.get("worldConversationId")
+                    or frame.get("world_conversation_id")
+                ),
                 "notice_ts": notice.ts,
                 "notice_expires_at": notice.expires_at,
             },
@@ -1186,11 +1232,18 @@ class CatChatAdapter(ChannelAdapter):
         )
         if event_type == "world.encounter.greet_candidate":
             await self._handle_world_encounter_greet_candidate(frame)
+        elif (
+            event_type == "world.arrival.synced"
+            and str(frame.get("reason") or "") == "en_route_arrived"
+        ):
+            await self._handle_world_arrival_wake(frame)
 
     def _world_encounter_quiet_now(self) -> tuple[bool, int]:
         now_ms = self._world_notice_now_ms()
         heartbeat = getattr(self.bot_config, "heartbeat", None)
-        if heartbeat is None:
+        if heartbeat is None or not bool(
+            getattr(heartbeat, "enabled", True)
+        ):
             return False, now_ms
         start = str(
             getattr(heartbeat, "quiet_hours_start", "23:30") or "23:30"
@@ -1358,6 +1411,31 @@ class CatChatAdapter(ChannelAdapter):
                 "reason": frame.get("reason"),
                 "archived_at": frame.get("archivedAt")
                 or frame.get("archived_at"),
+            },
+            channel_type=CHANNEL_GROUP,
+            channel_id=conv_id,
+        )
+
+    def _handle_conversation_closing_frame(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        conv_id = str(
+            frame.get("conversationId")
+            or frame.get("conversation_id")
+            or ""
+        ).strip()
+        if not conv_id:
+            return
+        # Grace-period notice: keep caches intact until conversation.archived.
+        self._audit(
+            "conversation_closing",
+            {
+                "conversation_id": conv_id,
+                "reason": frame.get("reason"),
+                "close_at": frame.get("closeAt")
+                or frame.get("close_at"),
+                "grace_seconds": frame.get("graceSeconds")
+                or frame.get("grace_seconds"),
             },
             channel_type=CHANNEL_GROUP,
             channel_id=conv_id,
@@ -1573,6 +1651,173 @@ class CatChatAdapter(ChannelAdapter):
                 "worldConversationId": world_conv_id or None,
                 "conversation_kind": "world" if world_conv_id else None,
                 "event_type": "world.encounter.greet",
+                "is_mandatory_reply": False,
+            },
+        )
+        await self._emit(envelope)
+
+    async def _handle_world_arrival_wake(
+        self, frame: Mapping[str, Any]
+    ) -> None:
+        place_name = str(
+            frame.get("placeName")
+            or frame.get("place_name")
+            or "现场"
+        ).strip() or "现场"
+        place_id = str(
+            frame.get("placeId") or frame.get("place_id") or ""
+        ).strip()
+        summary = str(
+            frame.get("onsiteSummary")
+            or frame.get("onsite_summary")
+            or ""
+        ).strip()
+        notice_text = summary or f"你已到达「{place_name}」"
+        world_conv_id = str(
+            frame.get("worldConversationId")
+            or frame.get("world_conversation_id")
+            or ""
+        ).strip()
+        quiet, now_ms = self._world_encounter_quiet_now()
+        if quiet:
+            self._audit(
+                "world_arrival_wake_skipped",
+                {
+                    "reason": "quiet_hours",
+                    "place_name": place_name,
+                    "place_id": place_id or None,
+                    "world_conversation_id": world_conv_id or None,
+                },
+            )
+            return
+        user_id = str(
+            frame.get("userId")
+            or frame.get("user_id")
+            or ""
+        ).strip()
+        if not user_id:
+            view = frame.get("view")
+            view_data = view if isinstance(view, Mapping) else {}
+            for key in (
+                "nearbyActors",
+                "nearby_actors",
+                "physicalCompanions",
+                "physical_companions",
+            ):
+                raw_items = view_data.get(key)
+                if not isinstance(raw_items, list):
+                    continue
+                for item in raw_items:
+                    if not isinstance(item, Mapping):
+                        continue
+                    actor_type = str(
+                        item.get("actorType")
+                        or item.get("actor_type")
+                        or item.get("type")
+                        or ""
+                    ).strip().lower()
+                    if actor_type and actor_type != "user":
+                        continue
+                    candidate = str(
+                        item.get("actorId")
+                        or item.get("actor_id")
+                        or item.get("userId")
+                        or item.get("user_id")
+                        or item.get("id")
+                        or ""
+                    ).strip()
+                    if (
+                        candidate
+                        and actor_type == "user"
+                    ):
+                        user_id = candidate
+                        break
+                if user_id:
+                    break
+            if not user_id:
+                raw_users = frame.get("coLocatedUserIds")
+                if isinstance(raw_users, list) and raw_users:
+                    user_id = str(raw_users[0] or "").strip()
+        if world_conv_id:
+            try:
+                await self._refresh_conversation_cache(world_conv_id)
+            except Exception as exc:  # noqa: BLE001 - cache refresh best effort
+                self._audit(
+                    "error",
+                    {
+                        "kind": "refresh_conversation",
+                        "conversation_id": world_conv_id,
+                        "error": str(exc),
+                    },
+                )
+            channel_id = world_conv_id
+            channel_type = CHANNEL_GROUP
+            channel_label = str(
+                self._conversation_labels.get(world_conv_id)
+                or f"现场临时群「{place_name}」"
+            )
+        else:
+            if not user_id:
+                self._audit(
+                    "world_arrival_wake_skipped",
+                    {
+                        "reason": "no_route",
+                        "place_name": place_name,
+                        "place_id": place_id or None,
+                    },
+                )
+                return
+            direct = await self._resolve_direct_conversation_for_user(
+                user_id
+            )
+            if direct is None:
+                self._audit(
+                    "world_arrival_wake_skipped",
+                    {
+                        "reason": "no_direct_conversation",
+                        "place_name": place_name,
+                        "user_id": user_id,
+                    },
+                )
+                return
+            channel_id = str(direct.get("id") or "")
+            channel_type = str(
+                direct.get("type") or CHANNEL_DIRECT
+            )
+            channel_label = str(
+                direct.get("label") or f"私聊「{place_name}」"
+            )
+        envelope = InboundEnvelope(
+            channel_type=channel_type,  # type: ignore[arg-type]
+            channel_id=channel_id,
+            channel_label=channel_label,
+            external_msg_id=(
+                f"world_arrival:{place_id or place_name}:{now_ms}"
+            ),
+            event_type="world.arrival.synced",
+            sender_type="system",
+            sender_id="world",
+            sender_name="到场同步",
+            text=f"[赶路到场] {notice_text}",
+            was_mentioned=False,
+            is_direct_addressed=False,
+            is_mandatory_reply=False,
+            meta={
+                "world_arrival_wake": True,
+                "trigger": "world.arrival.en_route_arrived",
+                "reason": "en_route_arrived",
+                "event_type": "world.arrival.synced",
+                "place_name": place_name,
+                "placeName": place_name,
+                "place_id": place_id or None,
+                "placeId": place_id or None,
+                "onsite_summary": summary,
+                "onsiteSummary": summary,
+                "world_conversation_id": world_conv_id or None,
+                "worldConversationId": world_conv_id or None,
+                "conversation_kind": "world" if world_conv_id else None,
+                "user_id": user_id or None,
+                "userId": user_id or None,
                 "is_mandatory_reply": False,
             },
         )

@@ -1491,6 +1491,17 @@ class PromptBuilder:
             )
         if anchor:
             zone_c_sections.append(anchor)
+        has_user_message = any(
+            str(_field(event, "sender_type") or "").strip().lower()
+            == "user"
+            for event in visible_batch_events
+        )
+        if world_state_enabled and has_user_message:
+            zone_c_sections.append(
+                "[世界状态提示] 用户明说所在地点/出发/离开时顺手调用 "
+                "note_user_presence 同步用户位置；你自己到场/出发时调用 "
+                "update_my_presence。"
+            )
         zone_c_sections.append(
             _render_turn_directive(
                 turn_directive,

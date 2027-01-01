@@ -487,6 +487,7 @@ class WorldPresenceUpdateRequest(CamelModel):
     visibility: Literal["open", "private"] | None = None
     movement_state: Literal["present", "en_route"] | None = None
     destination: str | None = None
+    eta_seconds: int | None = None
     home_location: str | None = None
     home_activity: str | None = None
     routine_slots: list[dict[str, Any]] | None = None
@@ -517,6 +518,7 @@ class WorldProposalRespondRequest(CamelModel):
     user_id: str | None = None
     timezone: str | None = None
     arrived: bool = True
+    eta_seconds: int | None = None
 
 
 class WorldUserNoteRequest(CamelModel):
@@ -533,6 +535,7 @@ class WorldUserNoteRequest(CamelModel):
     source: str = "tool"
     presence_action: Literal["present", "depart", "leave"] = "present"
     destination: str | None = None
+    eta_seconds: int | None = None
 
 
 class WorldUserPresenceUpdateRequest(CamelModel):
@@ -540,6 +543,7 @@ class WorldUserPresenceUpdateRequest(CamelModel):
     location: str | None = None
     activity: str | None = None
     destination: str | None = None
+    eta_seconds: int | None = None
     ttl_minutes: int | None = None
     timezone: str | None = None
 

@@ -913,3 +913,362 @@ def test_delete_message_ends_sourced_world_event_and_refreshes_views(
     assert event["id"] not in [
         item["id"] for item in _view_user(client, user)["observableEvents"]
     ]
+
+def test_presence_without_tier_updates_formal_place_and_creates_chat(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    user = _make_user(client, admin, "formal-user", "王同学")
+    bot = _make_bot(client, admin, "formal-bot", "苏禾")
+    place_id = _resolve_place(client, bot, "正式相遇实验室")
+    _user_present(client, user, "正式相遇实验室")
+    # New tool payload has no tier: server defaults to activity and must bind
+    # the formal place_id, immediately triggering encounter world chat.
+    resp = client.put(
+        "/internal/world/me",
+        headers=bot["headers"],
+        json={
+            "location": "正式相遇实验室",
+            "placeId": place_id,
+            "placeScope": "local",
+            "activity": "做实验",
+            "ttlMinutes": 120,
+            "timezone": TZ,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["self"]["placeId"] == place_id
+    assert body["self"]["tier"] == "activity"
+    row = env.app.state.db.conn.execute(
+        "SELECT place_id, tier, personal_location FROM world_actors "
+        "WHERE actor_type = 'bot' AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()
+    assert row["place_id"] == place_id
+    assert row["tier"] == "activity"
+    assert row["personal_location"] == "正式相遇实验室"
+    convs = client.get(
+        "/api/conversations", headers=user["headers"]
+    ).json()["conversations"]
+    assert any(
+        conv.get("kind") == "world"
+        and conv.get("worldPlaceId") == place_id
+        for conv in convs
+    )
+
+
+def test_en_route_eta_auto_arrives_and_dispatches_arrival_synced(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "route-user", "王同学")
+    bot = _make_bot(client, admin, "route-bot", "苏禾")
+    dest_id = _resolve_place(client, bot, "301实验室")
+    _resolve_place(client, bot, "图书馆")
+    _user_present(client, user, "301实验室")
+    _bot_present(client, bot, "图书馆", activity="看书")
+    start_ms = clock["now"]
+    env.bot_calls.clear()
+    resp = client.put(
+        "/internal/world/me",
+        headers=bot["headers"],
+        json={
+            "location": "图书馆",
+            "activity": "赶路",
+            "movementState": "en_route",
+            "destination": "301实验室",
+            "etaSeconds": 5,
+            "timezone": TZ,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["movementState"] == "en_route"
+    row = env.app.state.db.conn.execute(
+        "SELECT movement_state, destination_location, en_route_arrive_at "
+        "FROM world_actors WHERE actor_type = 'bot' AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()
+    assert row["movement_state"] == "en_route"
+    assert row["destination_location"] == "301实验室"
+    assert int(row["en_route_arrive_at"]) == start_ms + 5_000
+    convs_before = client.get(
+        "/api/conversations", headers=user["headers"]
+    ).json()["conversations"]
+    assert all(conv.get("kind") != "world" for conv in convs_before)
+
+    # Advance controllable clock and call any API; lazy materialization must
+    # complete arrival, create world chat and dispatch arrival.synced.
+    clock["now"] = start_ms + 5_000
+    view_resp = client.get(
+        "/internal/world/view",
+        headers=bot["headers"],
+        params={"timezone": TZ},
+    )
+    assert view_resp.status_code == 200, view_resp.text
+    view = view_resp.json()
+    assert view["movementState"] == "present"
+    assert view["placeId"] == dest_id
+    row_after = env.app.state.db.conn.execute(
+        "SELECT movement_state, place_id, destination_location, "
+        "destination_place_id, en_route_arrive_at FROM world_actors "
+        "WHERE actor_type = 'bot' AND actor_id = ?",
+        (bot["id"],),
+    ).fetchone()
+    assert row_after["movement_state"] == "present"
+    assert row_after["place_id"] == dest_id
+    assert row_after["destination_location"] is None
+    assert row_after["destination_place_id"] is None
+    assert row_after["en_route_arrive_at"] is None
+    convs_after = client.get(
+        "/api/conversations", headers=user["headers"]
+    ).json()["conversations"]
+    worlds = [c for c in convs_after if c.get("kind") == "world"]
+    assert worlds and worlds[0]["worldPlaceId"] == dest_id
+    arrivals = [
+        payload
+        for bot_id, payload in env.bot_calls
+        if bot_id == bot["id"]
+        and payload.get("type") == "world.arrival.synced"
+    ]
+    assert arrivals
+    arrival = arrivals[-1]
+    assert arrival["reason"] == "en_route_arrived"
+    assert arrival["placeId"] == dest_id
+    assert arrival["placeName"] == "301实验室"
+    assert arrival["worldConversationId"] == worlds[0]["id"]
+    assert isinstance(arrival.get("view"), dict)
+    assert "301实验室" in arrival.get("onsiteSummary", "")
+
+
+def test_new_bot_arrival_returns_onsite_summary_and_arrival_synced(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "onsite-user", "王同学")
+    a = _make_bot(client, admin, "onsite-a", "苏禾")
+    b = _make_bot(client, admin, "onsite-b", "南枝")
+    c = _make_bot(client, admin, "onsite-c", "程飒")
+    stairs_id = _resolve_place(client, a, "教学楼三楼楼梯间")
+    _user_present(client, user, "教学楼三楼楼梯间")
+    _bot_present(client, a, "教学楼三楼楼梯间", place_id=stairs_id)
+    _bot_present(client, b, "教学楼三楼楼梯间", place_id=stairs_id)
+    event = _report_event(
+        client,
+        a,
+        occurredAt=clock["now"],
+        description="走过去一把抱住了南枝",
+        targetIds=[f"bot:{b['id']}"],
+        kind="ongoing",
+    ).json()["event"]
+    env.bot_calls.clear()
+    entered = client.put(
+        "/internal/world/me",
+        headers=c["headers"],
+        json={
+            "location": "教学楼三楼楼梯间",
+            "placeId": stairs_id,
+            "placeScope": "local",
+            "activity": "路过",
+            "timezone": TZ,
+        },
+    )
+    assert entered.status_code == 200, entered.text
+    body = entered.json()
+    summary = body.get("onsiteSummary") or ""
+    assert "你刚到达「教学楼三楼楼梯间」" in summary
+    assert "苏禾" in summary
+    assert "走过去一把抱住了南枝" in summary
+    assert event["id"] in summary
+    assert body.get("worldConversationId")
+    arrivals = [
+        payload
+        for bot_id, payload in env.bot_calls
+        if bot_id == c["id"]
+        and payload.get("type") == "world.arrival.synced"
+    ]
+    assert arrivals
+    assert arrivals[-1]["reason"] == "arrived"
+    assert arrivals[-1]["placeId"] == stairs_id
+    assert arrivals[-1]["placeName"] == "教学楼三楼楼梯间"
+    assert arrivals[-1]["onsiteSummary"] == summary
+    assert arrivals[-1]["worldConversationId"] == body["worldConversationId"]
+
+
+@pytest.mark.asyncio
+async def test_en_route_real_async_timer_auto_arrives(tmp_path: Path) -> None:
+    import asyncio
+
+    from chat_server.config import ServerConfig
+    from chat_server.db import ChatDatabase
+    from chat_server.world_state import WorldStateArbitrator
+
+    config = ServerConfig(
+        data_dir=tmp_path / "timer-db",
+        jwt_secret="timer-test-secret-key-at-least-32",
+        admin_username="admin",
+        admin_password="admin-password",
+        world_state_enabled=True,
+        default_timezone=TZ,
+        world_en_route_default_seconds=5,
+    )
+    db = ChatDatabase(config)
+    user = db.create_user("timer-user", "王同学", "password")
+    bot, _token = db.create_bot("timer-bot", "苏禾", "测试")
+    bot_events: list[tuple[str, dict[str, Any]]] = []
+    user_events: list[tuple[str, dict[str, Any]]] = []
+
+    class _Hub:
+        def is_bot_online(self, _bot_id: str) -> bool:
+            return True
+
+        def is_user_online(self, _user_id: str) -> bool:
+            return True
+
+        async def send_to_bot(self, bot_id: str, payload: dict[str, Any]) -> None:
+            bot_events.append((str(bot_id), dict(payload)))
+
+        async def send_to_user(self, user_id: str, payload: dict[str, Any]) -> None:
+            user_events.append((str(user_id), dict(payload)))
+
+    clock = {"now": 1_800_000_000_000}
+    world = WorldStateArbitrator(db, config, hub=_Hub(), clock=lambda: clock["now"])
+    try:
+        world.update_actor_presence(
+            "user",
+            user["id"],
+            location="301实验室",
+            activity="做实验",
+            timezone=TZ,
+        )
+        world.update_actor_presence(
+            "bot",
+            bot["id"],
+            location="图书馆",
+            activity="看书",
+            timezone=TZ,
+        )
+        start = clock["now"]
+        world.update_actor_presence(
+            "bot",
+            bot["id"],
+            movement_state="en_route",
+            destination="301实验室",
+            eta_seconds=5,
+            timezone=TZ,
+        )
+        task = world._timer_task
+        assert task is not None and not task.done()
+        clock["now"] = start + 5_000
+        deadline = asyncio.get_running_loop().time() + 6.5
+        row = None
+        while asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.1)
+            row = db.conn.execute(
+                "SELECT movement_state, place_id, en_route_arrive_at "
+                "FROM world_actors WHERE actor_type = 'bot' AND actor_id = ?",
+                (bot["id"],),
+            ).fetchone()
+            if row["movement_state"] == "present":
+                break
+        assert row is not None
+        assert row["movement_state"] == "present"
+        assert row["place_id"] is not None
+        assert row["en_route_arrive_at"] is None
+        assert any(
+            bid == bot["id"]
+            and payload.get("type") == "world.arrival.synced"
+            and payload.get("reason") == "en_route_arrived"
+            for bid, payload in bot_events
+        )
+        assert task.done()
+    finally:
+        await world.shutdown_world_timers()
+        db.close()
+
+def test_proposal_accept_arrived_false_eta_auto_arrives(env: Any) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "eta-user", "王同学")
+    proposer = _make_bot(client, admin, "eta-a", "苏禾")
+    target = _make_bot(client, admin, "eta-b", "南枝")
+    lab_id = _resolve_place(client, proposer, "301实验室")
+    _resolve_place(client, proposer, "图书馆")
+    _user_present(client, user, "301实验室")
+    _bot_present(client, proposer, "301实验室", place_id=lab_id)
+    _bot_present(client, target, "图书馆", activity="看书")
+    group_id = client.post(
+        "/api/conversations",
+        headers=admin,
+        json={
+            "type": "group",
+            "title": "Eta 赴约群",
+            "userIds": [user["id"]],
+            "botIds": [proposer["id"], target["id"]],
+        },
+    ).json()["conversation"]["id"]
+    proposal = client.post(
+        "/internal/world/proposals",
+        headers=proposer["headers"],
+        json={
+            "conversationId": group_id,
+            "targets": [{"actorType": "bot", "actorId": target["id"]}],
+            "mode": "physical",
+            "location": "301实验室",
+            "placeId": lab_id,
+            "placeScope": "local",
+            "activity": "讨论",
+            "ttlMinutes": 60,
+            "timezone": TZ,
+        },
+    ).json()["proposal"]
+    start = clock["now"]
+    env.bot_calls.clear()
+    accepted = client.post(
+        f"/internal/world/proposals/{proposal['id']}/respond",
+        headers=target["headers"],
+        json={
+            "decision": "accept",
+            "arrived": False,
+            "etaSeconds": 5,
+        },
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["scene"] is None
+    row = env.app.state.db.conn.execute(
+        "SELECT movement_state, destination_location, en_route_arrive_at "
+        "FROM world_actors WHERE actor_type = 'bot' AND actor_id = ?",
+        (target["id"],),
+    ).fetchone()
+    assert row["movement_state"] == "en_route"
+    assert row["destination_location"] == "301实验室"
+    assert int(row["en_route_arrive_at"]) == start + 5_000
+    clock["now"] = start + 5_000
+    view_resp = client.get(
+        "/internal/world/view",
+        headers=target["headers"],
+        params={"timezone": TZ},
+    )
+    assert view_resp.status_code == 200, view_resp.text
+    view = view_resp.json()
+    assert view["movementState"] == "present"
+    assert view["placeId"] == lab_id
+    convs = client.get(
+        "/api/conversations", headers=user["headers"]
+    ).json()["conversations"]
+    assert any(
+        conv.get("kind") == "world" and conv.get("worldPlaceId") == lab_id
+        for conv in convs
+    )
+    assert any(
+        bid == target["id"]
+        and payload.get("type") == "world.arrival.synced"
+        and payload.get("reason") == "en_route_arrived"
+        for bid, payload in env.bot_calls
+    )

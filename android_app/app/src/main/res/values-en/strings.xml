@@ -624,6 +624,10 @@
     <string name="world_chat_archived_empty">No companions remain here, so this onsite chat was archived</string>
     <string name="world_chat_archived_disabled">Shared world state was disabled, so this onsite chat was archived</string>
     <string name="world_chat_archived_unknown">This onsite chat was archived</string>
+    <string name="world_chat_closing_countdown">Onsite chat closes in %1$ds</string>
+    <string name="world_chat_closing_finishing">Closing onsite chat…</string>
+    <string name="world_chat_leave_now">Leave now</string>
+    <string name="world_chat_closing_badge">Closing soon</string>
     <string name="world_observable_title">Live onsite</string>
     <string name="world_chat_observable_prefix">Live onsite</string>
 </resources>

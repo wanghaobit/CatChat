@@ -729,6 +729,13 @@ async def test_world_state_stage3_full_e2e(
         # ------------------------------------------------------------------
         # 3) A leaves early -> B gets passive WS scene update, no chatter.
         # ------------------------------------------------------------------
+        # Let any Step 2 background greeting turns settle before snapshotting
+        # B's pre-leave baseline so Step 3 strictly measures the leave event.
+        for _ in range(3):
+            for bot_key in ("xiaohe", "nanzhi"):
+                async with actors[bot_key]._turn_lock:
+                    pass
+            await asyncio.sleep(0.2)
         b_llm_calls_before_leave = len(llms["nanzhi"].calls)
         b_events_before_leave = _session_events(actors["nanzhi"].store)
         b_adapter = manager.adapters["nanzhi"]

@@ -242,24 +242,112 @@ class WorldChatManager:
         now_ms: int,
         reason: str,
         events: list[dict[str, Any]],
+        *,
+        archived_at: int | None = None,
     ) -> None:
         conv_id = str(conv["id"])
+        ts = int(archived_at if archived_at is not None else now_ms)
         users, bots = self._conversation_member_ids_tx(conn, conv_id)
         conn.execute(
             "UPDATE conversations SET archived_at = ?, archive_reason = ?, "
-            "updated_at = ? WHERE id = ? AND archived_at IS NULL",
-            (int(now_ms), str(reason), int(now_ms), conv_id),
+            "closing_at = NULL, closing_reason = NULL, updated_at = ? "
+            "WHERE id = ? AND archived_at IS NULL",
+            (ts, str(reason), int(now_ms), conv_id),
         )
         conn.execute(
             "UPDATE world_chat_memberships SET left_at = ? "
             "WHERE conversation_id = ? AND left_at IS NULL",
-            (int(now_ms), conv_id),
+            (ts, conv_id),
         )
         events.append(
-            self._archived_event(
-                conv_id, reason, int(now_ms), users, bots
-            )
+            self._archived_event(conv_id, reason, ts, users, bots)
         )
+
+    def _request_close_or_archive_tx(
+        self,
+        conn: Any,
+        conv: Mapping[str, Any],
+        now_ms: int,
+        reason: str,
+        events: list[dict[str, Any]],
+    ) -> None:
+        conv_id = str(conv["id"])
+        if reason == "disabled":
+            self._archive_conversation_tx(
+                conn, conv, now_ms, reason, events
+            )
+            return
+        if conv.get("closing_at") is not None:
+            return
+        try:
+            grace = max(
+                0,
+                min(
+                    60,
+                    int(
+                        getattr(
+                            self.db.config,
+                            "world_chat_close_grace_seconds",
+                            15,
+                        )
+                    ),
+                ),
+            )
+        except (TypeError, ValueError):
+            grace = 15
+        if grace <= 0:
+            self._archive_conversation_tx(
+                conn, conv, now_ms, reason, events
+            )
+            return
+        close_at = int(now_ms) + grace * 1000
+        users, bots = self._conversation_member_ids_tx(conn, conv_id)
+        conn.execute(
+            "UPDATE conversations SET closing_at = ?, closing_reason = ?, "
+            "updated_at = ? WHERE id = ? AND archived_at IS NULL "
+            "AND closing_at IS NULL",
+            (close_at, str(reason), int(now_ms), conv_id),
+        )
+        event: dict[str, Any] = {
+            "type": "conversation.closing",
+            "conversationId": conv_id,
+            "reason": str(reason),
+            "closeAt": close_at,
+            "graceSeconds": grace,
+        }
+        if users:
+            event["userIds"] = [str(uid) for uid in users]
+        if bots:
+            event["botIds"] = [str(bid) for bid in bots]
+        events.append(event)
+
+    def settle_closing_chats_tx(
+        self,
+        conn: Any,
+        now_ms: int,
+        events: list[dict[str, Any]],
+    ) -> None:
+        rows = conn.execute(
+            "SELECT * FROM conversations WHERE kind = 'world' "
+            "AND archived_at IS NULL AND closing_at IS NOT NULL "
+            "AND closing_at <= ? ORDER BY closing_at ASC, id ASC",
+            (int(now_ms),),
+        ).fetchall()
+        for raw in rows:
+            conv = dict(raw)
+            try:
+                close_at = int(conv.get("closing_at") or now_ms)
+            except (TypeError, ValueError):
+                close_at = int(now_ms)
+            reason = str(conv.get("closing_reason") or "empty")
+            self._archive_conversation_tx(
+                conn,
+                conv,
+                now_ms,
+                reason,
+                events,
+                archived_at=close_at,
+            )
 
     def _create_world_chat_tx(
         self,
@@ -387,18 +475,50 @@ class WorldChatManager:
         )
         existing_user_set = set(existing_users)
         existing_bot_set = set(existing_bots)
+        if conv.get("closing_at") is not None:
+            closing_reason = str(conv.get("closing_reason") or "")
+            if closing_reason == "ended":
+                return
+            if present_users and present_bots:
+                conn.execute(
+                    "UPDATE conversations SET closing_at = NULL, "
+                    "closing_reason = NULL, updated_at = ? WHERE id = ?",
+                    (int(now_ms), str(conv["id"])),
+                )
+                refreshed = conn.execute(
+                    "SELECT * FROM conversations WHERE id = ?",
+                    (str(conv["id"]),),
+                ).fetchone()
+                if refreshed is not None:
+                    conv = dict(refreshed)
+                self._user_conversation_events_tx(
+                    conn,
+                    conv,
+                    present_users,
+                    event_type="conversation.updated",
+                    events=events,
+                )
+                self._bot_conversation_events_tx(
+                    conn,
+                    conv,
+                    present_bots,
+                    event_type="conversation.updated",
+                    events=events,
+                )
+            else:
+                return
         if (
             not place_ok
             or not present_users
             or any(uid not in present_user_set for uid in existing_user_set)
         ):
             reason = "user_left" if existing_user_set else "empty"
-            self._archive_conversation_tx(
+            self._request_close_or_archive_tx(
                 conn, conv, now_ms, reason, events
             )
             return
         if not present_bots:
-            self._archive_conversation_tx(
+            self._request_close_or_archive_tx(
                 conn, conv, now_ms, "empty", events
             )
             return
@@ -614,7 +734,7 @@ class WorldChatManager:
         if not active_rows:
             return
         for raw in active_rows:
-            self._archive_conversation_tx(
+            self._request_close_or_archive_tx(
                 conn, dict(raw), now_ms, "ended", events
             )
         users, bots = self.place_present_actors_tx(
@@ -642,7 +762,8 @@ class WorldChatManager:
                 )
                 conn.execute(
                     "UPDATE conversations SET archived_at = ?, "
-                    "archive_reason = ?, updated_at = ? WHERE id = ? "
+                    "archive_reason = ?, closing_at = NULL, "
+                    "closing_reason = NULL, updated_at = ? WHERE id = ? "
                     "AND archived_at IS NULL",
                     (ts, str(reason), ts, str(conv["id"])),
                 )

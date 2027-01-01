@@ -105,7 +105,38 @@ def _is_heartbeat_event(event: Any) -> bool:
     return _event_type_from_meta(meta).startswith("heartbeat.")
 
 
+def _is_world_arrival_wake_meta(meta: Mapping[str, Any]) -> bool:
+    if meta.get("world_arrival_wake"):
+        return True
+    trigger = str(meta.get("trigger") or "").strip()
+    if trigger == "world.arrival.en_route_arrived":
+        return True
+    event_type = str(
+        meta.get("event_type") or meta.get("event") or ""
+    ).strip()
+    reason = str(meta.get("reason") or "").strip()
+    return event_type == "world.arrival.synced" and (
+        reason == "en_route_arrived"
+    )
+
+
+def _is_world_arrival_wake_event(event: Any) -> bool:
+    meta = _event_meta(event)
+    if _is_world_arrival_wake_meta(meta):
+        return True
+    event_type = str(
+        _event_type_from_meta(meta)
+        or _event_attr(event, "event_type", "")
+        or ""
+    ).strip()
+    return event_type == "world.arrival.synced" and str(
+        meta.get("reason") or ""
+    ).strip() == "en_route_arrived"
+
+
 def _is_world_encounter_event(event: Any) -> bool:
+    if _is_world_arrival_wake_event(event):
+        return True
     meta = _event_meta(event)
     if meta.get("world_encounter_greet"):
         return True
@@ -318,6 +349,16 @@ class BotActor:
                 getattr(
                     self.runtime_config,
                     "world_event_extract_enabled",
+                    True,
+                ),
+            )
+        )
+        self.world_user_presence_fallback_enabled = bool(
+            kwargs.get(
+                "world_user_presence_fallback_enabled",
+                getattr(
+                    self.runtime_config,
+                    "world_user_presence_fallback_enabled",
                     True,
                 ),
             )
@@ -594,6 +635,17 @@ class BotActor:
         if extractor is not None:
             try:
                 extractor.event_extract_enabled = bool(enabled)
+            except Exception:  # noqa: BLE001, S110 - optional attribute
+                pass
+
+    def set_world_user_presence_fallback_enabled(
+        self, enabled: bool
+    ) -> None:
+        self.world_user_presence_fallback_enabled = bool(enabled)
+        extractor = getattr(self, "world_fallback_extractor", None)
+        if extractor is not None:
+            try:
+                extractor.user_presence_fallback_enabled = bool(enabled)
             except Exception:  # noqa: BLE001, S110 - optional attribute
                 pass
 
@@ -882,11 +934,20 @@ class BotActor:
             or envelope.event_type
             or ""
         )
+        arrival_wake = (
+            event_name in {"world.arrival.synced", "world.arrival.en_route_arrived"}
+            or _is_world_arrival_wake_meta(raw_meta)
+            or str(raw_meta.get("trigger") or "")
+            == "world.arrival.en_route_arrived"
+        )
+        if arrival_wake and self._world_encounter_quiet_now():
+            return (0, False)
         if (
             event_name == "world.encounter.greet"
             or raw_meta.get("world_encounter_greet")
             or str(raw_meta.get("trigger") or "")
             == "world.encounter.greet"
+            or arrival_wake
         ):
             # Ephemeral lightweight opportunity: processed by the actor loop
             # without ever becoming a user message in conversation history.
@@ -1430,7 +1491,9 @@ class BotActor:
     # ------------------------------------------------------------------
     def _world_encounter_quiet_now(self, now_ms: int | None = None) -> bool:
         heartbeat = getattr(self.bot_config, "heartbeat", None)
-        if heartbeat is None:
+        if heartbeat is None or not bool(
+            getattr(heartbeat, "enabled", True)
+        ):
             return False
         start = str(
             getattr(heartbeat, "quiet_hours_start", "23:30") or "23:30"
@@ -1616,6 +1679,11 @@ class BotActor:
         channel_id: str,
         latest_meta: Mapping[str, Any],
     ) -> str | None:
+        if _is_world_arrival_wake_meta(latest_meta):
+            now_ms = _now_ms()
+            if self._world_encounter_quiet_now(now_ms):
+                return "quiet_hours"
+            return None
         world_conv_id = str(
             latest_meta.get("world_conversation_id")
             or latest_meta.get("worldConversationId")
@@ -1833,7 +1901,11 @@ class BotActor:
 
         decision: Any = None
         if world_encounter_only:
-            trigger = "world.encounter.greet"
+            trigger = (
+                "world.arrival.en_route_arrived"
+                if _is_world_arrival_wake_event(batch[-1])
+                else "world.encounter.greet"
+            )
         elif reminder_present:
             trigger = "reminder"
         elif job_event_type is not None:
@@ -2299,7 +2371,23 @@ class BotActor:
             if special_metas is not None
             else [latest_meta]
         )
-        if (
+        if _is_world_arrival_wake_meta(latest_meta):
+            place_name = str(
+                latest_meta.get("place_name")
+                or latest_meta.get("placeName")
+                or "现场"
+            ).strip() or "现场"
+            summary = str(
+                latest_meta.get("onsite_summary")
+                or latest_meta.get("onsiteSummary")
+                or ""
+            ).strip()
+            rendered += (
+                f"\n[赶路到场] 你已自动到达「{place_name}」。"
+                f"{summary} 可以自然在现场冒头打个招呼或对眼前画面做出反应；"
+                "如果觉得不必打扰也可调用 stay_silent(reason)。"
+            )
+        elif (
             latest_meta.get("world_encounter_greet")
             or str(latest_meta.get("trigger") or "")
             == "world.encounter.greet"
@@ -2739,7 +2827,11 @@ class BotActor:
                 if ctx.declined:
                     break
                 if (
-                    trigger == "world.encounter.greet"
+                    trigger
+                    in {
+                        "world.encounter.greet",
+                        "world.arrival.en_route_arrived",
+                    }
                     and ctx.sent_count > 0
                 ):
                     break
@@ -2759,7 +2851,10 @@ class BotActor:
                         reply_text = ""
                 else:
                     reply_text = ""
-            elif trigger == "world.encounter.greet":
+            elif trigger in {
+                "world.encounter.greet",
+                "world.arrival.en_route_arrived",
+            }:
                 stripped_final = str(final_text or "").strip()
                 if stripped_final:
                     fallback = await self.chat_tools.send_reply(
@@ -2837,11 +2932,23 @@ class BotActor:
                     getattr(self, "world_event_extract_enabled", True),
                 )
             )
+            user_presence_fallback_enabled = bool(
+                getattr(
+                    fallback_extractor,
+                    "user_presence_fallback_enabled",
+                    getattr(
+                        getattr(self, "runtime_config", None),
+                        "world_user_presence_fallback_enabled",
+                        True,
+                    ),
+                )
+            )
             if (
                 self.world_state_enabled
                 and (
                     self.world_fallback_enabled
                     or event_extract_enabled
+                    or user_presence_fallback_enabled
                 )
                 and fallback_extractor is not None
             ):

@@ -17,6 +17,8 @@ DEFAULT_JWT_EXPIRE_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_WORLD_PROPOSAL_TTL_MINUTES = 20
 DEFAULT_WORLD_USER_NOTE_COOLDOWN_SECONDS = 180
 DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS = 150
+DEFAULT_WORLD_EN_ROUTE_DEFAULT_SECONDS = 25
+DEFAULT_WORLD_CHAT_CLOSE_GRACE_SECONDS = 15
 
 
 def env_first(
@@ -150,6 +152,12 @@ class ServerConfig:
     world_event_ongoing_ttl_seconds: int = (
         DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS
     )
+    world_en_route_default_seconds: int = (
+        DEFAULT_WORLD_EN_ROUTE_DEFAULT_SECONDS
+    )
+    world_chat_close_grace_seconds: int = (
+        DEFAULT_WORLD_CHAT_CLOSE_GRACE_SECONDS
+    )
 
     def __post_init__(self) -> None:
         self.host = str(self.host)
@@ -176,6 +184,12 @@ class ServerConfig:
         )
         self.world_event_ongoing_ttl_seconds = max(
             30, min(600, int(self.world_event_ongoing_ttl_seconds))
+        )
+        self.world_en_route_default_seconds = max(
+            5, min(300, int(self.world_en_route_default_seconds))
+        )
+        self.world_chat_close_grace_seconds = max(
+            0, min(60, int(self.world_chat_close_grace_seconds))
         )
 
     @property
@@ -305,5 +319,15 @@ class ServerConfig:
                 source,
                 "CATCHAT_WORLD_EVENT_ONGOING_TTL_SECONDS",
                 DEFAULT_WORLD_EVENT_ONGOING_TTL_SECONDS,
+            ),
+            world_en_route_default_seconds=_env_int(
+                source,
+                "CATCHAT_WORLD_EN_ROUTE_DEFAULT_SECONDS",
+                DEFAULT_WORLD_EN_ROUTE_DEFAULT_SECONDS,
+            ),
+            world_chat_close_grace_seconds=_env_int(
+                source,
+                "CATCHAT_WORLD_CHAT_CLOSE_GRACE_SECONDS",
+                DEFAULT_WORLD_CHAT_CLOSE_GRACE_SECONDS,
             ),
         )

@@ -131,6 +131,7 @@ import com.catchat.app.ui.common.otherDirectMember
 import com.catchat.app.ui.common.parseCardPayload
 import com.catchat.app.ui.common.parseMembers
 import com.catchat.app.ui.common.parseSingleAttachment
+import com.catchat.app.ui.common.remainingClosingSeconds
 import com.catchat.app.ui.common.resolveMentionedBotIds
 import com.catchat.app.ui.common.shouldOpenMentionPicker
 import com.catchat.app.ui.common.shouldExitArchivedWorldConversation
@@ -208,11 +209,18 @@ fun ChatRoomScreen(
     val users by container.chatRepository.users.collectAsState(initial = emptyList())
     val typingMap by container.chatRepository.typingActors.collectAsState()
     val typingActors = typingMap[conversationId].orEmpty()
+    val closingConversations by container.chatRepository.closingConversations
+        .collectAsState(initial = emptyMap())
     val currentUser = remember { container.prefs.currentUser() }
     val currentUserId = currentUser?.id
     val isAdmin = currentUser?.role == "admin"
     val isGroup = conversation?.type == "group"
     val isWorldChat = isWorldConversationKind(conversation?.kind)
+    val closingState = if (isWorldChat) {
+        closingConversations[conversationId]
+    } else {
+        null
+    }
     val worldView by remember(conversationId, isWorldChat) {
         if (isWorldChat) {
             container.worldRepository.worldView
@@ -334,6 +342,30 @@ fun ChatRoomScreen(
     var selectedMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var showWorldMembersDialog by remember(conversationId) { mutableStateOf(false) }
     var archiveHandled by remember(conversationId) { mutableStateOf(false) }
+    var closingRemainingSeconds by remember(conversationId) {
+        mutableStateOf(0)
+    }
+    LaunchedEffect(closingState) {
+        if (closingState == null) {
+            closingRemainingSeconds = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            val remaining = remainingClosingSeconds(
+                closingState,
+                SystemClock.elapsedRealtime()
+            )
+            closingRemainingSeconds = remaining
+            if (remaining <= 0) {
+                delay(1_000L)
+                runCatching {
+                    container.chatRepository.refreshConversations()
+                }
+                break
+            }
+            delay(250L)
+        }
+    }
     var replyTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var viewerMessage by remember { mutableStateOf<MessageEntity?>(null) }
     var inputText by remember(conversationId) { mutableStateOf("") }
@@ -1054,6 +1086,15 @@ fun ChatRoomScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            if (isWorldChat && closingState != null) {
+                WorldChatClosingBanner(
+                    remainingSeconds = closingRemainingSeconds,
+                    onLeaveNow = {
+                        showWorldMembersDialog = false
+                        onBack()
+                    }
+                )
+            }
             if (isWorldChat && observableEvents.isNotEmpty()) {
                 WorldObservableEventsStrip(
                     events = observableEvents,
@@ -1417,6 +1458,52 @@ fun ChatRoomScreen(
             )
         }
     }
+}
+
+@Composable
+private fun WorldChatClosingBanner(
+    remainingSeconds: Int,
+    onLeaveNow: () -> Unit
+) {
+    val text = if (remainingSeconds > 0) {
+        stringResource(
+            R.string.world_chat_closing_countdown,
+            remainingSeconds
+        )
+    } else {
+        stringResource(R.string.world_chat_closing_finishing)
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        shadowElevation = 0.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                start = 12.dp,
+                end = 4.dp,
+                top = 2.dp,
+                bottom = 2.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onLeaveNow) {
+                Text(stringResource(R.string.world_chat_leave_now))
+            }
+        }
+    }
+    HorizontalDivider(
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+    )
 }
 
 @Composable

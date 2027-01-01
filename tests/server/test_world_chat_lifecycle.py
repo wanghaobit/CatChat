@@ -188,6 +188,26 @@ def _world_convs(
     ]
 
 
+def _settle_due_closing(env: Any) -> list[dict[str, Any]]:
+    """Advance just past closing_at and trigger deterministic settlement."""
+    import asyncio
+
+    db = env.app.state.db
+    row = db.conn.execute(
+        "SELECT MIN(closing_at) AS close_at FROM conversations "
+        "WHERE kind = 'world' AND archived_at IS NULL "
+        "AND closing_at IS NOT NULL"
+    ).fetchone()
+    if row is None or row["close_at"] is None:
+        return []
+    close_at = int(row["close_at"])
+    world = env.app.state.world
+    events = world.materialize_world(close_at)
+    if events:
+        asyncio.run(world._dispatch_world_events(events))
+    return events
+
+
 def _inspect(client: TestClient, admin_headers: dict[str, str]) -> dict[str, Any]:
     resp = client.get(
         "/api/admin/world/inspect", headers=admin_headers
@@ -454,9 +474,19 @@ def test_world_chat_dynamic_members_and_archive_lifecycle(
     assert memberships[0]["joined_at"] is not None
     assert memberships[0]["left_at"] is not None
 
-    # Last bots leave => empty archive; conversation hidden from lists.
+    # Last bots leave => 15s grace closing, then empty archive.
     _bot_present(client, b2, "图书馆", activity="看书")
     _bot_present(client, b3, "图书馆", activity="看书")
+    closing_convs = _world_convs(client, user)
+    assert len(closing_convs) == 1
+    assert closing_convs[0]["closingAt"] is not None
+    assert closing_convs[0]["closingReason"] == "empty"
+    assert any(
+        p.get("type") == "conversation.closing"
+        and p.get("reason") == "empty"
+        for _uid, p in env.user_calls
+    )
+    _settle_due_closing(env)
     assert _world_convs(client, user) == []
     archived_events = [
         p for _uid, p in env.user_calls
@@ -636,6 +666,16 @@ def test_user_leave_archives_and_end_activity_suppresses_no_resurrection(
         json={"action": "leave"},
     )
     assert leave.status_code == 200, leave.text
+    closing = _world_convs(client, user)
+    assert len(closing) == 1
+    assert closing[0]["closingAt"] is not None
+    assert closing[0]["closingReason"] == "user_left"
+    assert any(
+        p.get("type") == "conversation.closing"
+        and p.get("reason") == "user_left"
+        for _uid, p in env.user_calls
+    )
+    _settle_due_closing(env)
     assert _world_convs(client, user) == []
     archived = [
         p for _uid, p in env.user_calls
@@ -703,6 +743,17 @@ def test_user_leave_archives_and_end_activity_suppresses_no_resurrection(
         },
     )
     assert end.status_code == 200, end.text
+    ended_closing = _world_convs(client, user)
+    assert len(ended_closing) == 1
+    assert ended_closing[0]["closingReason"] == "ended"
+    assert ended_closing[0]["closingAt"] is not None
+    assert any(
+        p.get("type") == "conversation.closing"
+        and p.get("reason") == "ended"
+        and p.get("conversationId") == new_conv_id
+        for _uid, p in env.user_calls
+    )
+    _settle_due_closing(env)
     assert _world_convs(client, user) == []
     ended_events = [
         p for _uid, p in env.user_calls
@@ -953,6 +1004,8 @@ def test_archived_world_chat_blocks_slash_command_and_card_action(
         json={"action": "leave"},
     )
     assert leave.status_code == 200, leave.text
+    assert _world_convs(client, user) != []
+    _settle_due_closing(env)
     assert _world_convs(client, user) == []
 
     command_resp = client.post(
@@ -1110,6 +1163,7 @@ def test_bot_typing_on_archived_world_chat_returns_400(
         json={"action": "leave"},
     )
     assert leave.status_code == 200, leave.text
+    _settle_due_closing(env)
     env.user_calls.clear()
     env.broadcast_user_calls.clear()
     typing = client.post(
@@ -1127,4 +1181,166 @@ def test_bot_typing_on_archived_world_chat_returns_400(
     assert not any(
         payload.get("type") == "typing.status"
         for _users, payload in env.broadcast_user_calls
+    )
+
+def test_world_chat_closing_grace_goodbye_cancel_archive_and_disabled(
+    env: Any,
+) -> None:
+    client = env.client
+    user = _make_user(client, env.admin_headers, "grace-user", "王同学")
+    b1 = _make_bot(client, env.admin_headers, "grace-b1", "甲")
+    b2 = _make_bot(client, env.admin_headers, "grace-b2", "乙")
+    place_id = _resolve_place(client, b1, "宽限排练室")
+    _user_present(client, user, "宽限排练室")
+    _bot_present(client, b1, "宽限排练室", place_id=place_id)
+    _bot_present(client, b2, "宽限排练室", place_id=place_id)
+    conv_id = str(_world_convs(client, user)[0]["id"])
+    env.user_calls.clear()
+    env.bot_calls.clear()
+
+    leave = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "leave"},
+    )
+    assert leave.status_code == 200, leave.text
+    user_closing = [
+        payload
+        for uid, payload in env.user_calls
+        if uid == user["id"]
+        and payload.get("type") == "conversation.closing"
+    ]
+    assert user_closing
+    closing_event = user_closing[-1]
+    assert closing_event["conversationId"] == conv_id
+    assert closing_event["reason"] == "user_left"
+    assert closing_event["graceSeconds"] == 15
+    assert isinstance(closing_event["closeAt"], int)
+    close_at = int(closing_event["closeAt"])
+    assert close_at > 0
+    bot_closing = [
+        payload
+        for bid, payload in env.bot_calls
+        if bid == b1["id"]
+        and payload.get("type") == "conversation.closing"
+    ]
+    assert bot_closing and bot_closing[-1]["conversationId"] == conv_id
+    closing_convs = _world_convs(client, user)
+    assert len(closing_convs) == 1
+    assert closing_convs[0]["closingAt"] == close_at
+    assert closing_convs[0]["closingReason"] == "user_left"
+
+    # Original members can still say goodbye during the 15s grace window.
+    bot_goodbye = _post_bot_message(
+        client, b1, conv_id, "大家再见，我先撤啦"
+    )
+    user_goodbye = _post_user_message(
+        client, user, conv_id, "我也先走一步"
+    )
+    assert bot_goodbye["id"] and user_goodbye["id"]
+
+    # Returning to the same place with a bot within grace cancels closing.
+    _user_present(client, user, "宽限排练室")
+    cancelled_convs = _world_convs(client, user)
+    assert len(cancelled_convs) == 1
+    assert cancelled_convs[0]["closingAt"] is None
+    assert cancelled_convs[0]["closingReason"] is None
+    cancelled_events = [
+        payload
+        for uid, payload in env.user_calls
+        if uid == user["id"]
+        and payload.get("type") == "conversation.updated"
+        and payload.get("conversation", {}).get("id") == conv_id
+    ]
+    assert cancelled_events
+    assert cancelled_events[-1]["conversation"]["closingAt"] is None
+    assert not any(
+        payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == conv_id
+        for uid, payload in env.user_calls
+        if uid == user["id"]
+    )
+
+    # Leaving again and letting the grace deadline pass archives formally.
+    leave_again = client.put(
+        "/api/world/me",
+        headers=user["headers"],
+        json={"action": "leave"},
+    )
+    assert leave_again.status_code == 200, leave_again.text
+    row = env.app.state.db.get_conversation(conv_id)
+    close_at_2 = int(row["closing_at"])
+    _settle_due_closing(env)
+    archived_events = [
+        payload
+        for uid, payload in env.user_calls
+        if payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == conv_id
+    ]
+    assert archived_events
+    assert archived_events[-1]["reason"] == "user_left"
+    assert archived_events[-1]["archivedAt"] == close_at_2
+    archived_row = env.app.state.db.get_conversation(conv_id)
+    assert archived_row["archived_at"] == close_at_2
+    assert archived_row["archive_reason"] == "user_left"
+    assert archived_row["closing_at"] is None
+    assert all(
+        membership["left_at"] is not None
+        for membership in env.app.state.db.get_world_chat_memberships(
+            conv_id
+        )
+    )
+    for resp in (
+        client.post(
+            f"/api/conversations/{conv_id}/messages",
+            headers=user["headers"],
+            json={"type": "text", "text": "还能说吗"},
+        ),
+        client.post(
+            f"/internal/conversations/{conv_id}/messages",
+            headers=b1["headers"],
+            json={"type": "text", "text": "还能说吗"},
+        ),
+    ):
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "WORLD_CHAT_ARCHIVED"
+
+    # Admin disabling world state still archives immediately, no grace.
+    _user_present(client, user, "宽限排练室")
+    fresh_convs = _world_convs(client, user)
+    assert len(fresh_convs) == 1
+    fresh_id = str(fresh_convs[0]["id"])
+    assert fresh_id != conv_id
+    env.user_calls.clear()
+    env.bot_calls.clear()
+    disable = client.put(
+        "/api/admin/runtime/global",
+        headers=env.admin_headers,
+        json={"worldStateEnabled": False},
+    )
+    assert disable.status_code == 200, disable.text
+    fresh_row = env.app.state.db.get_conversation(fresh_id)
+    assert fresh_row["archived_at"] is not None
+    assert fresh_row["archive_reason"] == "disabled"
+    assert fresh_row["closing_at"] is None
+    assert not any(
+        payload.get("type") == "conversation.closing"
+        and payload.get("reason") == "disabled"
+        for uid, payload in env.user_calls
+    )
+    assert any(
+        payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == fresh_id
+        and payload.get("reason") == "disabled"
+        for users, payload in env.broadcast_user_calls
+    ) or any(
+        payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == fresh_id
+        and payload.get("reason") == "disabled"
+        for uid, payload in env.user_calls
+    ) or any(
+        payload.get("type") == "conversation.archived"
+        and payload.get("conversationId") == fresh_id
+        and payload.get("reason") == "disabled"
+        for bid, payload in env.bot_calls
     )

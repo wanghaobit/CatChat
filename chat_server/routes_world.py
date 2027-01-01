@@ -218,6 +218,7 @@ async def world_update_me(
         visibility=payload.visibility,
         movement_state=payload.movement_state,
         destination=payload.destination,
+        eta_seconds=payload.eta_seconds,
         home_location=payload.home_location,
         home_activity=payload.home_activity,
         routine_slots=payload.routine_slots,
@@ -225,6 +226,7 @@ async def world_update_me(
         if_not_updated_since=payload.if_not_updated_since,
         source=payload.source,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -259,6 +261,7 @@ async def world_create_proposal(
         proposer_is_user=payload.proposer_is_user,
         timezone=payload.timezone,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -288,7 +291,9 @@ async def world_respond_proposal(
         user_id=payload.user_id,
         timezone=payload.timezone,
         arrived=payload.arrived,
+        eta_seconds=payload.eta_seconds,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -323,7 +328,9 @@ async def world_user_note(
         source=payload.source,
         presence_action=payload.presence_action,
         destination=payload.destination,
+        eta_seconds=payload.eta_seconds,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -356,6 +363,7 @@ async def world_report_event(
         end_event_ids=payload.end_event_ids,
         source=payload.source,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -379,6 +387,7 @@ async def world_end_event(
         str(bot["id"]),
         event_id,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])
@@ -436,9 +445,11 @@ async def user_world_update_me(
         location=payload.location,
         activity=payload.activity,
         destination=payload.destination,
+        eta_seconds=payload.eta_seconds,
         ttl_minutes=payload.ttl_minutes,
         timezone=payload.timezone,
     )
+    world.schedule_world_timers()
     if isinstance(result, Mapping):
         await _dispatch_events(
             hub, list(result.get("events") or [])

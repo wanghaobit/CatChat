@@ -1,5 +1,6 @@
 package com.catchat.app.data.repo
 
+import android.os.SystemClock
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.ChatDao
 import com.catchat.app.data.local.ConversationEntity
@@ -54,6 +55,18 @@ data class ConversationArchivedEvent(
     val reason: String? = null,
     val archivedAt: Long? = null
 )
+
+data class ConversationClosingState(
+    val conversationId: String,
+    val reason: String?,
+    val closeAtMs: Long,
+    val graceSeconds: Int,
+    val deadlineElapsedMs: Long
+)
+
+private fun monotonicElapsedRealtimeMs(): Long =
+    runCatching { SystemClock.elapsedRealtime() }
+        .getOrElse { System.nanoTime() / 1_000_000L }
 
 fun shouldUpdateDirectTitleOnProfileEvent(
     senderType: String,
@@ -120,6 +133,11 @@ class ChatRepository(
     )
     val archivedConversations: SharedFlow<ConversationArchivedEvent> =
         _archivedConversations.asSharedFlow()
+
+    private val _closingConversations =
+        MutableStateFlow<Map<String, ConversationClosingState>>(emptyMap())
+    val closingConversations: StateFlow<Map<String, ConversationClosingState>> =
+        _closingConversations.asStateFlow()
 
     private val activeConversations = mutableSetOf<String>()
     private val slashCommandCache = mutableMapOf<String, List<SlashCommandDescriptor>>()
@@ -200,7 +218,94 @@ class ChatRepository(
             knownEmptyConversationUpdatedAt.clear()
         }
         _typingActors.value = emptyMap()
+        _closingConversations.value = emptyMap()
         _archivedConversations.resetReplayCache()
+    }
+
+    fun clearInMemoryState() {
+        resetInMemoryState()
+    }
+
+    private fun removeClosingState(conversationId: String) {
+        val id = conversationId.trim()
+        if (id.isEmpty()) return
+        if (id in _closingConversations.value) {
+            _closingConversations.value =
+                _closingConversations.value - id
+        }
+    }
+
+    private fun derivedClosingGraceSeconds(closeAtMs: Long?): Int {
+        val closeAt = closeAtMs ?: return 15
+        val remainingMs = closeAt - System.currentTimeMillis()
+        if (remainingMs <= 0L) return 1
+        return ((remainingMs + 999L) / 1000L)
+            .coerceIn(1L, 60L)
+            .toInt()
+    }
+
+    private fun handleConversationClosingEvent(event: WsEvent) {
+        val conversationId = event.conversationId
+            ?.takeIf { it.isNotBlank() }
+            ?: event.conversation?.id?.takeIf { it.isNotBlank() }
+            ?: return
+        val id = conversationId.trim()
+        val closeAtMs = event.closeAt
+            ?: event.conversation?.closingAt
+            ?: 0L
+        val graceSeconds = event.graceSeconds
+            ?.coerceIn(1, 60)
+            ?: derivedClosingGraceSeconds(closeAtMs)
+        val state = ConversationClosingState(
+            conversationId = id,
+            reason = event.reason ?: event.conversation?.closingReason,
+            closeAtMs = closeAtMs,
+            graceSeconds = graceSeconds,
+            deadlineElapsedMs = monotonicElapsedRealtimeMs() +
+                graceSeconds * 1000L
+        )
+        _closingConversations.value =
+            _closingConversations.value + (id to state)
+    }
+
+    private fun syncClosingStateFromConversation(
+        conversation: Conversation
+    ) {
+        val id = conversation.id.trim()
+        if (id.isEmpty()) return
+        if (conversation.archivedAt != null) {
+            removeClosingState(id)
+            return
+        }
+        val closingAt = conversation.closingAt
+        if (closingAt == null) {
+            removeClosingState(id)
+            return
+        }
+        val current = _closingConversations.value
+        val existing = current[id]
+        if (existing != null && existing.closeAtMs == closingAt) {
+            // Same deadline: preserve the monotonic countdown baseline,
+            // only refresh reason metadata if it changed.
+            if (existing.reason != conversation.closingReason) {
+                _closingConversations.value = current + (
+                    id to existing.copy(
+                        reason = conversation.closingReason
+                    )
+                )
+            }
+            return
+        }
+        val graceSeconds = derivedClosingGraceSeconds(closingAt)
+        val state = ConversationClosingState(
+            conversationId = id,
+            reason = conversation.closingReason,
+            closeAtMs = closingAt,
+            graceSeconds = graceSeconds,
+            deadlineElapsedMs = monotonicElapsedRealtimeMs() +
+                graceSeconds * 1000L
+        )
+        _closingConversations.value = current + (id to state)
     }
 
     suspend fun cachedConversation(conversationId: String): ConversationEntity? =
@@ -291,6 +396,7 @@ class ChatRepository(
             "conversation.created", "conversation.updated" -> {
                 handleConversationUpsertEvent(event)
             }
+            "conversation.closing" -> handleConversationClosingEvent(event)
             "conversation.archived" -> handleConversationArchivedEvent(event)
             "typing.status" -> handleTypingEvent(event)
             "bot.presence" -> {
@@ -331,6 +437,7 @@ class ChatRepository(
             )
             return
         }
+        syncClosingStateFromConversation(conversation)
         upsertConversationDto(conversation)
     }
 
@@ -354,6 +461,7 @@ class ChatRepository(
     ) {
         val id = conversationId.trim()
         if (id.isEmpty()) return
+        removeClosingState(id)
         val existing = chatDao.getConversation(id)
         if (existing != null && existing.kind != "world") return
         activeConversations.remove(id)
@@ -602,6 +710,7 @@ class ChatRepository(
     )
 
     suspend fun upsertConversationDto(conversation: Conversation) {
+        syncClosingStateFromConversation(conversation)
         val existing = chatDao.getConversation(conversation.id)
         chatDao.upsertConversation(
             conversationToEntity(conversation, existing)
@@ -736,6 +845,7 @@ class ChatRepository(
             if (worldId !in activeServerIds || local.archivedAt != null) {
                 activeConversations.remove(worldId)
                 clearTyping(worldId)
+                removeClosingState(worldId)
                 chatDao.deleteMessagesForConversation(worldId)
                 chatDao.deleteWorldConversation(worldId)
             }
@@ -753,6 +863,7 @@ class ChatRepository(
 
     suspend fun removeConversationLocally(conversationId: String) {
         activeConversations.remove(conversationId)
+        removeClosingState(conversationId)
         chatDao.deleteMessagesForConversation(conversationId)
         chatDao.deleteConversation(conversationId)
     }

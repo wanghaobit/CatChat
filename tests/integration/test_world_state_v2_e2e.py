@@ -728,6 +728,17 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
             ctx=ctx_group,
         )
         assert end_scene.get("ok") is True
+        closing_after_end = await _world_convs(http, user_headers)
+        assert closing_after_end
+        assert closing_after_end[0]["closingReason"] == "ended"
+        assert closing_after_end[0]["closingAt"] is not None
+        await _settle_closing_world_chats(
+            http,
+            chat_app,
+            clock_state,
+            bots["xiaohe"]["headers"],
+            user_headers,
+        )
         await _wait_until(
             lambda: _no_world_conversations(http, user_headers),
             timeout=8.0,
@@ -785,6 +796,16 @@ async def test_world_state_v2_stage3_full_four_role_e2e(
             json={"action": "leave"},
         )
         assert leave_user.status_code == 200, leave_user.text
+        closing_after_leave = await _world_convs(http, user_headers)
+        assert closing_after_leave
+        assert closing_after_leave[0]["closingReason"] == "user_left"
+        await _settle_closing_world_chats(
+            http,
+            chat_app,
+            clock_state,
+            bots["xiaohe"]["headers"],
+            user_headers,
+        )
         await _wait_until(
             lambda: _no_world_conversations(http, user_headers),
             timeout=8.0,
@@ -1271,6 +1292,34 @@ async def _has_world_conversation(
     http: httpx.AsyncClient, user_headers: dict[str, str]
 ) -> bool:
     return bool(await _world_convs(http, user_headers))
+
+
+async def _settle_closing_world_chats(
+    http: httpx.AsyncClient,
+    chat_app: Any,
+    clock_state: dict[str, int],
+    bot_headers: dict[str, str],
+    user_headers: dict[str, str],
+) -> None:
+    row = chat_app.state.db.conn.execute(
+        "SELECT MIN(closing_at) AS close_at FROM conversations "
+        "WHERE kind = 'world' AND archived_at IS NULL "
+        "AND closing_at IS NOT NULL"
+    ).fetchone()
+    if row is not None and row["close_at"] is not None:
+        clock_state["now"] = max(
+            int(clock_state["now"]), int(row["close_at"]) + 1_000
+        )
+        await http.get(
+            "/internal/world/view",
+            headers=bot_headers,
+            params={"timezone": TZ},
+        )
+        await http.get(
+            "/api/world/me",
+            headers=user_headers,
+            params={"timezone": TZ},
+        )
 
 
 async def _no_world_conversations(

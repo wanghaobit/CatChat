@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import time
 import uuid
@@ -16,9 +18,11 @@ from .db import ChatDatabase
 from .errors import ApiError, forbidden, not_found, validation_error
 from .world_chat import WorldChatManager
 
+logger = logging.getLogger(__name__)
+
 TIER_DEFAULT_TTL_MINUTES = {
     "transient": 15,
-    "activity": 90,
+    "activity": 120,
     "stable": 240,
 }
 TIER_MAX_TTL_MINUTES = {
@@ -466,6 +470,133 @@ def can_join_scene(
     return True, "ok"
 
 
+def _summary_member_names(raw: Any) -> list[str]:
+    names: list[str] = []
+    if not isinstance(raw, list):
+        return names
+    for item in raw:
+        if isinstance(item, Mapping):
+            name = str(
+                item.get("displayName")
+                or item.get("display_name")
+                or item.get("actorId")
+                or item.get("actor_id")
+                or item.get("id")
+                or ""
+            ).strip()
+        else:
+            name = str(item or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def format_onsite_summary(view: Mapping[str, Any] | None) -> str:
+    """Build a concise Chinese onsite witness summary from a world view."""
+
+    if not isinstance(view, Mapping):
+        return ""
+    self_view = view.get("self")
+    self_map = self_view if isinstance(self_view, Mapping) else {}
+    location = str(
+        self_map.get("location")
+        or view.get("location")
+        or ""
+    ).strip()
+    if not location or location.lower() == "unknown":
+        location = "现场"
+    parts = [f"你刚到达「{location}」。"]
+    raw_events = view.get(
+        "observableEvents", view.get("observable_events")
+    )
+    event_lines: list[str] = []
+    if isinstance(raw_events, list):
+        for raw_event in raw_events:
+            if not isinstance(raw_event, Mapping):
+                continue
+            description = str(
+                raw_event.get("description")
+                or raw_event.get("action")
+                or ""
+            ).strip()
+            if not description:
+                continue
+            actor_name = str(
+                raw_event.get("actorName")
+                or raw_event.get("actor_name")
+                or raw_event.get("actorId")
+                or raw_event.get("actor_id")
+                or ""
+            ).strip()
+            event_id = str(
+                raw_event.get("id")
+                or raw_event.get("eventId")
+                or ""
+            ).strip()
+            kind = str(raw_event.get("kind") or "ongoing").strip().lower()
+            subject = actor_name or "有人"
+            verb = "正在这里" if kind != "instant" else "在这里"
+            line = f"{subject}{verb}「{description}」"
+            if event_id:
+                line += f"[{event_id}]"
+            if line not in event_lines:
+                event_lines.append(line)
+    if event_lines:
+        parts.append("你眼前看到：" + "；".join(event_lines) + "。")
+    companions = _summary_member_names(
+        view.get("physicalCompanions", view.get("physical_companions"))
+    )
+    for name in _summary_member_names(
+        view.get("virtualCompanions", view.get("virtual_companions"))
+    ):
+        if name not in companions:
+            companions.append(name)
+    if companions:
+        parts.append("同处同伴：" + "、".join(companions) + "。")
+    raw_scenes = view.get("nearbyScenes", view.get("nearby_scenes"))
+    scene_bits: list[str] = []
+    if isinstance(raw_scenes, list):
+        for scene in raw_scenes:
+            if not isinstance(scene, Mapping):
+                continue
+            activity = str(scene.get("activity") or "").strip()
+            names = _summary_member_names(scene.get("members"))
+            if not names:
+                names = _summary_member_names(
+                    scene.get("memberNames")
+                    or scene.get("member_names")
+                )
+            if not activity and not names:
+                continue
+            bit = ""
+            if names:
+                bit += "、".join(names)
+            if activity:
+                bit += f"正在「{activity}」"
+            if bit and bit not in scene_bits:
+                scene_bits.append(bit)
+    if scene_bits:
+        parts.append("附近场景：" + "；".join(scene_bits) + "。")
+    raw_actors = view.get("nearbyActors", view.get("nearby_actors"))
+    actor_names: list[str] = []
+    if isinstance(raw_actors, list):
+        for actor in raw_actors:
+            if not isinstance(actor, Mapping):
+                continue
+            name = str(
+                actor.get("displayName")
+                or actor.get("display_name")
+                or actor.get("actorId")
+                or actor.get("actor_id")
+                or ""
+            ).strip()
+            if name and name not in actor_names:
+                actor_names.append(name)
+    if actor_names:
+        parts.append("附近还有：" + "、".join(actor_names) + "。")
+    return "".join(parts)
+
+
 class WorldStateArbitrator:
     """Single authoritative world state engine (Fog-of-War + lazy leases)."""
 
@@ -481,6 +612,9 @@ class WorldStateArbitrator:
         self.clock = clock
         self.hub = hub
         self.world_chats = WorldChatManager(db, hub)
+        self._timer_task: asyncio.Task[Any] | None = None
+        self._timer_loop: asyncio.AbstractEventLoop | None = None
+        self._timer_deadline_ms: int | None = None
 
     # ------------------------------------------------------------------
     # Clock / timezone helpers
@@ -2227,6 +2361,99 @@ class WorldStateArbitrator:
                     return True
         return False
 
+    def _eta_seconds_value(self, eta_seconds: Any = None) -> int:
+        if eta_seconds is None:
+            raw = getattr(
+                self.config, "world_en_route_default_seconds", 25
+            )
+        else:
+            raw = eta_seconds
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = int(
+                getattr(
+                    self.config, "world_en_route_default_seconds", 25
+                )
+            )
+        return max(5, min(300, value))
+
+    def _active_world_conversation_id_tx(
+        self, conn: Any, place_id: str | None
+    ) -> str | None:
+        if not place_id:
+            return None
+        chat = self.world_chats.get_active_world_chat_tx(
+            conn, str(place_id)
+        )
+        if chat is None:
+            return None
+        return str(chat.get("id") or "") or None
+
+    def _append_arrival_synced_event_tx(
+        self,
+        conn: Any,
+        actor_id: str,
+        place_id: str,
+        now_ms: int,
+        events: list[dict[str, Any]],
+        *,
+        reason: str,
+        tz_map: Mapping[Any, Any] | None = None,
+        view: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        place = self._place_row_by_id(conn, place_id)
+        if place is None:
+            return None
+        view_data = (
+            dict(view)
+            if isinstance(view, Mapping)
+            else self._build_view_tx(
+                conn, "bot", actor_id, now_ms, None, tz_map
+            )
+        )
+        summary = format_onsite_summary(view_data)
+        conversation_id = self._active_world_conversation_id_tx(
+            conn, place_id
+        )
+        co_located_user_ids: list[str] = []
+        try:
+            for item in self._actors_at_place_tx(
+                conn,
+                str(place_id),
+                now_ms,
+                tz_map,
+                exclude=("bot", str(actor_id)),
+            ):
+                if item.get("actorType") == "user":
+                    uid = str(item.get("actorId") or "").strip()
+                    if uid and uid not in co_located_user_ids:
+                        co_located_user_ids.append(uid)
+        except Exception:  # noqa: BLE001
+            co_located_user_ids = []
+        event = self._make_event(
+            "world.arrival.synced",
+            [str(actor_id)],
+            reason=str(reason),
+            view=view_data,
+            onsiteSummary=summary,
+            worldConversationId=conversation_id,
+            placeId=str(place_id),
+            placeName=str(
+                place.get("display_name")
+                or place.get("normalized_name")
+                or ""
+            ),
+            coLocatedUserIds=co_located_user_ids,
+            userId=(
+                co_located_user_ids[0]
+                if co_located_user_ids
+                else None
+            ),
+        )
+        events.append(event)
+        return event
+
     def _notify_place_transition_tx(
         self,
         conn: Any,
@@ -2242,6 +2469,7 @@ class WorldStateArbitrator:
         explicit: bool = True,
         tz_name: str | None = None,
         tz_map: Mapping[Any, Any] | None = None,
+        arrival_reason: str | None = None,
     ) -> None:
         if not explicit:
             return
@@ -2448,6 +2676,37 @@ class WorldStateArbitrator:
         self.world_chats.reconcile_world_chats_tx(
             conn, now_ms, events
         )
+        if (
+            actor_type == "bot"
+            and arrived
+            and new_place is not None
+            and new_open
+        ):
+            try:
+                arrival_view = self._build_view_tx(
+                    conn, "bot", actor_id, now_ms, tz_name, tz_map
+                )
+                observable = arrival_view.get("observableEvents") or []
+                others = self._actors_at_place_tx(
+                    conn,
+                    str(new_place["id"]),
+                    now_ms,
+                    tz_map,
+                    exclude=("bot", actor_id),
+                )
+                if observable or others:
+                    self._append_arrival_synced_event_tx(
+                        conn,
+                        actor_id,
+                        str(new_place["id"]),
+                        now_ms,
+                        events,
+                        reason=arrival_reason or "arrived",
+                        tz_map=tz_map,
+                        view=arrival_view,
+                    )
+            except Exception:  # noqa: BLE001, S110 - arrival sync best effort
+                pass
         _ = (actor_key, place_changed)
 
     def _emit_place_user_view_events_tx(
@@ -2608,7 +2867,7 @@ class WorldStateArbitrator:
     ) -> tuple[str | None, str]:
         conn.execute(
             "UPDATE world_actors SET place_id = NULL, "
-            "place_arrived_at = NULL "
+            "place_arrived_at = NULL, en_route_arrive_at = NULL "
             "WHERE actor_type = ? AND actor_id = ?",
             (actor_type, actor_id),
         )
@@ -3240,6 +3499,312 @@ class WorldStateArbitrator:
                 "events": events,
             }
 
+    def _sync_en_route_arrivals_tx(
+        self,
+        conn: Any,
+        now_ms: int,
+        tz_map: Mapping[Any, Any] | None,
+        events: list[dict[str, Any]],
+    ) -> None:
+        rows = conn.execute(
+            "SELECT * FROM world_actors "
+            "WHERE movement_state = 'en_route' "
+            "AND en_route_arrive_at IS NOT NULL "
+            "AND en_route_arrive_at <= ? "
+            "ORDER BY en_route_arrive_at ASC, actor_type ASC, actor_id ASC",
+            (int(now_ms),),
+        ).fetchall()
+        for raw in rows:
+            actor = dict(raw)
+            actor_type = str(actor.get("actor_type") or "")
+            actor_id = str(actor.get("actor_id") or "")
+            if actor_type not in {"user", "bot"} or not actor_id:
+                continue
+            destination_location = str(
+                actor.get("destination_location") or ""
+            ).strip()
+            destination_place_id = str(
+                actor.get("destination_place_id") or ""
+            ).strip()
+            dest_place = (
+                self._place_row_by_id(conn, destination_place_id)
+                if destination_place_id
+                else None
+            )
+            if dest_place is None and destination_location:
+                dest_place = self.resolve_or_create_place_tx(
+                    conn,
+                    self._actor_key(actor_type, actor_id),
+                    destination_location,
+                    now_ms,
+                )
+            new_place_id = (
+                str(dest_place["id"]) if dest_place is not None else None
+            )
+            loc_value = (
+                destination_location
+                or str(
+                    (dest_place or {}).get("display_name") or ""
+                ).strip()
+                or str(actor.get("personal_location") or "").strip()
+                or "unknown"
+            )
+            act_value = str(
+                actor.get("personal_activity") or ""
+            ).strip()
+            if not act_value or act_value.lower() in {
+                "unknown",
+                "在路上",
+            }:
+                act_value = "在场"
+            old_place_id = (
+                str(actor.get("place_id"))
+                if actor.get("place_id")
+                else None
+            )
+            conn.execute(
+                "UPDATE world_actors SET movement_state = 'present', "
+                "place_id = ?, personal_location = ?, "
+                "personal_activity = ?, place_arrived_at = ?, "
+                "destination_place_id = NULL, destination_location = NULL, "
+                "en_route_arrive_at = NULL, updated_at = ?, "
+                "tier = CASE WHEN tier = 'unknown' THEN 'activity' "
+                "ELSE tier END WHERE actor_type = ? AND actor_id = ?",
+                (
+                    new_place_id,
+                    loc_value,
+                    act_value,
+                    int(now_ms),
+                    int(now_ms),
+                    actor_type,
+                    actor_id,
+                ),
+            )
+            self._insert_transition(
+                conn,
+                now_ms,
+                actor_type,
+                actor_id,
+                "en_route_arrived",
+                summary=f"已到达{loc_value}",
+                detail={
+                    "location": loc_value,
+                    "placeId": new_place_id,
+                    "reason": "en_route_arrived",
+                },
+            )
+            self._mark_proposal_arrivals_tx(
+                conn,
+                actor_type,
+                actor_id,
+                loc_value,
+                new_place_id,
+                now_ms,
+                tz_map,
+                events,
+            )
+            self._notify_place_transition_tx(
+                conn,
+                actor_type,
+                actor_id,
+                old_place_id,
+                "en_route",
+                new_place_id,
+                "present",
+                now_ms,
+                events,
+                explicit=True,
+                tz_map=tz_map,
+                arrival_reason="en_route_arrived",
+            )
+            if (
+                actor_type == "bot"
+                and new_place_id
+                and dest_place is not None
+            ):
+                already_emitted = any(
+                    isinstance(ev, Mapping)
+                    and str(ev.get("type") or "") == "world.arrival.synced"
+                    and actor_id
+                    in [
+                        str(item)
+                        for item in (
+                            ev.get("botIds")
+                            or ev.get("recipientBotIds")
+                            or []
+                        )
+                    ]
+                    for ev in events
+                )
+                if not already_emitted:
+                    self._append_arrival_synced_event_tx(
+                        conn,
+                        actor_id,
+                        new_place_id,
+                        now_ms,
+                        events,
+                        reason="en_route_arrived",
+                        tz_map=tz_map,
+                    )
+        if rows:
+            self.world_chats.reconcile_world_chats_tx(
+                conn, now_ms, events
+            )
+
+    def _next_world_deadline_ms(self) -> int | None:
+        try:
+            with self.db._db_lock:
+                row = self.db.conn.execute(
+                    "SELECT MIN(deadline) AS deadline FROM ("
+                    "SELECT en_route_arrive_at AS deadline "
+                    "FROM world_actors WHERE movement_state = 'en_route' "
+                    "AND en_route_arrive_at IS NOT NULL "
+                    "UNION ALL "
+                    "SELECT closing_at AS deadline FROM conversations "
+                    "WHERE kind = 'world' AND archived_at IS NULL "
+                    "AND closing_at IS NOT NULL "
+                    "UNION ALL "
+                    "SELECT expires_at AS deadline FROM world_events "
+                    "WHERE status = 'active' AND expires_at IS NOT NULL"
+                    ")"
+                ).fetchone()
+        except Exception:  # noqa: BLE001
+            return None
+        if row is None or row["deadline"] is None:
+            return None
+        try:
+            return int(row["deadline"])
+        except (TypeError, ValueError):
+            return None
+
+    def schedule_world_timers(
+        self, now_ms: int | None = None
+    ) -> asyncio.Task[Any] | None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        deadline = self._next_world_deadline_ms()
+        if deadline is None:
+            return None
+        existing = self._timer_task
+        if (
+            existing is not None
+            and not existing.done()
+            and self._timer_loop is loop
+            and self._timer_deadline_ms is not None
+            and self._timer_deadline_ms <= deadline
+        ):
+            return existing
+        if existing is not None and not existing.done():
+            existing.cancel()
+        now = self._now(now_ms)
+        delay = max(0.0, float(deadline - now) / 1000.0)
+        self._timer_loop = loop
+        self._timer_deadline_ms = deadline
+        task = loop.create_task(
+            self._run_world_timer_once(delay),
+            name="world-state-timers",
+        )
+        self._timer_task = task
+        return task
+
+    async def _run_world_timer_once(self, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self.tick_world_timers()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("world timer tick failed: %s", exc)
+        finally:
+            try:
+                if self._timer_task is asyncio.current_task():
+                    self._timer_task = None
+                    self._timer_deadline_ms = None
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    async def _dispatch_world_events(
+        self, events: list[dict[str, Any]] | None
+    ) -> None:
+        hub = self.hub
+        if hub is None:
+            return
+        for event in events or []:
+            if not isinstance(event, Mapping):
+                continue
+            bot_recipients = (
+                event.get("botIds")
+                or event.get("recipientBotIds")
+                or []
+            )
+            if isinstance(bot_recipients, str):
+                bot_recipients = [bot_recipients]
+            user_recipients = (
+                event.get("userIds")
+                or event.get("recipientUserIds")
+                or []
+            )
+            if isinstance(user_recipients, str):
+                user_recipients = [user_recipients]
+            payload = {
+                key: value
+                for key, value in event.items()
+                if key
+                not in {
+                    "botIds",
+                    "recipientBotIds",
+                    "userIds",
+                    "recipientUserIds",
+                }
+            }
+            for bot_id in bot_recipients:
+                bot_key = str(bot_id or "").strip()
+                sender = getattr(hub, "send_to_bot", None)
+                if bot_key and callable(sender):
+                    try:
+                        result = sender(bot_key, payload)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+            for user_id in user_recipients:
+                user_key = str(user_id or "").strip()
+                sender = getattr(hub, "send_to_user", None)
+                if user_key and callable(sender):
+                    try:
+                        result = sender(user_key, payload)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+
+    async def tick_world_timers(
+        self, now_ms: int | None = None
+    ) -> list[dict[str, Any]]:
+        now = self._now(now_ms)
+        with self.db._db_lock, self.db.conn:
+            events = self._materialize_tx(self.db.conn, now)
+        await self._dispatch_world_events(events)
+        self.schedule_world_timers(now_ms=now)
+        return events
+
+    async def shutdown_world_timers(self) -> None:
+        task = self._timer_task
+        self._timer_task = None
+        self._timer_deadline_ms = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    cancel_world_timers = shutdown_world_timers
+
     def _materialize_tx(
         self,
         conn: Any,
@@ -3248,12 +3813,15 @@ class WorldStateArbitrator:
     ) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
 
-        # 0) Expire short-lived observable world events.
+        # 0) Expire short-lived observable world events + settle closing chats.
         conn.execute(
             "UPDATE world_events SET status = 'ended', "
             "ended_at = expires_at "
             "WHERE status = 'active' AND expires_at <= ?",
             (int(now_ms),),
+        )
+        self.world_chats.settle_closing_chats_tx(
+            conn, now_ms, events
         )
 
         # 1) Expire waiting proposals.
@@ -3695,6 +4263,9 @@ class WorldStateArbitrator:
                         "present",
                         now_ms,
                     )
+        self._sync_en_route_arrivals_tx(
+            conn, now_ms, tz_map, events
+        )
         self.world_chats.reconcile_world_chats_tx(
             conn, now_ms, events
         )
@@ -3707,7 +4278,9 @@ class WorldStateArbitrator:
     ) -> list[dict[str, Any]]:
         now = self._now(now_ms)
         with self.db._db_lock, self.db.conn:
-            return self._materialize_tx(self.db.conn, now, tz_map)
+            events = self._materialize_tx(self.db.conn, now, tz_map)
+        self.schedule_world_timers(now_ms=now)
+        return events
 
     # ------------------------------------------------------------------
     # Fog-of-War projection
@@ -4503,6 +5076,7 @@ class WorldStateArbitrator:
         visibility: str | None = None,
         movement_state: str | None = None,
         destination: str | None = None,
+        eta_seconds: int | None = None,
         home_location: str | None = None,
         home_activity: str | None = None,
         routine_slots: list[dict[str, Any]] | None = None,
@@ -4786,6 +5360,8 @@ class WorldStateArbitrator:
                     if source_value == "fallback"
                     else "authoritative"
                 )
+                eta_value = self._eta_seconds_value(eta_seconds)
+                en_route_arrive_at = now + eta_value * 1000
                 conn.execute(
                     "UPDATE world_actors SET personal_location = ?, "
                     "personal_activity = ?, tier = ?, confidence = ?, "
@@ -4793,6 +5369,7 @@ class WorldStateArbitrator:
                     "prev_stable_activity = NULL, last_transition_note = '', "
                     "place_id = NULL, movement_state = 'en_route', "
                     "destination_place_id = ?, destination_location = ?, "
+                    "en_route_arrive_at = ?, "
                     "transient_location = NULL, transient_activity = NULL, "
                     "transient_expires_at = NULL, updated_at = ?, "
                     "expires_at = ? WHERE actor_type = ? AND actor_id = ?",
@@ -4803,6 +5380,7 @@ class WorldStateArbitrator:
                         confidence,
                         dest_place["id"] if dest_place is not None else None,
                         dest_value or None,
+                        en_route_arrive_at,
                         now,
                         expires_at,
                         actor_type,
@@ -4823,6 +5401,8 @@ class WorldStateArbitrator:
                             if dest_place is not None
                             else None
                         ),
+                        "etaSeconds": eta_value,
+                        "enRouteArriveAt": en_route_arrive_at,
                     },
                 )
                 new_place_id = None
@@ -4840,6 +5420,19 @@ class WorldStateArbitrator:
                         now,
                         events,
                         reason="scene_action_leave",
+                    )
+                    row = self._ensure_actor_row(
+                        conn, actor_type, actor_id, now
+                    )
+                if str(row.get("movement_state") or "") == "en_route":
+                    # Cancelling a trip clears any pending auto-arrival.
+                    conn.execute(
+                        "UPDATE world_actors SET movement_state = 'present', "
+                        "destination_place_id = NULL, "
+                        "destination_location = NULL, "
+                        "en_route_arrive_at = NULL, updated_at = ? "
+                        "WHERE actor_type = ? AND actor_id = ?",
+                        (now, actor_type, actor_id),
                     )
                     row = self._ensure_actor_row(
                         conn, actor_type, actor_id, now
@@ -4905,6 +5498,7 @@ class WorldStateArbitrator:
                     conn.execute(
                         "UPDATE world_actors SET transient_location = ?, "
                         "transient_activity = ?, transient_expires_at = ?, "
+                        "en_route_arrive_at = NULL, "
                         "updated_at = ? WHERE actor_type = ? AND actor_id = ?",
                         (
                             loc_value,
@@ -5010,7 +5604,8 @@ class WorldStateArbitrator:
                         "last_transition_note = '', place_id = ?, "
                         "movement_state = 'present', "
                         "destination_place_id = NULL, "
-                        "destination_location = NULL, updated_at = ?, "
+                        "destination_location = NULL, "
+                        "en_route_arrive_at = NULL, updated_at = ?, "
                         "expires_at = ?, transient_location = NULL, "
                         "transient_activity = NULL, "
                         "transient_expires_at = NULL "
@@ -5183,10 +5778,19 @@ class WorldStateArbitrator:
             view = self._build_view_tx(
                 conn, actor_type, actor_id, now, timezone
             )
+            onsite_summary = format_onsite_summary(view)
+            world_conversation_id = (
+                self._active_world_conversation_id_tx(
+                    conn, view.get("placeId")
+                )
+            )
+            self.schedule_world_timers(now_ms=now)
             left_scene_id = left_physical or left_virtual
             return {
                 **view,
                 "view": view,
+                "onsiteSummary": onsite_summary,
+                "worldConversationId": world_conversation_id,
                 "ok": True,
                 "ignored": False,
                 "leftSceneId": left_scene_id,
@@ -6437,6 +7041,7 @@ class WorldStateArbitrator:
         now_ms: int,
         tz_map: Mapping[Any, Any] | None,
         events: list[dict[str, Any]],
+        eta_seconds: int | None = None,
     ) -> None:
         row = self._ensure_actor_row(conn, actor_type, actor_id, now_ms)
         old_place_id, old_movement = self._snapshot_actor_place_tx(
@@ -6487,6 +7092,8 @@ class WorldStateArbitrator:
             ttl_minutes = 90
         expires_at = now_ms + ttl_minutes * 60 * 1000
         loc_value = location or "unknown"
+        eta_value = self._eta_seconds_value(eta_seconds)
+        en_route_arrive_at = now_ms + eta_value * 1000
         conn.execute(
             "UPDATE world_actors SET personal_location = ?, "
             "personal_activity = '在路上', tier = 'activity', "
@@ -6494,6 +7101,7 @@ class WorldStateArbitrator:
             "prev_stable_activity = NULL, last_transition_note = '', "
             "place_id = NULL, movement_state = 'en_route', "
             "destination_place_id = ?, destination_location = ?, "
+            "en_route_arrive_at = ?, "
             "transient_location = NULL, transient_activity = NULL, "
             "transient_expires_at = NULL, updated_at = ?, expires_at = ? "
             "WHERE actor_type = ? AND actor_id = ?",
@@ -6501,6 +7109,7 @@ class WorldStateArbitrator:
                 loc_value,
                 dest_place["id"] if dest_place is not None else None,
                 location or None,
+                en_route_arrive_at,
                 now_ms,
                 expires_at,
                 actor_type,
@@ -6521,6 +7130,8 @@ class WorldStateArbitrator:
                     dest_place["id"] if dest_place is not None else None
                 ),
                 "arrived": False,
+                "etaSeconds": eta_value,
+                "enRouteArriveAt": en_route_arrive_at,
             },
         )
         self._notify_place_transition_tx(
@@ -6536,6 +7147,7 @@ class WorldStateArbitrator:
             explicit=True,
             tz_map=tz_map,
         )
+        self.schedule_world_timers(now_ms=now_ms)
 
     def _mark_proposal_arrivals_tx(
         self,
@@ -6653,6 +7265,7 @@ class WorldStateArbitrator:
         user_id: str | None = None,
         timezone: str | None = None,
         arrived: bool = True,
+        eta_seconds: int | None = None,
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         now = self._now(now_ms)
@@ -6883,6 +7496,7 @@ class WorldStateArbitrator:
                     now,
                     tz_map,
                     events,
+                    eta_seconds=eta_seconds,
                 )
                 proposal_row_after = conn.execute(
                     "SELECT * FROM world_proposals WHERE id = ?",
@@ -7191,6 +7805,7 @@ class WorldStateArbitrator:
         events: list[dict[str, Any]],
         place_id: str | None = None,
         place_scope: str | None = None,
+        eta_seconds: int | None = None,
     ) -> dict[str, Any]:
         now_dt = int(now)
         actor_type = "user"
@@ -7255,6 +7870,7 @@ class WorldStateArbitrator:
                 "prev_stable_activity = NULL, last_transition_note = '', "
                 "place_id = ?, movement_state = 'present', "
                 "destination_place_id = NULL, destination_location = NULL, "
+                "en_route_arrive_at = NULL, "
                 "transient_location = NULL, transient_activity = NULL, "
                 "transient_expires_at = NULL, updated_at = ?, expires_at = ? "
                 "WHERE actor_type = 'user' AND actor_id = ?",
@@ -7323,6 +7939,8 @@ class WorldStateArbitrator:
             )
             stored_location = location or dest_text or "unknown"
             stored_activity = activity or "在路上"
+            eta_value = self._eta_seconds_value(eta_seconds)
+            en_route_arrive_at = now_dt + eta_value * 1000
             conn.execute(
                 "UPDATE world_actors SET personal_location = ?, "
                 "personal_activity = ?, tier = 'activity', "
@@ -7330,6 +7948,7 @@ class WorldStateArbitrator:
                 "prev_stable_activity = NULL, last_transition_note = '', "
                 "place_id = NULL, movement_state = 'en_route', "
                 "destination_place_id = ?, destination_location = ?, "
+                "en_route_arrive_at = ?, "
                 "transient_location = NULL, transient_activity = NULL, "
                 "transient_expires_at = NULL, updated_at = ?, expires_at = ? "
                 "WHERE actor_type = 'user' AND actor_id = ?",
@@ -7339,6 +7958,7 @@ class WorldStateArbitrator:
                     confidence,
                     dest_place["id"] if dest_place is not None else None,
                     dest_text or None,
+                    en_route_arrive_at,
                     now_dt,
                     expires_at,
                     user_id,
@@ -7364,6 +7984,8 @@ class WorldStateArbitrator:
                         if dest_place is not None
                         else None
                     ),
+                    "etaSeconds": eta_value,
+                    "enRouteArriveAt": en_route_arrive_at,
                 },
             )
             new_place_id = None
@@ -7394,6 +8016,7 @@ class WorldStateArbitrator:
                 "prev_stable_activity = NULL, last_transition_note = '', "
                 "place_id = NULL, movement_state = 'unknown', "
                 "destination_place_id = NULL, destination_location = NULL, "
+                "en_route_arrive_at = NULL, "
                 "transient_location = NULL, transient_activity = NULL, "
                 "transient_expires_at = NULL, updated_at = ?, "
                 "expires_at = NULL WHERE actor_type = 'user' "
@@ -7446,6 +8069,7 @@ class WorldStateArbitrator:
         )
         updated = self._fetch_actor(conn, actor_type, user_id)
         assert updated is not None
+        self.schedule_world_timers(now_ms=now_dt)
         return {
             "actorType": actor_type,
             "actorId": user_id,
@@ -7470,6 +8094,7 @@ class WorldStateArbitrator:
         location: str | None = None,
         activity: str | None = None,
         destination: str | None = None,
+        eta_seconds: int | None = None,
         ttl_minutes: int | None = None,
         timezone: str | None = None,
         now_ms: int | None = None,
@@ -7537,6 +8162,7 @@ class WorldStateArbitrator:
                 source_value="tool",
                 timezone=timezone,
                 events=events,
+                eta_seconds=eta_seconds,
             )
             view = self._build_user_view_payload_tx(
                 conn, target_user_id, now, timezone
@@ -7568,6 +8194,7 @@ class WorldStateArbitrator:
         timezone: str | None = None,
         presence_action: str = "present",
         destination: str | None = None,
+        eta_seconds: int | None = None,
         place_id: str | None = None,
         place_scope: str | None = None,
         now_ms: int | None = None,
@@ -7724,6 +8351,7 @@ class WorldStateArbitrator:
                 events=events,
                 place_id=place_id,
                 place_scope=place_scope,
+                eta_seconds=eta_seconds,
             )
             conn.execute(
                 "UPDATE world_actors SET last_source_message_id = ?, "

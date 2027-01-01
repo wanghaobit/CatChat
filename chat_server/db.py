@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS conversations (
             'user_left', 'empty', 'ended', 'disabled'
         )
     ),
+    closing_at INTEGER,
+    closing_reason TEXT,
     created_by TEXT NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -291,6 +293,7 @@ CREATE TABLE IF NOT EXISTS world_actors (
     transient_activity TEXT,
     transient_expires_at INTEGER,
     place_arrived_at INTEGER,
+    en_route_arrive_at INTEGER,
     updated_at INTEGER NOT NULL,
     expires_at INTEGER,
     PRIMARY KEY (actor_type, actor_id)
@@ -503,6 +506,8 @@ class ChatDatabase:
             ("world_place_id", "TEXT"),
             ("archived_at", "INTEGER"),
             ("archive_reason", "TEXT"),
+            ("closing_at", "INTEGER"),
+            ("closing_reason", "TEXT"),
         )
         for column, definition in definitions:
             if column not in columns:
@@ -629,6 +634,7 @@ class ChatDatabase:
                 ("destination_location", "TEXT"),
                 ("last_encounter_greet_at", "INTEGER"),
                 ("place_arrived_at", "INTEGER"),
+                ("en_route_arrive_at", "INTEGER"),
             ):
                 if column not in actor_columns:
                     self.conn.execute(
@@ -665,6 +671,7 @@ class ChatDatabase:
             ("source_conversation_id", "TEXT"),
             ("last_source_message_ts", "INTEGER"),
             ("place_arrived_at", "INTEGER"),
+            ("en_route_arrive_at", "INTEGER"),
         ):
             if column not in columns:
                 self.conn.execute(
@@ -884,6 +891,7 @@ class ChatDatabase:
                 ("destination_location", "TEXT"),
                 ("last_encounter_greet_at", "INTEGER"),
                 ("place_arrived_at", "INTEGER"),
+                ("en_route_arrive_at", "INTEGER"),
             ):
                 if column not in world_actor_columns:
                     self.conn.execute(

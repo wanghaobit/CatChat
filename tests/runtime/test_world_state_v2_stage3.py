@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1122,5 +1123,242 @@ async def test_event_extraction_never_uses_user_message_id_as_source(
             adapter.report_calls[-1]["sourceMessageId"]
             == "bot-msg-explicit"
         )
+    finally:
+        store.close()
+
+class _PresenceAdapter(_EventAdapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.update_calls: list[dict[str, Any]] = []
+        self.presence_response: dict[str, Any] = {
+            "ok": True,
+            "view": {
+                "enabled": True,
+                "placeId": "place:301",
+                "nowMs": 1_800_000_000_000,
+                "self": {
+                    "location": "301实验室",
+                    "placeId": "place:301",
+                },
+                "observableEvents": [],
+            },
+            "onsiteSummary": "你刚到达「301实验室」。",
+            "worldConversationId": "conv-world-1",
+        }
+
+    async def get_world_places(self) -> Any:
+        return {
+            "placesVersion": 1,
+            "places": [
+                {
+                    "id": "place:301",
+                    "name": "301实验室",
+                    "standardName": "301实验室",
+                    "scope": "local",
+                    "visibility": "open",
+                    "aliases": [],
+                }
+            ],
+        }
+
+    async def update_my_presence(
+        self, payload: Any = None, **kwargs: Any
+    ) -> Any:
+        fields: dict[str, Any] = {}
+        if isinstance(payload, Mapping):
+            fields.update(payload)
+        fields.update(kwargs)
+        self.update_calls.append(fields)
+        return dict(self.presence_response)
+
+
+class _CaptureNoteTools:
+    def __init__(self) -> None:
+        self.note_calls: list[dict[str, Any]] = []
+        self.update_calls: list[dict[str, Any]] = []
+
+    async def note_user_presence(self, **kwargs: Any) -> Any:
+        self.note_calls.append(kwargs)
+        return {
+            "ok": True,
+            "deduplicated": False,
+            "ignored": False,
+            "placeId": "place:301",
+            "movementState": "present",
+        }
+
+    async def update_my_presence(self, **kwargs: Any) -> Any:
+        self.update_calls.append(kwargs)
+        return {"ok": True}
+
+
+async def test_update_my_presence_schema_and_onsite_summary_cache(
+    tmp_path: Path,
+) -> None:
+    workspace, store, bot = _workspace_store(tmp_path)
+    adapter = _PresenceAdapter()
+    try:
+        props = TOOL_SCHEMAS["update_my_presence"][1]["properties"]
+        assert "tier" not in props
+        assert "leave_scene" not in props
+        assert "leave_mode" not in props
+        for key in (
+            "location",
+            "activity",
+            "movement_state",
+            "destination",
+            "eta_seconds",
+            "ttl_minutes",
+            "scene_action",
+            "visibility",
+            "home_location",
+            "home_activity",
+            "routine_slots",
+        ):
+            assert key in props
+        note_desc = TOOL_SCHEMAS["note_user_presence"][0]
+        assert "Default-No" not in note_desc
+        assert "务必" in note_desc
+        assert "note_user_presence" in note_desc or "此工具" in note_desc
+        registry = ToolRegistry(
+            workspace=workspace,
+            store=store,
+            bot_config=bot,
+            enable_world_state=True,
+            adapters={"catchat": adapter},
+        )
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+        )
+        result = json.loads(
+            await registry.execute(
+                "update_my_presence",
+                json.dumps(
+                    {
+                        "location": "301实验室",
+                        "activity": "做实验",
+                    },
+                    ensure_ascii=False,
+                ),
+                ctx,
+            )
+        )
+        assert result["ok"] is True
+        assert result["onsite_summary"].startswith("你刚到达「301实验室」")
+        assert adapter.update_calls
+        call = adapter.update_calls[-1]
+        assert call.get("location") == "301实验室"
+        assert call.get("tier") is None
+        expected_view = adapter.presence_response["view"]
+        assert adapter.world_view == expected_view
+        assert adapter._world_view_cache == expected_view
+    finally:
+        store.close()
+
+
+async def test_user_presence_fallback_writes_without_session_events(
+    tmp_path: Path,
+) -> None:
+    _workspace, store, bot = _workspace_store(tmp_path)
+    tools = _CaptureNoteTools()
+    triage = _TriageLLM(
+        {
+            "has_user_presence": True,
+            "presence_action": "present",
+            "location": "301 实验室",
+            "activity": "做实验",
+            "reason": "用户明说我到 301 实验室了",
+        }
+    )
+    actor = SimpleNamespace(
+        bot_config=bot,
+        bot_id=bot.id,
+        display_name=bot.display_name,
+        store=store,
+        triage_llm=triage,
+        world_tools=tools,
+        adapters={},
+        runtime_config=SimpleNamespace(
+            world_state_enabled=True,
+            world_fallback_enabled=False,
+            world_user_presence_fallback_enabled=True,
+        ),
+        llm_config=SimpleNamespace(triage_model="triage"),
+        effective_timezone=lambda: TZ,
+    )
+    try:
+        store.create_epoch("ZONE-A", "ZONE-B", 0)
+        before_events = store.count_events()
+        extractor = WorldFallbackExtractor(actor, store=store)
+        assert extractor.fallback_enabled is False
+        assert extractor.user_presence_fallback_enabled is True
+        ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            batch_events=[
+                {
+                    "sender_type": "user",
+                    "sender_id": "u-1",
+                    "external_msg_id": "msg-301",
+                    "content": "我到 301 实验室了",
+                }
+            ],
+        )
+        task = extractor.maybe_schedule(
+            ctx=ctx,
+            bot_text="好的，我等你",
+            user_text="我到 301 实验室了",
+            turn_start_ms=1_800_000_000_000,
+            user_id="u-1",
+            source_message_id="msg-301",
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert task is not None
+        await extractor.wait_for_pending()
+        assert len(tools.note_calls) == 1
+        call = tools.note_calls[0]
+        assert call["location"] == "301 实验室"
+        assert call["activity"] == "做实验"
+        assert call["user_id"] == "u-1"
+        assert call["source"] == "fallback"
+        assert call["presence_action"] == "present"
+        assert store.count_events() == before_events
+        audits = store.list_audit_logs(event_type="world_fallback")
+        assert any(
+            item["detail"].get("action") == "user_presence_fallback"
+            and item["detail"].get("applied") is True
+            for item in audits
+        )
+        assert any(
+            item["detail"].get("purpose")
+            == "world_user_presence_fallback"
+            for item in store.list_audit_logs(event_type="ephemeral_decision")
+        )
+
+        # If the Bot already called note_user_presence, no fallback is queued.
+        notified_ctx = TurnContext(
+            channel_type=CHANNEL_GROUP,
+            channel_id="conv-1",
+            channel_label="群聊「测试」",
+            batch_events=list(ctx.batch_events),
+            note_user_presence_called=True,
+        )
+        skipped = extractor.maybe_schedule(
+            ctx=notified_ctx,
+            bot_text="好的，我等你",
+            user_text="我到 301 实验室了",
+            turn_start_ms=1_800_000_000_001,
+            user_id="u-1",
+            source_message_id="msg-301",
+            conversation_id="conv-1",
+            channel_type=CHANNEL_GROUP,
+        )
+        assert skipped is None
+        await extractor.wait_for_pending()
+        assert len(tools.note_calls) == 1
     finally:
         store.close()

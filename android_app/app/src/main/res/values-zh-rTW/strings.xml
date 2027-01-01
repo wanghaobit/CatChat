@@ -624,6 +624,10 @@
     <string name="world_chat_archived_empty">現場已無同伴，臨時群已封存</string>
     <string name="world_chat_archived_disabled">共享世界狀態已關閉，臨時群已封存</string>
     <string name="world_chat_archived_unknown">現場臨時群已封存</string>
+    <string name="world_chat_closing_countdown">現場聊將在 %1$d 秒後解散</string>
+    <string name="world_chat_closing_finishing">現場聊即將解散…</string>
+    <string name="world_chat_leave_now">立即離開</string>
+    <string name="world_chat_closing_badge">即將解散</string>
     <string name="world_observable_title">現場動態</string>
     <string name="world_chat_observable_prefix">現場動態</string>
 </resources>

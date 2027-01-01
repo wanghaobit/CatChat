@@ -155,3 +155,99 @@ async def test_catchat_adapter_retry_emergency_breaker_and_image_media(
         for log in audits
     )
     store.close()
+
+@pytest.mark.asyncio
+async def test_world_arrival_synced_updates_cache_notice_and_wake(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "bot-arrival")
+    actor = SinkActor(store)
+    bot = BotConfig(
+        id="xiaohe",
+        display_name="苏禾",
+        account_id="xiaohe",
+        bot_token="secret-token",
+        bio="测试",
+        heartbeat={"enabled": False},
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        adapter = CatChatAdapter(
+            bot_config=bot,
+            chat_server_url="http://gateway.test",
+            actor=actor,
+            http_client=client,
+        )
+        adapter._conversation_labels["world-conv-1"] = "现场临时群「301实验室」"
+
+        async def _noop_refresh(_conv_id: str) -> None:
+            return None
+
+        adapter._refresh_conversation_cache = _noop_refresh  # type: ignore[method-assign]
+        view = {
+            "enabled": True,
+            "placeId": "place:301",
+            "nowMs": 1_800_000_000_000,
+            "self": {"location": "301实验室"},
+            "observableEvents": [
+                {
+                    "id": "we_001",
+                    "actorName": "苏禾",
+                    "description": "抱住了南枝",
+                    "expiresAt": 1_800_000_150_000,
+                }
+            ],
+        }
+        summary = "你刚到达「301实验室」。你眼前看到：苏禾正在这里「抱住了南枝」[we_001]。"
+        frame = {
+            "type": "world.arrival.synced",
+            "reason": "en_route_arrived",
+            "view": view,
+            "onsiteSummary": summary,
+            "worldConversationId": "world-conv-1",
+            "placeId": "place:301",
+            "placeName": "301实验室",
+        }
+        await adapter._handle_raw(json.dumps(frame))
+        assert adapter.world_view == view
+        assert adapter._world_view_cache == view
+        assert any(
+            summary in str(notice.text if hasattr(notice, "text") else notice)
+            for notice in adapter.recent_world_notices
+        )
+        assert any(
+            log["event_type"] == "world_ws_event"
+            and log["detail"].get("reason") == "en_route_arrived"
+            for log in store.list_audit_logs()
+        )
+        assert actor.events
+        envelope = actor.events[-1]
+        assert envelope.channel_type == "catchat_group"
+        assert envelope.channel_id == "world-conv-1"
+        assert envelope.is_mandatory_reply is False
+        assert envelope.event_type == "world.arrival.synced"
+        assert envelope.meta.get("trigger") == "world.arrival.en_route_arrived"
+        assert envelope.meta.get("world_arrival_wake") is True
+        assert envelope.meta.get("onsite_summary") == summary
+
+        # conversation.closing is audited but must not clear the cache early.
+        closing_frame = {
+            "type": "conversation.closing",
+            "conversationId": "world-conv-1",
+            "reason": "user_left",
+            "closeAt": 1_800_000_015_000,
+            "graceSeconds": 15,
+        }
+        await adapter._handle_raw(json.dumps(closing_frame))
+        assert adapter.world_view == view
+        assert any(
+            log["event_type"] == "conversation_closing"
+            and log["detail"].get("conversation_id") == "world-conv-1"
+            and log["detail"].get("grace_seconds") == 15
+            for log in store.list_audit_logs()
+        )

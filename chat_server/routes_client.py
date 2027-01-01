@@ -1522,6 +1522,7 @@ async def admin_update_runtime_global(
                 await _broadcast_world_view_to_users(
                     request, request.app.state.world
                 )
+                request.app.state.world.schedule_world_timers()
             else:
                 archived_chats = await db.write_transaction(
                     request.app.state.world.world_chats.archive_all_world_chats,

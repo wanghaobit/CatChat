@@ -109,6 +109,64 @@ def matches_scene_action_gate(text: Any) -> bool:
     return False
 
 
+_USER_PRESENCE_TRIGGER_RE = re.compile(
+    r"^(?:(?:我|俺|咱)(?:现在|目前|刚刚|刚|已经|这才|正?要|准备|马上|正)?"
+    r"|(?:现在|目前|刚刚|刚|已经|这才))?"
+    r"(?:在|到(?:了)?|来到|到达|去了|去|前往|赶往|动身去|动身到|"
+    r"出发去|出发到|离开(?:了)?|回到(?:了)?|回)"
+    r"\s*"
+    r"(?P<loc>[\u4e00-\u9fffA-Za-z0-9]{1,20}"
+    r"(?:\s+[\u4e00-\u9fffA-Za-z0-9]{1,20})?)"
+)
+
+_USER_PRESENCE_PLACE_HINT_RE = re.compile(
+    r"(楼|层|室|馆|店|场|厅|房|园|区|市|县|镇|村|站|路|街|号|"
+    r"岛|山|湖|海|港|城|中心|校区|学院|公司|学校|实验室|图书馆|"
+    r"食堂|教室|办公室|宿舍|家|里面|外面|路上|这边|那边|这里|那里|"
+    r"楼下|楼上|门口|咖啡馆|咖啡店|餐厅|超市|商场|公园|电影院|"
+    r"健身房|地铁|车站|机场|医院|酒店|网吧|书店|操场|篮球场|寝室)"
+)
+
+_USER_PRESENCE_NON_LOCATION_PREFIXES = (
+    "想", "觉得", "猜", "看", "听", "说", "问", "聊", "吃", "喝",
+    "玩", "睡", "做", "写", "忙", "干", "等", "找", "买", "要",
+    "会", "能", "不", "没", "干嘛", "什么", "准备", "打算", "希望",
+    "记得", "知道", "上班", "下班", "工作", "学习", "加班", "休息",
+    "看书", "洗", "泡", "跑", "散", "逛", "开", "打", "上", "下",
+    "拿", "取", "扔", "抽", "去", "来", "回", "躺", "起", "穿",
+    "脱", "换", "收", "整", "弄", "搞", "练", "运动", "健身",
+)
+
+
+def matches_user_presence_gate(user_text: Any) -> bool:
+    """Fast local gate for explicit user location/presence statements."""
+
+    raw = str(user_text or "").strip()
+    if not raw:
+        return False
+    for clause in re.split(r"[，,。！？!?；;\n]+", raw):
+        part = clause.strip()
+        if not part or _EXCLUSION_RE.search(part):
+            continue
+        for match in _USER_PRESENCE_TRIGGER_RE.finditer(part):
+            loc = str(match.group("loc") or "").strip()
+            loc = re.sub(
+                r"(?:了|啦|呢|啊|吧|呀|哦)+$", "", loc
+            ).strip()
+            if not loc:
+                continue
+            if loc in {"哪", "哪儿", "哪里", "这", "那", "这边", "那边"}:
+                continue
+            if loc.startswith(_USER_PRESENCE_NON_LOCATION_PREFIXES):
+                continue
+            if (
+                _USER_PRESENCE_PLACE_HINT_RE.search(loc)
+                or len(loc) <= 8
+            ):
+                return True
+    return False
+
+
 def _extract_content(result: Any) -> str:
     if isinstance(result, str):
         return result
@@ -219,6 +277,24 @@ class WorldFallbackExtractor:
             actor, "world_event_extract_enabled", True
         )
         self.event_extract_enabled = bool(event_extract)
+        if self.runtime_config is not None and hasattr(
+            self.runtime_config,
+            "world_user_presence_fallback_enabled",
+        ):
+            user_presence_fallback = getattr(
+                self.runtime_config,
+                "world_user_presence_fallback_enabled",
+                True,
+            )
+        else:
+            user_presence_fallback = getattr(
+                actor,
+                "world_user_presence_fallback_enabled",
+                True,
+            )
+        self.user_presence_fallback_enabled = bool(
+            user_presence_fallback
+        )
         self._clock = clock
         self._tasks: set[asyncio.Task[Any]] = set()
         self._task_results: dict[asyncio.Task[Any], Any] = {}
@@ -1130,6 +1206,244 @@ class WorldFallbackExtractor:
         )
         return detail
 
+    async def _run_user_presence_fallback(
+        self, captured: dict[str, Any]
+    ) -> dict[str, Any]:
+        channel_type = captured.get("channel_type")
+        channel_id = captured.get("conversation_id")
+        llm = self._resolve_triage_llm()
+        if llm is None:
+            detail = {
+                "status": "skipped_no_llm",
+                "action": "user_presence_fallback",
+                "gate": True,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        runner = EphemeralContextRunner(
+            actor=self.actor,
+            store=self.store,
+            triage_llm=llm,
+        )
+        system = (
+            "你是用户位置同步提取器。只输出严格 JSON，不要解释或 markdown。"
+            "只根据用户本人明确说出的此刻所在地点、刚到哪、正要去哪或离开哪，"
+            "提取用户当前位置变化；普通闲聊、回忆、假设或计划不算。"
+            "输出 schema：{"
+            "\"has_user_presence\": bool, "
+            "\"presence_action\": \"present\"|\"depart\"|\"leave\", "
+            "\"location\": str, \"activity\": str, "
+            "\"destination\": str, \"reason\": str"
+            "}。"
+        )
+        user = (
+            f"用户消息：{str(captured.get('user_text') or '')[:1200]}\n"
+            f"Bot 回复：{str(captured.get('bot_text') or '')[:600]}\n"
+            "只输出 JSON 提取结果。"
+        )
+        try:
+            payload = await runner.decide(
+                system,
+                user,
+                max_tokens=140,
+                purpose="world_user_presence_fallback",
+            )
+        except Exception as exc:  # noqa: BLE001 - background fallback
+            detail = {
+                "status": "error",
+                "action": "user_presence_fallback",
+                "error": str(exc),
+                "error_type": type(exc).__name__,
+                "gate": True,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        if not isinstance(payload, Mapping):
+            detail = {
+                "status": "no_user_presence",
+                "action": "user_presence_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        has_flag = payload.get(
+            "has_user_presence",
+            payload.get(
+                "hasUserPresence",
+                payload.get(
+                    "has_real_state_change",
+                    payload.get("hasRealStateChange"),
+                ),
+            ),
+        )
+        if has_flag is not None and not _as_bool(has_flag):
+            detail = {
+                "status": "no_user_presence",
+                "action": "user_presence_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        subject = str(payload.get("subject") or "").strip().lower()
+        if subject and subject not in {"user", "none"}:
+            detail = {
+                "status": "no_user_presence",
+                "action": "user_presence_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        action_raw = str(
+            payload.get("presence_action")
+            or payload.get("presenceAction")
+            or payload.get("action")
+            or "present"
+        ).strip().lower()
+        if action_raw in {"arrive", "arrived", "present"}:
+            action_value = "present"
+        elif action_raw in {"depart", "departing", "en_route", "leave_for"}:
+            action_value = "depart"
+        elif action_raw == "leave":
+            action_value = "leave"
+        else:
+            action_value = "present"
+        location = " ".join(
+            str(payload.get("location") or "").split()
+        ).strip()
+        activity = " ".join(
+            str(payload.get("activity") or "").split()
+        ).strip()
+        destination = " ".join(
+            str(payload.get("destination") or "").split()
+        ).strip()
+        if action_value == "present":
+            if not location:
+                location = destination
+            if not location:
+                detail = {
+                    "status": "no_user_presence",
+                    "action": "user_presence_fallback",
+                    "gate": True,
+                    "applied": False,
+                }
+                self._audit(
+                    detail,
+                    channel_type=channel_type,
+                    channel_id=channel_id,
+                )
+                return detail
+            if not activity:
+                activity = "在场"
+        elif action_value == "depart":
+            if not destination:
+                destination = location
+            if not location:
+                location = destination
+            if not location and not destination:
+                detail = {
+                    "status": "no_user_presence",
+                    "action": "user_presence_fallback",
+                    "gate": True,
+                    "applied": False,
+                }
+                self._audit(
+                    detail,
+                    channel_type=channel_type,
+                    channel_id=channel_id,
+                )
+                return detail
+            if not activity:
+                activity = "在路上"
+        world_tools = self._resolve_world_tools()
+        if world_tools is None:
+            detail = {
+                "status": "skipped_no_world_tools",
+                "action": "user_presence_fallback",
+                "gate": True,
+                "applied": False,
+            }
+            self._audit(
+                detail,
+                channel_type=channel_type,
+                channel_id=channel_id,
+            )
+            return detail
+        fallback_ctx = self._fallback_ctx(
+            captured, captured.get("ctx")
+        )
+        kwargs: dict[str, Any] = {
+            "user_id": str(captured.get("user_id") or "current"),
+            "conversation_id": str(
+                captured.get("conversation_id") or ""
+            ),
+            "location": location,
+            "activity": activity,
+            "presence_action": action_value,
+            "if_not_updated_since": captured.get("turn_start_ms"),
+            "source": "fallback",
+            "ctx": fallback_ctx,
+        }
+        if destination:
+            kwargs["destination"] = destination
+        if captured.get("source_message_id"):
+            kwargs["source_message_id"] = str(
+                captured.get("source_message_id")
+            )
+        if captured.get("timezone"):
+            kwargs["timezone"] = captured.get("timezone")
+        result = await self._invoke_world_tool(
+            world_tools, "note_user_presence", kwargs
+        )
+        applied = bool(
+            isinstance(result, Mapping)
+            and result.get("ok") is not False
+            and not result.get("ignored")
+            and not result.get("deduplicated")
+        )
+        detail = {
+            "status": "applied" if applied else "not_applied",
+            "action": "user_presence_fallback",
+            "presence_action": action_value,
+            "location": location,
+            "activity": activity,
+            "destination": destination or None,
+            "reason": str(payload.get("reason") or "")[:200],
+            "gate": True,
+            "applied": applied,
+            "result": (
+                dict(result) if isinstance(result, Mapping) else result
+            ),
+        }
+        self._audit(
+            detail,
+            channel_type=channel_type,
+            channel_id=channel_id,
+        )
+        return detail
+
     async def _run_triage(self, captured: dict[str, Any]) -> dict[str, Any]:
         llm = self._resolve_triage_llm()
         channel_type = captured.get("channel_type")
@@ -1359,8 +1673,7 @@ class WorldFallbackExtractor:
         # Stage 0: zero-overhead fast exits.
         if not self.enabled:
             return None
-        if not str(bot_text or "").strip():
-            return None
+        has_bot_text = bool(str(bot_text or "").strip())
         scene_action_reported = bool(
             kwargs.get("scene_action_reported")
             or (
@@ -1389,11 +1702,30 @@ class WorldFallbackExtractor:
             )
         )
         can_presence_fallback = bool(
-            self.fallback_enabled
+            has_bot_text
+            and self.fallback_enabled
             and not world_tool_called
             and matches_world_change_gate(bot_text, user_text)
         )
-        if not can_extract_scene_action and not can_presence_fallback:
+        note_user_presence_called = bool(
+            getattr(ctx, "note_user_presence_called", False)
+            if ctx is not None
+            else False
+        )
+        can_user_presence_fallback = bool(
+            self.user_presence_fallback_enabled
+            and not can_presence_fallback
+            and not note_user_presence_called
+            and str(user_text or "").strip()
+            and matches_user_presence_gate(user_text)
+        )
+        if not has_bot_text and not can_user_presence_fallback:
+            return None
+        if (
+            not can_extract_scene_action
+            and not can_presence_fallback
+            and not can_user_presence_fallback
+        ):
             return None
         llm = self._resolve_triage_llm()
         if llm is None:
@@ -1513,6 +1845,26 @@ class WorldFallbackExtractor:
             self._tasks.add(event_task)
             event_task.add_done_callback(self._on_task_done)
             last_task = event_task
+        if can_user_presence_fallback:
+            self._audit(
+                {
+                    "status": "scheduled",
+                    "action": "user_presence_fallback",
+                    "gate": True,
+                    "bot_text": captured["bot_text"][:500],
+                    "user_text": captured["user_text"][:300],
+                    "turn_start_ms": captured["turn_start_ms"],
+                },
+                channel_type=channel_type,
+                channel_id=conversation_id,
+            )
+            user_presence_task = asyncio.create_task(
+                self._run_user_presence_fallback(captured),
+                name="world-user-presence-fallback",
+            )
+            self._tasks.add(user_presence_task)
+            user_presence_task.add_done_callback(self._on_task_done)
+            last_task = user_presence_task
         self.last_task = last_task
         return last_task
 

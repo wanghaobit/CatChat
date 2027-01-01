@@ -109,6 +109,8 @@ fun ChatsScreen(
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val conversations by container.chatRepository.conversations.collectAsState(initial = emptyList())
+    val closingConversations by container.chatRepository.closingConversations
+        .collectAsState(initial = emptyMap())
     val bots by container.chatRepository.bots.collectAsState(initial = emptyList())
     val users by container.chatRepository.users.collectAsState(initial = emptyList())
     val fallbackUser = remember { container.prefs.currentUser() }
@@ -379,6 +381,8 @@ fun ChatsScreen(
                                     currentUserId = currentUserId,
                                     botsById = botMap,
                                     usersById = userMap,
+                                    isClosing = isWorldConversationKind(conversation.kind) &&
+                                        closingConversations.containsKey(conversation.id),
                                     onClick = { onOpenChat(conversation.id, null) },
                                     onLongClick = { menuConversation = conversation }
                                 )
@@ -551,6 +555,7 @@ private fun ConversationListItem(
     currentUserId: String?,
     botsById: Map<String, BotEntity>,
     usersById: Map<String, UserEntity>,
+    isClosing: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -609,6 +614,12 @@ private fun ConversationListItem(
         }
     } else {
         basePreview
+    }
+    val previewWithClosing = if (isWorldChat && isClosing) {
+        val closingBadge = context.getString(R.string.world_chat_closing_badge)
+        if (preview.isBlank()) closingBadge else "$closingBadge · $preview"
+    } else {
+        preview
     }
     val timeText = formatRelativeTime(
         maxOf(
@@ -699,7 +710,7 @@ private fun ConversationListItem(
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = preview,
+                        text = previewWithClosing,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (hasDraft) {
                             MaterialTheme.colorScheme.error

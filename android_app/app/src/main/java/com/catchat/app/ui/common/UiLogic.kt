@@ -17,6 +17,7 @@ import com.catchat.app.data.remote.ConversationMember
 import com.catchat.app.data.remote.ConversationSettings
 import com.catchat.app.data.remote.FeedNotification
 import com.catchat.app.data.remote.SlashCommandDescriptor
+import com.catchat.app.data.repo.ConversationClosingState
 import java.time.Instant
 import java.time.ZoneId
 import java.util.Locale
@@ -547,6 +548,17 @@ fun shouldExitArchivedWorldConversation(
 ): Boolean =
     currentConversationId == archivedConversationId &&
         isWorldConversationKind(conversationKind)
+
+fun remainingClosingSeconds(
+    state: ConversationClosingState?,
+    nowElapsedMs: Long
+): Int {
+    if (state == null) return 0
+    val remainingMs = state.deadlineElapsedMs - nowElapsedMs
+    if (remainingMs <= 0L) return 0
+    val seconds = ((remainingMs + 999L) / 1000L).toInt()
+    return seconds.coerceIn(0, 60)
+}
 
 fun worldChatArchiveMessageRes(reason: String?): Int =
     when (reason?.trim()?.lowercase()) {

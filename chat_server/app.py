@@ -95,8 +95,16 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
                 config.runtime_bus_url
             )
         try:
+            try:
+                application.state.world.schedule_world_timers()
+            except Exception:  # noqa: BLE001, S110 - timers are best effort
+                pass
             yield
         finally:
+            try:
+                await application.state.world.shutdown_world_timers()
+            except Exception:  # noqa: BLE001, S110
+                pass
             try:
                 await application.state.hub.close_all()
             finally:

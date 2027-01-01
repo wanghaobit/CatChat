@@ -830,6 +830,7 @@ class RuntimeConfig(BaseModel):
     world_state_enabled: bool = False
     world_fallback_enabled: bool = False
     world_event_extract_enabled: bool = True
+    world_user_presence_fallback_enabled: bool = True
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     defaults: RuntimeDefaults = Field(default_factory=RuntimeDefaults)
     bots: list[BotConfig] = Field(default_factory=list)
@@ -848,6 +849,15 @@ class RuntimeConfig(BaseModel):
     @field_validator("world_event_extract_enabled", mode="before")
     @classmethod
     def _coerce_world_event_extract_bool(
+        cls, value: Any, info: ValidationInfo
+    ) -> bool:
+        return _parse_bool(value, True)
+
+    @field_validator(
+        "world_user_presence_fallback_enabled", mode="before"
+    )
+    @classmethod
+    def _coerce_world_user_presence_fallback_bool(
         cls, value: Any, info: ValidationInfo
     ) -> bool:
         return _parse_bool(value, True)
@@ -917,6 +927,17 @@ class RuntimeConfig(BaseModel):
             if raw_event != "":
                 self.world_event_extract_enabled = _parse_bool(
                     raw_event, True
+                )
+        if "world_user_presence_fallback_enabled" not in fields_set:
+            raw_user_presence = env_first(
+                None,
+                "CATCHAT_WORLD_USER_PRESENCE_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_USER_PRESENCE_FALLBACK_ENABLED",
+                "",
+            )
+            if raw_user_presence != "":
+                self.world_user_presence_fallback_enabled = _parse_bool(
+                    raw_user_presence, True
                 )
         return self
 
@@ -994,6 +1015,17 @@ class RuntimeConfig(BaseModel):
             merged["world_event_extract_enabled"] = runtime_section.get(
                 "worldEventExtractEnabled"
             )
+        if (
+            "world_user_presence_fallback_enabled"
+            not in runtime_section
+            and "worldUserPresenceFallbackEnabled"
+            in runtime_section
+        ):
+            merged["world_user_presence_fallback_enabled"] = (
+                runtime_section.get(
+                    "worldUserPresenceFallbackEnabled"
+                )
+            )
         raw_state_yaml = merged.get("world_state_enabled")
         if "world_state_enabled" not in merged or raw_state_yaml is None:
             raw_state = env_first(
@@ -1048,6 +1080,28 @@ class RuntimeConfig(BaseModel):
         else:
             merged["world_event_extract_enabled"] = _parse_bool(
                 raw_event_yaml, True
+            )
+        raw_user_presence_yaml = merged.get(
+            "world_user_presence_fallback_enabled"
+        )
+        if (
+            "world_user_presence_fallback_enabled" not in merged
+            or raw_user_presence_yaml is None
+        ):
+            raw_user_presence = env_first(
+                source_env,
+                "CATCHAT_WORLD_USER_PRESENCE_FALLBACK_ENABLED",
+                "CLAWCHAT_WORLD_USER_PRESENCE_FALLBACK_ENABLED",
+                "",
+            )
+            merged["world_user_presence_fallback_enabled"] = (
+                _parse_bool(raw_user_presence, True)
+                if raw_user_presence != ""
+                else True
+            )
+        else:
+            merged["world_user_presence_fallback_enabled"] = _parse_bool(
+                raw_user_presence_yaml, True
             )
         merged["defaults"] = defaults_section
         merged["bots"] = bots_section

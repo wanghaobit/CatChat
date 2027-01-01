@@ -11,7 +11,7 @@ from typing import Any
 from ..channels.base import is_chat_channel
 from ..ephemeral_runner import EphemeralContextRunner
 
-_TIER_DEFAULT_TTL = {"transient": 15, "activity": 90, "stable": 240}
+_TIER_DEFAULT_TTL = {"transient": 15, "activity": 120, "stable": 240}
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -461,6 +461,8 @@ class WorldTools:
         if self._is_success(result):
             try:
                 ctx_obj.world_tool_called = True
+                if operation == "note_user_presence":
+                    ctx_obj.note_user_presence_called = True
             except Exception:  # noqa: BLE001, S110
                 pass
             self._audit(ctx_obj, operation, True, detail)
@@ -1189,6 +1191,7 @@ class WorldTools:
         visibility: str | None = None,
         movement_state: str | None = None,
         destination: str | None = None,
+        eta_seconds: int | None = None,
         home_location: str | None = None,
         home_activity: str | None = None,
         routine_slots: list[dict[str, Any]] | None = None,
@@ -1224,6 +1227,10 @@ class WorldTools:
                 payload.get("movement_state", movement_state),
             )
             destination = payload.get("destination", destination)
+            eta_seconds = payload.get(
+                "etaSeconds",
+                payload.get("eta_seconds", eta_seconds),
+            )
             place_id = payload.get(
                 "placeId", payload.get("place_id", place_id)
             )
@@ -1266,6 +1273,10 @@ class WorldTools:
                 movement_state = kwargs.get("movement_state")
         if destination is None:
             destination = kwargs.get("destination")
+        if eta_seconds is None:
+            eta_seconds = kwargs.get("etaSeconds")
+            if eta_seconds is None:
+                eta_seconds = kwargs.get("eta_seconds")
         if place_id is None:
             place_id = kwargs.get("placeId") or kwargs.get("place_id")
         if place_scope is None:
@@ -1309,6 +1320,7 @@ class WorldTools:
             ("visibility", visibility),
             ("movementState", movement_state),
             ("destination", destination),
+            ("etaSeconds", eta_seconds),
             ("placeId", resolution.get("placeId") if resolution else None),
             ("placeScope", resolution.get("placeScope") if resolution else None),
             ("homeLocation", home_location),
@@ -1338,6 +1350,7 @@ class WorldTools:
                 "visibility": visibility,
                 "movementState": movement_state,
                 "destination": destination,
+                "etaSeconds": eta_seconds,
                 "placeId": resolution.get("placeId") if resolution else None,
                 "placeScope": resolution.get("placeScope") if resolution else None,
                 "placeResolutionLayer": (
@@ -1363,7 +1376,93 @@ class WorldTools:
                 ),
             },
         )
+        if self._is_success(result) and isinstance(result, Mapping):
+            enriched = dict(result)
+            view_data: dict[str, Any] | None = None
+            raw_view = enriched.get("view")
+            if isinstance(raw_view, Mapping):
+                view_data = dict(raw_view)
+            elif any(
+                key in enriched
+                for key in (
+                    "placeId",
+                    "movementState",
+                    "observableEvents",
+                    "self",
+                )
+            ):
+                view_data = {
+                    key: value
+                    for key, value in enriched.items()
+                    if key
+                    not in {
+                        "ok",
+                        "ignored",
+                        "events",
+                        "onsiteSummary",
+                        "onsite_summary",
+                        "worldConversationId",
+                        "leftSceneId",
+                        "leftPhysicalSceneId",
+                        "leftVirtualSceneId",
+                        "endedSceneId",
+                        "view",
+                    }
+                }
+            if view_data is not None:
+                self._cache_world_view_for_adapters(
+                    ctx, view_data
+                )
+            summary = (
+                enriched.get("onsiteSummary")
+                or enriched.get("onsite_summary")
+                or (
+                    view_data.get("onsiteSummary")
+                    if isinstance(view_data, Mapping)
+                    else None
+                )
+                or ""
+            )
+            enriched["onsite_summary"] = summary
+            if view_data is not None:
+                enriched["view"] = view_data
+            return enriched
         return result
+
+    def _cache_world_view_for_adapters(
+        self, ctx: Any, view: Mapping[str, Any]
+    ) -> None:
+        cache = dict(view)
+        adapter = None
+        try:
+            adapter = self._find_adapter(ctx, "update_my_presence")
+        except Exception:  # noqa: BLE001
+            adapter = None
+        candidates: list[Any] = []
+        if adapter is not None:
+            candidates.append(adapter)
+        actor = getattr(self, "actor", None)
+        adapters = getattr(actor, "adapters", None)
+        if isinstance(adapters, Mapping):
+            for candidate in adapters.values():
+                if candidate is not None and candidate not in candidates:
+                    candidates.append(candidate)
+        tz = self._timezone(ctx)
+        for target in candidates:
+            try:
+                target.world_view = dict(cache)
+                if hasattr(target, "_world_view_cache") or hasattr(
+                    target, "get_world_view"
+                ):
+                    target._world_view_cache = dict(cache)
+                    target._world_view_cache_timezone = tz or getattr(
+                        target, "_world_view_cache_timezone", None
+                    )
+                setter = getattr(target, "set_world_view_cache", None)
+                if callable(setter):
+                    setter(cache, tz or None)
+            except Exception:  # noqa: BLE001, S112
+                continue
 
     # ------------------------------------------------------------------
     # 2) propose_activity
@@ -1508,6 +1607,7 @@ class WorldTools:
         user_id: str | None = None,
         timezone: str | None = None,
         arrived: bool = True,
+        eta_seconds: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         ctx = self._ensure_ctx(ctx, self.actor)
@@ -1546,6 +1646,12 @@ class WorldTools:
             "onBehalfOfUser": bool(on_behalf_of_user),
             "arrived": bool(arrived),
         }
+        if eta_seconds is None:
+            eta_seconds = kwargs.get("etaSeconds")
+            if eta_seconds is None:
+                eta_seconds = kwargs.get("eta_seconds")
+        if eta_seconds is not None:
+            fields["etaSeconds"] = eta_seconds
         if user_id:
             fields["userId"] = str(user_id)
         if tz_value:

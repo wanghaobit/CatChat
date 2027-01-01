@@ -384,6 +384,7 @@ def test_world_disabled_tools_and_prompt_are_byte_identical(
             turn_directive="channel=群聊 | trigger=mandatory",
             now_ms=1_800_000_000_000,
             timezone="Asia/Shanghai",
+            world_state_enabled=False,
         )
         gated = PromptBuilder.build_messages(
             store,
@@ -781,9 +782,16 @@ async def test_four_world_tools_alias_context_audit_and_transient_privacy(
         assert "create_reminder" in TOOL_SCHEMAS["propose_activity"][0]
         assert "明天" in TOOL_SCHEMAS["propose_activity"][0]
         assert "Default-No" in TOOL_SCHEMAS["update_my_presence"][0]
-        assert TOOL_SCHEMAS["update_my_presence"][1]["properties"][
-            "leave_mode"
-        ]["enum"] == ["physical", "virtual", "all"]
+        update_props = TOOL_SCHEMAS["update_my_presence"][1][
+            "properties"
+        ]
+        assert "tier" not in update_props
+        assert "leave_scene" not in update_props
+        assert "leave_mode" not in update_props
+        assert "eta_seconds" in update_props
+        assert {"location", "activity", "movement_state", "destination"}.issubset(
+            update_props
+        )
         ctx = TurnContext(
             channel_type=CHANNEL_GROUP,
             channel_id="conv-1",
@@ -1443,6 +1451,21 @@ async def test_fallback_gate_blocks_recall_hypotheticals_and_async_self_write(
         assert matches_world_change_gate(text, "") is False, text
     assert matches_world_change_gate("我去洗个澡啦，等会聊", "") is True
     assert matches_world_change_gate("", "我刚到家") is True
+    from agent_runtime.world_fallback import matches_user_presence_gate
+
+    for text in (
+        "你在家干什么呢？",
+        "@苏禾 你在楼梯间看到什么了？",
+        "我在想晚饭吃什么",
+        "我在看电影",
+        "我去洗个澡啦，等会聊",
+        "昨天我到公司了",
+    ):
+        assert matches_user_presence_gate(text) is False, text
+    assert matches_user_presence_gate("我到 301 实验室了") is True
+    assert matches_user_presence_gate("我在公司加班") is True
+    assert matches_user_presence_gate("我正要去超市") is True
+    assert matches_user_presence_gate("刚到家") is True
 
     _workspace, store, _bot_config = _workspace_store(tmp_path)
     try:

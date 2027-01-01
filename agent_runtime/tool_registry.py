@@ -42,6 +42,7 @@ class TurnContext:
     social_context: dict[str, Any] = field(default_factory=dict)
     world_tool_called: bool = False
     scene_action_reported: bool = False
+    note_user_presence_called: bool = False
     last_sent_message_id: str | None = None
     last_sent_created_at: int | None = None
     occurred_at: int | None = None
@@ -554,22 +555,7 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             {
                 "location": _str_prop("当前位置（去换行，<=40 字）"),
                 "activity": _str_prop("当前动作（去换行，<=40 字）"),
-                "tier": {
-                    "type": "string",
-                    "enum": ["transient", "activity", "stable"],
-                    "description": "动作时长档位：transient/activity/stable",
-                },
-                "ttl_minutes": _int_prop("可选：有效分钟数，受档位上限限制"),
-                "leave_scene": _bool_prop(
-                    "可选：是否离开当前共享场景", True
-                ),
-                "leave_mode": {
-                    "type": "string",
-                    "enum": ["physical", "virtual", "all"],
-                    "description": (
-                        "可选：离场范围 physical（线下）/ virtual（线上）/ all"
-                    ),
-                },
+                "ttl_minutes": _int_prop("可选：有效分钟数，默认 120 分钟"),
                 "scene_action": {
                     "type": "string",
                     "enum": ["leave", "end_activity"],
@@ -593,6 +579,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                 },
                 "destination": _str_prop(
                     "可选：en_route 时的目的地地点名"
+                ),
+                "eta_seconds": _int_prop(
+                    "可选：en_route 预计到达秒数（5–300，默认 25）"
                 ),
                 "home_location": _str_prop("可选：常驻位置"),
                 "home_activity": _str_prop("可选：常驻默认动作"),
@@ -668,6 +657,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                     ),
                 },
                 "note": _str_prop("可选：自愿附言，拒绝时只传这句"),
+                "eta_seconds": _int_prop(
+                    "可选：arrived=false 时预计到达秒数（5–300，默认 25）"
+                ),
                 "on_behalf_of_user": _bool_prop(
                     "可选：是否替用户确认", False
                 ),
@@ -684,9 +676,11 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "note_user_presence": (
         (
             "记录用户亲口透露的当前近况（短时效推断），或更新用户是到场、"
-            "出发在路上还是离开。Default-No：只有用户明说自己正在哪/在干嘛/"
-            "正要去哪时调用，不要猜测或替用户编造。出发（depart）只记为在路上，"
-            "不会提前触发目的地偶遇；到达（present）才触发同地遇见。"
+            "出发在路上还是离开。当用户明确提到自己现在在哪里、刚到哪、"
+            "正要去哪或离开了哪时，务必在回复前顺手调用此工具帮系统同步"
+            "用户位置；只有普通未提及地点的闲聊才不要调用。不要猜测或替"
+            "用户编造。出发（depart）只记为在路上，不会提前触发目的地偶遇；"
+            "到达（present）才触发同地遇见。"
         ),
         _schema_object(
             {
@@ -1425,6 +1419,9 @@ class ToolRegistry:
                 "movement_state", args.get("movementState")
             ),
             destination=args.get("destination"),
+            eta_seconds=args.get(
+                "eta_seconds", args.get("etaSeconds")
+            ),
             home_location=args.get("home_location"),
             home_activity=args.get("home_activity"),
             routine_slots=args.get("routine_slots"),
@@ -1454,6 +1451,9 @@ class ToolRegistry:
             note=args.get("note", ""),
             on_behalf_of_user=bool(args.get("on_behalf_of_user", False)),
             arrived=bool(args.get("arrived", True)),
+            eta_seconds=args.get(
+                "eta_seconds", args.get("etaSeconds")
+            ),
             ctx=ctx,
         )
 

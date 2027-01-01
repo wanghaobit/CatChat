@@ -257,6 +257,8 @@ def conversation_view(
         "title": conv.get("title"),
         "worldPlaceId": conv.get("world_place_id"),
         "archivedAt": conv.get("archived_at"),
+        "closingAt": conv.get("closing_at"),
+        "closingReason": conv.get("closing_reason"),
         "avatarUrl": avatar_url(conv.get("avatar_upload_id")),
         "createdAt": int(conv["created_at"]),
         "updatedAt": int(conv["updated_at"]),
