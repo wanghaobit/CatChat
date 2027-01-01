@@ -1466,6 +1466,15 @@ async def test_fallback_gate_blocks_recall_hypotheticals_and_async_self_write(
     assert matches_user_presence_gate("我在公司加班") is True
     assert matches_user_presence_gate("我正要去超市") is True
     assert matches_user_presence_gate("刚到家") is True
+    for text in (
+        "我在会客厅",
+        "来会客厅找我",
+        "萌，来会客厅找我吧",
+        "到会客厅等我",
+    ):
+        assert matches_user_presence_gate(text) is True, text
+    for text in ("来会客厅吧", "我在会上", "我来杯咖啡"):
+        assert matches_user_presence_gate(text) is False, text
 
     _workspace, store, _bot_config = _workspace_store(tmp_path)
     try:

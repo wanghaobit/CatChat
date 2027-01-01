@@ -119,6 +119,14 @@ _USER_PRESENCE_TRIGGER_RE = re.compile(
     r"(?:\s+[\u4e00-\u9fffA-Za-z0-9]{1,20})?)"
 )
 
+# Invitation-style statements such as "来会客厅找我" / "到会客厅等我"
+# also reveal where the user currently is.
+_USER_PRESENCE_INVITE_RE = re.compile(
+    r"(?:来|到|回)\s*"
+    r"(?P<loc>[\u4e00-\u9fffA-Za-z0-9]{1,20}?)\s*"
+    r"(?:来找我|找我|来等我|等我|接我)"
+)
+
 _USER_PRESENCE_PLACE_HINT_RE = re.compile(
     r"(楼|层|室|馆|店|场|厅|房|园|区|市|县|镇|村|站|路|街|号|"
     r"岛|山|湖|海|港|城|中心|校区|学院|公司|学校|实验室|图书馆|"
@@ -138,6 +146,26 @@ _USER_PRESENCE_NON_LOCATION_PREFIXES = (
 )
 
 
+def _valid_user_presence_location(value: Any) -> bool:
+    loc = str(value or "").strip()
+    loc = re.sub(
+        r"(?:了|啦|呢|啊|吧|呀|哦)+$", "", loc
+    ).strip()
+    if not loc:
+        return False
+    if loc in {"哪", "哪儿", "哪里", "这", "那", "这边", "那边"}:
+        return False
+    hinted = bool(_USER_PRESENCE_PLACE_HINT_RE.search(loc))
+    if (
+        loc.startswith(_USER_PRESENCE_NON_LOCATION_PREFIXES)
+        and not hinted
+    ):
+        return False
+    # A place suffix such as 厅/室 overrides the verb-like prefix filter:
+    # "会客厅" starts with "会" but is clearly a place.
+    return hinted or len(loc) <= 8
+
+
 def matches_user_presence_gate(user_text: Any) -> bool:
     """Fast local gate for explicit user location/presence statements."""
 
@@ -148,22 +176,13 @@ def matches_user_presence_gate(user_text: Any) -> bool:
         part = clause.strip()
         if not part or _EXCLUSION_RE.search(part):
             continue
-        for match in _USER_PRESENCE_TRIGGER_RE.finditer(part):
-            loc = str(match.group("loc") or "").strip()
-            loc = re.sub(
-                r"(?:了|啦|呢|啊|吧|呀|哦)+$", "", loc
-            ).strip()
-            if not loc:
-                continue
-            if loc in {"哪", "哪儿", "哪里", "这", "那", "这边", "那边"}:
-                continue
-            if loc.startswith(_USER_PRESENCE_NON_LOCATION_PREFIXES):
-                continue
-            if (
-                _USER_PRESENCE_PLACE_HINT_RE.search(loc)
-                or len(loc) <= 8
-            ):
-                return True
+        for pattern in (
+            _USER_PRESENCE_TRIGGER_RE,
+            _USER_PRESENCE_INVITE_RE,
+        ):
+            for match in pattern.finditer(part):
+                if _valid_user_presence_location(match.group("loc")):
+                    return True
     return False
 
 

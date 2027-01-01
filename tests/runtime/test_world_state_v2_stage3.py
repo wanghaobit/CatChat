@@ -1220,6 +1220,8 @@ async def test_update_my_presence_schema_and_onsite_summary_cache(
         assert "Default-No" not in note_desc
         assert "务必" in note_desc
         assert "note_user_presence" in note_desc or "此工具" in note_desc
+        assert "来X找我" in note_desc
+        assert "到X等我" in note_desc
         registry = ToolRegistry(
             workspace=workspace,
             store=store,
