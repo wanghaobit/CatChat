@@ -86,13 +86,13 @@ class WorldChatUiTest {
 
     @Test
     fun databaseVersion3MigrationSqlAndConversationOrdering() {
-        assertEquals(3, CatChatDatabase.DATABASE_VERSION)
+        assertEquals(4, CatChatDatabase.DATABASE_VERSION)
         val sourceCandidatesForVersion = listOf(
             File("src/main/java/com/catchat/app/data/local/CatChatDatabase.kt"),
             File("app/src/main/java/com/catchat/app/data/local/CatChatDatabase.kt")
         )
         val dbSource = sourceCandidatesForVersion.first { it.isFile }.readText()
-        assertTrue(dbSource.contains("version = 3"))
+        assertTrue(dbSource.contains("version = 4"))
 
         val sql = CatChatDatabase.MIGRATION_2_3_SQL
         assertEquals(sql, com.catchat.app.data.local.MIGRATION_2_3_SQL)
@@ -112,6 +112,13 @@ class WorldChatUiTest {
         assertTrue(sql.all { it.startsWith("ALTER TABLE conversations ") })
         assertFalse(sql.any { it.contains("DROP ", ignoreCase = true) })
         assertNotNull(CatChatDatabase.MIGRATION_2_3)
+        assertEquals(4, CatChatDatabase.MIGRATION_3_4_SQL.size)
+        assertEquals(
+            CatChatDatabase.MIGRATION_3_4_SQL,
+            com.catchat.app.data.local.MIGRATION_3_4_SQL
+        )
+        assertNotNull(CatChatDatabase.MIGRATION_3_4)
+        assertTrue(dbSource.contains("MIGRATION_3_4"))
 
         val order = CONVERSATION_ORDER_BY_SQL
         assertEquals(
@@ -222,7 +229,7 @@ class WorldChatUiTest {
     }
 
     @Test
-    fun refreshConversationsRemovesStaleWorldButKeepsNormal() = runBlocking {
+    fun refreshConversationsRemovesStaleWorldAndMissingNormalGroupKeepsDirect() = runBlocking {
         val dao = InMemoryChatDao()
         dao.upsertConversation(
             ConversationEntity(
@@ -237,7 +244,15 @@ class WorldChatUiTest {
             ConversationEntity(
                 id = "cn-local-only",
                 type = "group",
-                title = "普通群",
+                title = "已被解散普通群",
+                kind = "normal"
+            )
+        )
+        dao.upsertConversation(
+            ConversationEntity(
+                id = "cd-local-only",
+                type = "direct",
+                title = "私聊保留",
                 kind = "normal"
             )
         )
@@ -272,13 +287,17 @@ class WorldChatUiTest {
             }
             """.trimIndent()
         )
+        enqueueJson(
+            """{"serverNow": 2500, "deletions": [], "hasMore": false}"""
+        )
         val repo = repository(dao)
         val result = repo.refreshConversations()
         assertEquals(1, result.size)
         assertNull(dao.getConversation("cw-stale"))
         assertTrue(dao.getMessages("cw-stale").isEmpty())
-        assertNotNull(dao.getConversation("cn-local-only"))
-        assertEquals(1, dao.getMessages("cn-local-only").size)
+        assertNull(dao.getConversation("cn-local-only"))
+        assertTrue(dao.getMessages("cn-local-only").isEmpty())
+        assertNotNull(dao.getConversation("cd-local-only"))
         val active = dao.getConversation("cw-active")
         assertNotNull(active)
         assertEquals("world", active?.kind)
@@ -371,7 +390,21 @@ class WorldChatUiTest {
                 title = "📍 过期现场"
             )
         )
-        enqueueJson("""{"conversations":[]}""")
+        enqueueJson(
+            """
+            {
+              "conversations": [{
+                "id": "cn-keep",
+                "type": "group",
+                "title": "普通群",
+                "kind": "normal"
+              }]
+            }
+            """.trimIndent()
+        )
+        enqueueJson(
+            """{"serverNow": 7000, "deletions": [], "hasMore": false}"""
+        )
         repo.handleRealtimeEvent(WsEvent(type = "conversation.updated"))
         assertNull(dao.getConversation("cw-refresh-stale"))
         assertNotNull(dao.getConversation("cn-keep"))

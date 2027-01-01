@@ -32,6 +32,14 @@ const val LOCAL_WORLD_CONVERSATION_IDS_SQL =
 const val DELETE_ARCHIVED_WORLD_CONVERSATIONS_SQL =
     "DELETE FROM conversations WHERE kind = 'world' AND archivedAt IS NOT NULL"
 
+const val MARK_FAILED_MESSAGE_SQL =
+    "UPDATE messages SET sendStatus = 'FAILED' WHERE id = :localId " +
+        "AND sendStatus = 'SENDING' AND serverId IS NULL"
+
+const val RECOVER_STUCK_SENDING_MESSAGES_SQL =
+    "UPDATE messages SET sendStatus = 'FAILED' " +
+        "WHERE sendStatus = 'SENDING' AND serverId IS NULL"
+
 @Dao
 interface ChatDao {
     companion object {
@@ -59,6 +67,29 @@ interface ChatDao {
 
     @Query("SELECT * FROM conversations")
     suspend fun getAllConversations(): List<ConversationEntity>
+
+    @Query(
+        "SELECT syncedMinCreatedAt, syncedMinMessageId, " +
+            "syncedMaxCreatedAt, syncedMaxMessageId FROM conversations " +
+            "WHERE id = :conversationId LIMIT 1"
+    )
+    suspend fun getContiguousBounds(
+        conversationId: String
+    ): ContiguousBounds?
+
+    @Query(
+        "UPDATE conversations SET syncedMinCreatedAt = :minCreatedAt, " +
+            "syncedMinMessageId = :minId, " +
+            "syncedMaxCreatedAt = :maxCreatedAt, " +
+            "syncedMaxMessageId = :maxId WHERE id = :conversationId"
+    )
+    suspend fun updateContiguousBounds(
+        conversationId: String,
+        minCreatedAt: Long?,
+        minId: String?,
+        maxCreatedAt: Long?,
+        maxId: String?
+    )
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversation(conversation: ConversationEntity)
@@ -151,8 +182,11 @@ interface ChatDao {
     @Query("UPDATE messages SET sendStatus = :status WHERE id = :localId")
     suspend fun updateSendStatus(localId: String, status: String)
 
-    @Query("UPDATE messages SET sendStatus = 'FAILED' WHERE id = :localId")
+    @Query(MARK_FAILED_MESSAGE_SQL)
     suspend fun markFailed(localId: String)
+
+    @Query(RECOVER_STUCK_SENDING_MESSAGES_SQL)
+    suspend fun recoverStuckSendingMessages(): Int
 
     @Query("UPDATE messages SET hiddenLocally = 1 WHERE id = :id")
     suspend fun markHiddenLocally(id: String)

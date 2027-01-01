@@ -21,7 +21,11 @@ data class ConversationEntity(
     val draftUpdatedAt: Long = 0L,
     val kind: String = "normal",
     val worldPlaceId: String? = null,
-    val archivedAt: Long? = null
+    val archivedAt: Long? = null,
+    val syncedMinCreatedAt: Long? = null,
+    val syncedMinMessageId: String? = null,
+    val syncedMaxCreatedAt: Long? = null,
+    val syncedMaxMessageId: String? = null
 )
 
 @Entity(
@@ -119,4 +123,11 @@ data class FeedReplyEntity(
 data class MessageCursor(
     val createdAt: Long,
     val id: String
+)
+
+data class ContiguousBounds(
+    val syncedMinCreatedAt: Long? = null,
+    val syncedMinMessageId: String? = null,
+    val syncedMaxCreatedAt: Long? = null,
+    val syncedMaxMessageId: String? = null
 )

@@ -55,6 +55,9 @@ interface FeedDao {
     @Query("DELETE FROM feed_replies WHERE postId = :postId")
     suspend fun deleteRepliesForPost(postId: String)
 
+    @Query("DELETE FROM feed_replies WHERE postId = :postId AND id NOT IN (:keepIds)")
+    suspend fun deleteRepliesNotIn(postId: String, keepIds: List<String>)
+
     @Query("SELECT * FROM feed_replies WHERE postId = :postId ORDER BY createdAt ASC, id ASC")
     fun observeReplies(postId: String): Flow<List<FeedReplyEntity>>
 

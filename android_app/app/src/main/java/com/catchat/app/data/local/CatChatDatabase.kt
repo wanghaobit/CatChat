@@ -40,6 +40,21 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4_SQL: List<String> = listOf(
+    "ALTER TABLE conversations ADD COLUMN syncedMinCreatedAt INTEGER",
+    "ALTER TABLE conversations ADD COLUMN syncedMinMessageId TEXT",
+    "ALTER TABLE conversations ADD COLUMN syncedMaxCreatedAt INTEGER",
+    "ALTER TABLE conversations ADD COLUMN syncedMaxMessageId TEXT"
+)
+
+val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        for (statement in MIGRATION_3_4_SQL) {
+            db.execSQL(statement)
+        }
+    }
+}
+
 @Database(
     entities = [
         ConversationEntity::class,
@@ -49,7 +64,7 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
         FeedPostEntity::class,
         FeedReplyEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class CatChatDatabase : RoomDatabase() {
@@ -59,7 +74,7 @@ abstract class CatChatDatabase : RoomDatabase() {
     companion object {
         const val DB_NAME = "catchat.db"
         const val LEGACY_DB_NAME = "clawchat_v2.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 4
 
         val MIGRATION_1_2: Migration = com.catchat.app.data.local.MIGRATION_1_2
         val MIGRATION_1_2_SQL: List<String> =
@@ -67,6 +82,9 @@ abstract class CatChatDatabase : RoomDatabase() {
         val MIGRATION_2_3: Migration = com.catchat.app.data.local.MIGRATION_2_3
         val MIGRATION_2_3_SQL: List<String> =
             com.catchat.app.data.local.MIGRATION_2_3_SQL
+        val MIGRATION_3_4: Migration = com.catchat.app.data.local.MIGRATION_3_4
+        val MIGRATION_3_4_SQL: List<String> =
+            com.catchat.app.data.local.MIGRATION_3_4_SQL
 
         @Volatile
         private var INSTANCE: CatChatDatabase? = null
@@ -81,7 +99,8 @@ abstract class CatChatDatabase : RoomDatabase() {
         )
             .addMigrations(
                 com.catchat.app.data.local.MIGRATION_1_2,
-                com.catchat.app.data.local.MIGRATION_2_3
+                com.catchat.app.data.local.MIGRATION_2_3,
+                com.catchat.app.data.local.MIGRATION_3_4
             )
             .build()
 

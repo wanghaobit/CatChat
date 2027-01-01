@@ -3,6 +3,7 @@ package com.catchat.app
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.CatChatDatabase
 import com.catchat.app.data.local.ChatDao
+import com.catchat.app.data.local.ContiguousBounds
 import com.catchat.app.data.local.ConversationEntity
 import com.catchat.app.data.local.MessageCursor
 import com.catchat.app.data.local.MessageEntity
@@ -85,12 +86,23 @@ internal class V23FakeSessionStore : SessionStore {
         accessToken = null
         currentUserJson = null
         storedUser = null
+        deletionCursorTs = 0L
+        deletionCursorId = ""
     }
 
     override fun isLoggedIn(): Boolean = !accessToken.isNullOrBlank()
+
+    override var deletionCursorTs: Long = 0L
+    override var deletionCursorId: String = ""
+
+    override fun clearDeletionCursor() {
+        deletionCursorTs = 0L
+        deletionCursorId = ""
+    }
 }
 
 internal class InMemoryChatDao : ChatDao {
+    var recoverStuckSendingCalls: Int = 0
     private val conversations = linkedMapOf<String, ConversationEntity>()
     private val messages = linkedMapOf<String, MessageEntity>()
     private val bots = linkedMapOf<String, BotEntity>()
@@ -126,6 +138,36 @@ internal class InMemoryChatDao : ChatDao {
 
     override suspend fun getAllConversations(): List<ConversationEntity> =
         conversations.values.toList()
+
+    override suspend fun getContiguousBounds(
+        conversationId: String
+    ): ContiguousBounds? =
+        conversations[conversationId]?.let {
+            ContiguousBounds(
+                syncedMinCreatedAt = it.syncedMinCreatedAt,
+                syncedMinMessageId = it.syncedMinMessageId,
+                syncedMaxCreatedAt = it.syncedMaxCreatedAt,
+                syncedMaxMessageId = it.syncedMaxMessageId
+            )
+        }
+
+    override suspend fun updateContiguousBounds(
+        conversationId: String,
+        minCreatedAt: Long?,
+        minId: String?,
+        maxCreatedAt: Long?,
+        maxId: String?
+    ) {
+        conversations[conversationId]?.let {
+            conversations[conversationId] = it.copy(
+                syncedMinCreatedAt = minCreatedAt,
+                syncedMinMessageId = minId,
+                syncedMaxCreatedAt = maxCreatedAt,
+                syncedMaxMessageId = maxId
+            )
+            emitConversations()
+        }
+    }
 
     override suspend fun upsertConversation(conversation: ConversationEntity) {
         conversations[conversation.id] = conversation
@@ -327,7 +369,26 @@ internal class InMemoryChatDao : ChatDao {
     }
 
     override suspend fun markFailed(localId: String) {
-        updateSendStatus(localId, "FAILED")
+        messages[localId]?.let {
+            if (it.sendStatus == "SENDING" && it.serverId == null) {
+                messages[localId] = it.copy(sendStatus = "FAILED")
+                emitMessages()
+            }
+        }
+    }
+
+    override suspend fun recoverStuckSendingMessages(): Int {
+        recoverStuckSendingCalls += 1
+        var changed = 0
+        messages.entries.forEach { entry ->
+            val value = entry.value
+            if (value.sendStatus == "SENDING" && value.serverId == null) {
+                entry.setValue(value.copy(sendStatus = "FAILED"))
+                changed += 1
+            }
+        }
+        if (changed > 0) emitMessages()
+        return changed
     }
 
     override suspend fun markHiddenLocally(id: String) {
@@ -690,7 +751,11 @@ class V23UiAndSyncTest {
                 id = "c1",
                 type = "group",
                 title = "旧会话",
-                unreadCount = 5
+                unreadCount = 5,
+                syncedMinCreatedAt = 1000L,
+                syncedMinMessageId = "m-newest",
+                syncedMaxCreatedAt = 1000L,
+                syncedMaxMessageId = "m-newest"
             )
         )
         dao.upsertMessage(
@@ -1157,6 +1222,9 @@ class V23UiAndSyncTest {
                 """.trimIndent()
             )
             enqueueJson(
+                """{"serverNow": 1500, "deletions": [], "hasMore": false}"""
+            )
+            enqueueJson(
                 """{"messages":[${messageJson("m-bg", 2000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
             )
             repo.syncOnReconnect()
@@ -1166,12 +1234,17 @@ class V23UiAndSyncTest {
             assertEquals(0, conversation?.unreadCount)
             assertNotNull(dao.findByServerId("m-bg"))
             val firstRequest = server.takeRequest()
-            val secondRequest = server.takeRequest()
+            val deletionRequest = server.takeRequest()
+            val messageRequest = server.takeRequest()
             assertTrue(
                 firstRequest.path.orEmpty().startsWith("/api/conversations")
             )
             assertTrue(
-                secondRequest.path.orEmpty()
+                deletionRequest.path.orEmpty()
+                    .startsWith("/api/messages/deletions")
+            )
+            assertTrue(
+                messageRequest.path.orEmpty()
                     .startsWith("/api/conversations/c-bg/messages")
             )
             // With an existing cursor, a newly fetched message increments unread.
@@ -1203,11 +1276,15 @@ class V23UiAndSyncTest {
                 """.trimIndent()
             )
             enqueueJson(
+                """{"serverNow": 3500, "deletions": [], "hasMore": false}"""
+            )
+            enqueueJson(
                 """{"messages":[${messageJson("m-bg-2", 3000, conversationId = "c-bg", senderType = "user", senderId = "u-2")}],"hasMore":false}"""
             )
             repo.syncOnReconnect()
             assertEquals(1, dao.getConversation("c-bg")?.unreadCount)
             assertNotNull(dao.findByServerId("m-bg-2"))
+            assertNotNull(server.takeRequest())
             assertNotNull(server.takeRequest())
             assertNotNull(server.takeRequest())
         }
@@ -1428,7 +1505,11 @@ class V23UiAndSyncTest {
                 title = "苏禾",
                 lastMessagePreview = "最新一条",
                 lastMessageAt = 5000L,
-                updatedAt = 5000L
+                updatedAt = 5000L,
+                syncedMinCreatedAt = 5000L,
+                syncedMinMessageId = "m-latest",
+                syncedMaxCreatedAt = 5000L,
+                syncedMaxMessageId = "m-latest"
             )
         )
         dao.upsertMessage(
@@ -1458,14 +1539,21 @@ class V23UiAndSyncTest {
             }
             """.trimIndent()
         )
+        enqueueJson(
+            """{"serverNow": 5500, "deletions": [], "hasMore": false}"""
+        )
         enqueueJson("""{"bots":[]}""")
         enqueueJson("""{"users":[]}""")
 
         repo.syncAll()
 
-        // Only /api/conversations, /api/bots, /api/users — ZERO /messages fetches!
-        assertEquals(3, server.requestCount)
+        // Conversations + deletion sync + bots/users — ZERO /messages fetches!
+        assertEquals(4, server.requestCount)
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/conversations"))
+        assertTrue(
+            server.takeRequest().path.orEmpty()
+                .startsWith("/api/messages/deletions")
+        )
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/bots"))
         assertTrue(server.takeRequest().path.orEmpty().startsWith("/api/users"))
     }
@@ -1481,7 +1569,11 @@ class V23UiAndSyncTest {
                 title = "苏禾",
                 lastMessagePreview = "最新消息",
                 lastMessageAt = 9000L,
-                updatedAt = 9000L
+                updatedAt = 9000L,
+                syncedMinCreatedAt = 9000L,
+                syncedMinMessageId = "m-new",
+                syncedMaxCreatedAt = 9000L,
+                syncedMaxMessageId = "m-new"
             )
         )
         dao.upsertMessage(

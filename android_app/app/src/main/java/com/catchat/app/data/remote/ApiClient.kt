@@ -384,6 +384,24 @@ class ApiClient(
         )
     )
 
+    suspend fun getMessageDeletions(
+        sinceTs: Long,
+        sinceId: String = "",
+        conversationId: String? = null,
+        limit: Int? = null
+    ): MessageDeletionsResponse = decode(
+        requestText(
+            "GET",
+            "/api/messages/deletions",
+            query = mapOf(
+                "sinceTs" to sinceTs.toString(),
+                "sinceId" to sinceId,
+                "conversationId" to conversationId,
+                "limit" to limit?.toString()
+            )
+        )
+    )
+
     suspend fun postCardAction(
         messageId: String,
         request: CardActionRequest

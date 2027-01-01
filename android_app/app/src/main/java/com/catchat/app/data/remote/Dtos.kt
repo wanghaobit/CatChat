@@ -512,6 +512,22 @@ data class DeleteMessageResponse(
 )
 
 @Serializable
+data class MessageDeletionItem(
+    val messageId: String = "",
+    val conversationId: String = "",
+    val deletedAt: Long = 0L,
+    val deletedByType: String? = null,
+    val deletedById: String? = null
+)
+
+@Serializable
+data class MessageDeletionsResponse(
+    val serverNow: Long = 0L,
+    val deletions: List<MessageDeletionItem> = emptyList(),
+    val hasMore: Boolean = false
+)
+
+@Serializable
 data class UploadEnvelope(
     val upload: Attachment = Attachment()
 )
