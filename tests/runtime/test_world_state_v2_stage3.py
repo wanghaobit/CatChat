@@ -1988,7 +1988,8 @@ def test_world_anchor_and_scene_action_prompts_enforce_objective_single_appendab
     )
     system_prompt = messages[0]["content"]
     user_prompt = messages[1]["content"]
-    assert "严禁出现「我」「你」" in system_prompt
+    assert "严禁出现任何代词" in system_prompt
+    assert "他" in system_prompt and "对方" in system_prompt
     assert "单状态可追加" in system_prompt
     assert "Bot 当前已有现场状态：坐在椅子上" in user_prompt
     assert "在场人物名字：王同学、南枝" in user_prompt
@@ -1997,5 +1998,6 @@ def test_world_anchor_and_scene_action_prompts_enforce_objective_single_appendab
 
     schema = send_reply_parameters(world_state_enabled=True)
     desc = schema["properties"]["scene_action"]["description"]
-    assert "严禁使用第一人称「我」或第二人称「你」" in desc
+    assert "严禁使用任何代词" in desc
+    assert "他/她" in desc
     assert "单人单状态、可追加" in desc

@@ -3244,6 +3244,192 @@ class WorldStateArbitrator:
             result.append(key)
         return result
 
+    @staticmethod
+    def _rewrite_world_event_pronouns(
+        description: str,
+        *,
+        single_target_name: str = "",
+        second_person_name: str = "",
+        plural_target_names: list[str] | None = None,
+    ) -> str:
+        text = " ".join(
+            str(description or "")
+            .replace("\r", " ")
+            .replace("\n", " ")
+            .split()
+        ).strip()
+        if not text:
+            return ""
+        # Strip leading or clause-initial standalone first-person "我"
+        # (never touching 我们 / 自我 / 忘我).
+        text = re.sub(r"^我(?![们自])", "", text).strip()
+        text = re.sub(r"([，,；;。、])我(?![们自])", r"\1", text)
+
+        plural = [
+            str(name).strip()
+            for name in (plural_target_names or [])
+            if str(name or "").strip()
+        ]
+        if len(plural) >= 2:
+            plural_joined = "、".join(plural[:4])
+            text = re.sub(r"(?:他们|她们|你们)", plural_joined, text)
+
+        target_name = str(single_target_name or "").strip()
+        if target_name:
+            text = text.replace("对方", target_name)
+            text = re.sub(
+                r"(?<![其吉维利排自])([他她])(?![们人命])",
+                target_name,
+                text,
+            )
+
+        second_name = str(second_person_name or target_name or "").strip()
+        if second_name:
+            text = re.sub(
+                r"(?<![迷])([你您])(?![们])",
+                second_name,
+                text,
+            )
+
+        text = " ".join(text.split()).strip()
+        return text[:WORLD_EVENT_DESCRIPTION_MAX_LENGTH]
+
+    def _normalize_world_event_description_tx(
+        self,
+        conn: Any,
+        description: str,
+        *,
+        place_id: str,
+        caller_id: str,
+        target_keys: list[str],
+        conv_id: str | None,
+        source_msg_id: str | None,
+        now_ms: int,
+        tz_map: Mapping[Any, Any] | None = None,
+    ) -> str:
+        target_names: list[str] = []
+        for key in target_keys:
+            a_type, a_id = self._parse_actor_key(key)
+            if not a_type or not a_id:
+                continue
+            name = self._display_name(conn, a_type, a_id)
+            if name and name not in target_names:
+                target_names.append(name)
+
+        other_actors = self._actors_at_place_tx(
+            conn,
+            place_id,
+            now_ms,
+            tz_map,
+            exclude=("bot", caller_id),
+        )
+        other_keys = {
+            self._actor_key(
+                str(item.get("actorType") or ""),
+                str(item.get("actorId") or ""),
+            )
+            for item in other_actors
+        }
+        other_names: list[str] = []
+        for item in other_actors:
+            name = str(item.get("displayName") or "").strip()
+            if name and name not in other_names:
+                other_names.append(name)
+
+        partner_name = ""
+        if source_msg_id:
+            src_row = conn.execute(
+                "SELECT conversation_id, reply_to_id, created_at "
+                "FROM messages WHERE id = ?",
+                (source_msg_id,),
+            ).fetchone()
+            if src_row is not None:
+                reply_to = str(src_row["reply_to_id"] or "").strip()
+                if reply_to:
+                    replied = conn.execute(
+                        "SELECT sender_type, sender_id FROM messages WHERE id = ?",
+                        (reply_to,),
+                    ).fetchone()
+                    if replied is not None:
+                        r_key = self._actor_key(
+                            str(replied["sender_type"] or ""),
+                            str(replied["sender_id"] or ""),
+                        )
+                        if r_key != self._actor_key("bot", caller_id) and (
+                            not other_keys or r_key in other_keys
+                        ):
+                            partner_name = self._display_name(
+                                conn,
+                                str(replied["sender_type"] or ""),
+                                str(replied["sender_id"] or ""),
+                            )
+                if not partner_name:
+                    eff_conv = conv_id or str(
+                        src_row["conversation_id"] or ""
+                    )
+                    if eff_conv:
+                        prev_row = conn.execute(
+                            "SELECT sender_type, sender_id FROM messages "
+                            "WHERE conversation_id = ? AND deleted_at IS NULL "
+                            "AND NOT (sender_type = 'bot' AND sender_id = ?) "
+                            "AND id != ? "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1",
+                            (eff_conv, caller_id, source_msg_id),
+                        ).fetchone()
+                        if prev_row is not None:
+                            p_key = self._actor_key(
+                                str(prev_row["sender_type"] or ""),
+                                str(prev_row["sender_id"] or ""),
+                            )
+                            if not other_keys or p_key in other_keys:
+                                partner_name = self._display_name(
+                                    conn,
+                                    str(prev_row["sender_type"] or ""),
+                                    str(prev_row["sender_id"] or ""),
+                                )
+        if not partner_name and conv_id:
+            prev_row = conn.execute(
+                "SELECT sender_type, sender_id FROM messages "
+                "WHERE conversation_id = ? AND deleted_at IS NULL "
+                "AND NOT (sender_type = 'bot' AND sender_id = ?) "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (conv_id, caller_id),
+            ).fetchone()
+            if prev_row is not None:
+                p_key = self._actor_key(
+                    str(prev_row["sender_type"] or ""),
+                    str(prev_row["sender_id"] or ""),
+                )
+                if not other_keys or p_key in other_keys:
+                    partner_name = self._display_name(
+                        conn,
+                        str(prev_row["sender_type"] or ""),
+                        str(prev_row["sender_id"] or ""),
+                    )
+
+        single_target_name = ""
+        if len(target_names) == 1:
+            single_target_name = target_names[0]
+        elif len(target_names) == 0:
+            if len(other_names) == 1:
+                single_target_name = other_names[0]
+            elif partner_name:
+                single_target_name = partner_name
+
+        second_person_name = single_target_name or partner_name
+        plural_names = (
+            target_names
+            if len(target_names) >= 2
+            else (other_names if 2 <= len(other_names) <= 4 else [])
+        )
+        rewritten = self._rewrite_world_event_pronouns(
+            description,
+            single_target_name=single_target_name,
+            second_person_name=second_person_name,
+            plural_target_names=plural_names,
+        )
+        return rewritten or description
+
     def report_world_event(
         self,
         caller_bot_id: str,
@@ -3397,6 +3583,17 @@ class WorldStateArbitrator:
             caller_key = self._actor_key("bot", caller_id)
             target_keys = self._normalize_world_event_targets_tx(
                 conn, target_ids, conv_id or "", caller_key
+            )
+            clean_desc = self._normalize_world_event_description_tx(
+                conn,
+                clean_desc,
+                place_id=place_id_value,
+                caller_id=caller_id,
+                target_keys=target_keys,
+                conv_id=conv_id,
+                source_msg_id=source_msg,
+                now_ms=now,
+                tz_map=tz_map,
             )
             if source_msg:
                 existing = conn.execute(

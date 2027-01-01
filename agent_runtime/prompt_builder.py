@@ -1142,7 +1142,8 @@ def render_world_anchor(
         if is_self_event:
             phrase += (
                 "（每人仅保持一条现场状态；如在原动作上叠加新动作或表情，"
-                "请在 scene_action 中写合并后的客观简洁状态）。"
+                "请在 scene_action 中写合并后的客观简洁状态，直呼对方真实名字，"
+                "禁用我/你/他/她/对方等代词）。"
             )
         else:
             phrase += "。"

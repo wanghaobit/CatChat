@@ -1649,3 +1649,87 @@ def test_single_active_event_per_actor_and_newest_first_ordering(
         ev3["id"],
         ev_b["id"],
     ]
+
+
+def test_world_event_rewrites_pronouns_to_real_names_without_corrupting_compounds(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "pronoun-u", "王同学")
+    bot_a = _make_bot(client, admin, "pronoun-a", "苏禾")
+    bot_b = _make_bot(client, admin, "pronoun-b", "南枝")
+    place_id = _resolve_place(client, bot_a, "餐厅")
+    _user_present(client, user, "餐厅")
+    _bot_present(client, bot_a, "餐厅", place_id=place_id)
+
+    # 1) 2-person scene (user + bot_a), even without targetIds:
+    # "他" and "我/你/对方" deterministically resolve to 王同学.
+    ev1 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="放下筷子，捏了颗草莓递到他嘴边",
+        kind="ongoing",
+    ).json()["event"]
+    assert ev1["description"] == "放下筷子，捏了颗草莓递到王同学嘴边"
+
+    clock["now"] += 2_000
+    ev2 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="头靠在他肩上，手里的草莓还举在他嘴边没放下",
+        kind="ongoing",
+    ).json()["event"]
+    assert (
+        ev2["description"]
+        == "头靠在王同学肩上，手里的草莓还举在王同学嘴边没放下"
+    )
+
+    clock["now"] += 2_000
+    ev3 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="我往你那靠了靠，帮对方擦手",
+        kind="ongoing",
+    ).json()["event"]
+    assert ev3["description"] == "往王同学那靠了靠，帮王同学擦手"
+
+    # 2) Compound words containing 他/你/我 must NOT be corrupted.
+    clock["now"] += 2_000
+    ev4 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="弹着吉他看其他人的迷你蛋糕",
+        kind="ongoing",
+    ).json()["event"]
+    assert ev4["description"] == "弹着吉他看其他人的迷你蛋糕"
+
+    # 3) 3-person scene: explicit targetIds overrides general fallback;
+    # plural "他们" resolves to multiple present names.
+    _bot_present(client, bot_b, "餐厅", place_id=place_id)
+    clock["now"] += 2_000
+    ev5 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="轻轻挽住她的胳膊",
+        targetIds=[f"bot:{bot_b['id']}"],
+        kind="ongoing",
+    ).json()["event"]
+    assert ev5["description"] == "轻轻挽住南枝的胳膊"
+
+    clock["now"] += 2_000
+    ev6 = _report_event(
+        client,
+        bot_a,
+        occurredAt=clock["now"],
+        description="笑着朝他们挥手",
+        targetIds=[f"user:{user['id']}", f"bot:{bot_b['id']}"],
+        kind="ongoing",
+    ).json()["event"]
+    assert ev6["description"] == "笑着朝王同学、南枝挥手"
