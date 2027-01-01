@@ -137,6 +137,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_nonce
     WHERE client_nonce IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_cursor
     ON messages(conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_messages_deleted_at
+    ON messages(deleted_at, id)
+    WHERE deleted_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS feed_posts (
     id TEXT PRIMARY KEY,
@@ -397,6 +400,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_nonce
     WHERE client_nonce IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_cursor
     ON messages(conversation_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_messages_deleted_at
+    ON messages(deleted_at, id)
+    WHERE deleted_at IS NOT NULL;
 """
 
 _TAG_RE = re.compile(r"#([^\s#]+)")
@@ -1059,6 +1065,10 @@ class ChatDatabase:
                 ts = self._last_ts + 1
             self._last_ts = ts
             return ts
+
+    @staticmethod
+    def now_ms() -> int:
+        return int(time.time() * 1000)
 
     @staticmethod
     def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -2168,6 +2178,175 @@ class ChatDatabase:
                 tuple(params),
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
+
+    def list_bot_catchup_messages(
+        self,
+        bot_id: str,
+        *,
+        since_ts: int,
+        since_id: str = "",
+        limit: int = 50,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return offline catchup messages for one Bot member.
+
+        Only direct messages and explicit group @-mentions are included;
+        ordinary unmentioned group messages are never replayed.
+        """
+
+        bid = str(bot_id or "").strip()
+        if not bid:
+            return [], False
+        bounded_limit = max(1, min(int(limit), 200))
+        cursor_ts = int(since_ts or 0)
+        cursor_id = str(since_id or "")
+        params: list[Any] = [
+            bid,
+            bid,
+            cursor_ts,
+            cursor_ts,
+            cursor_id,
+            bid,
+            bid,
+        ]
+        sql = """
+            SELECT m.*
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            JOIN conversation_members cm
+              ON cm.conversation_id = c.id
+             AND cm.member_type = 'bot'
+             AND cm.member_id = ?
+            WHERE c.archived_at IS NULL
+              AND m.deleted_at IS NULL
+              AND NOT (m.sender_type = 'bot' AND m.sender_id = ?)
+              AND (
+                  m.created_at > ?
+                  OR (m.created_at = ? AND m.id > ?)
+              )
+              AND (
+                  c.type = 'direct'
+                  OR (
+                      c.type = 'group'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM json_each(
+                              CASE
+                                  WHEN json_valid(m.mentioned_bot_ids)
+                                  THEN m.mentioned_bot_ids
+                                  ELSE '[]'
+                              END
+                          ) AS mentioned
+                          WHERE mentioned.value = ?
+                      )
+                  )
+              )
+              AND (
+                  COALESCE(c.kind, 'normal') != 'world'
+                  OR EXISTS (
+                      SELECT 1 FROM world_chat_memberships wcm
+                      WHERE wcm.conversation_id = m.conversation_id
+                        AND wcm.actor_type = 'bot'
+                        AND wcm.actor_id = ?
+                        AND wcm.joined_at <= m.created_at
+                        AND (
+                            wcm.left_at IS NULL
+                            OR m.created_at <= wcm.left_at
+                        )
+                  )
+              )
+            ORDER BY m.created_at ASC, m.id ASC
+            LIMIT ?
+        """
+        params.append(bounded_limit + 1)
+        with self._db_lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        has_more = len(rows) > bounded_limit
+        selected = rows[:bounded_limit]
+        return [dict(row) for row in selected], has_more
+
+    def list_deleted_messages_since(
+        self,
+        *,
+        viewer_type: str,
+        viewer_id: str,
+        since_ts: int,
+        since_id: str = "",
+        conversation_id: str | None = None,
+        limit: int = 200,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return message deletions visible to a member since a cursor."""
+
+        vtype = str(viewer_type or "").strip().lower()
+        vid = str(viewer_id or "").strip()
+        if vtype not in {"user", "bot"} or not vid:
+            return [], False
+        bounded_limit = max(1, min(int(limit), 500))
+        cursor_ts = int(since_ts or 0)
+        cursor_id = str(since_id or "")
+        params: list[Any] = [
+            vtype,
+            vid,
+            cursor_ts,
+            cursor_ts,
+            cursor_id,
+            vtype,
+            vid,
+            bounded_limit + 1,
+        ]
+        sql = """
+            SELECT m.id, m.conversation_id, m.deleted_at,
+                   m.deleted_by_type, m.deleted_by_id
+            FROM messages m
+            JOIN conversations c ON c.id = m.conversation_id
+            JOIN conversation_members cm
+              ON cm.conversation_id = m.conversation_id
+             AND cm.member_type = ?
+             AND cm.member_id = ?
+            WHERE m.deleted_at IS NOT NULL
+              AND (
+                  m.deleted_at > ?
+                  OR (m.deleted_at = ? AND m.id > ?)
+              )
+              AND (
+                  COALESCE(c.kind, 'normal') != 'world'
+                  OR EXISTS (
+                      SELECT 1 FROM world_chat_memberships wcm
+                      WHERE wcm.conversation_id = m.conversation_id
+                        AND wcm.actor_type = ?
+                        AND wcm.actor_id = ?
+                        AND wcm.joined_at <= m.created_at
+                        AND (
+                            wcm.left_at IS NULL
+                            OR m.created_at <= wcm.left_at
+                        )
+                  )
+              )
+        """
+        conv_filter = (
+            str(conversation_id).strip()
+            if conversation_id is not None and str(conversation_id).strip()
+            else None
+        )
+        if conv_filter is not None:
+            sql += " AND m.conversation_id = ? "
+            params.insert(-1, conv_filter)
+        sql += " ORDER BY m.deleted_at ASC, m.id ASC LIMIT ?"
+        with self._db_lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        has_more = len(rows) > bounded_limit
+        selected = rows[:bounded_limit]
+        result: list[dict[str, Any]] = []
+        for row in selected:
+            result.append(
+                {
+                    "messageId": str(row["id"]),
+                    "conversationId": str(row["conversation_id"]),
+                    "deletedAt": int(row["deleted_at"]),
+                    "deletedByType": row["deleted_by_type"],
+                    "deletedById": row["deleted_by_id"],
+                }
+            )
+        return result, has_more
 
     def delete_message(
         self,

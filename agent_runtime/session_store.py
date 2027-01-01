@@ -262,6 +262,12 @@ CREATE TABLE IF NOT EXISTS bot_state (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS runtime_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts INTEGER NOT NULL,
@@ -528,6 +534,34 @@ class SessionStore:
                 "INSERT INTO bot_state(key, value) VALUES (?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, stored),
+            )
+
+    # ------------------------------------------------------------------
+    # Runtime key/value store (persistent cursors etc.)
+    # ------------------------------------------------------------------
+    def get_kv(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM runtime_kv WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+        return None if row is None else str(row["value"])
+
+    def set_kv(self, key: str, value: Any) -> None:
+        if isinstance(value, str):
+            stored = value
+        elif isinstance(value, (dict, list, tuple)):
+            stored = _json_dumps(
+                list(value) if isinstance(value, tuple) else value
+            )
+        else:
+            stored = str(value)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO runtime_kv(key, value, updated_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                "value = excluded.value, updated_at = excluded.updated_at",
+                (str(key), stored, int(time.time() * 1000)),
             )
 
     # ------------------------------------------------------------------

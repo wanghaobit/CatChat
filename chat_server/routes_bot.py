@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -208,6 +208,113 @@ async def list_bot_conversations(
             )
             for conv in convs
         ]
+    }
+
+
+@router.get("/internal/messages/catchup")
+async def catchup_bot_messages(
+    since_ts: int = Query(default=0, ge=0, alias="sinceTs"),
+    since_id: str = Query(default="", alias="sinceId"),
+    limit: int = Query(default=50, ge=1, le=200),
+    bot: dict[str, Any] = Depends(get_current_bot),
+    db: ChatDatabase = Depends(get_db),
+    hub: WebSocketHub = Depends(get_hub),
+) -> dict[str, Any]:
+    server_now = db.now_ms()
+    if since_ts <= 0 and not str(since_id or "").strip():
+        return {
+            "serverNow": server_now,
+            "messages": [],
+            "hasMore": False,
+        }
+    rows, has_more = db.list_bot_catchup_messages(
+        str(bot["id"]),
+        since_ts=since_ts,
+        since_id=since_id,
+        limit=limit,
+    )
+    messages: list[dict[str, Any]] = []
+    for row in rows:
+        conv_id = str(row.get("conversation_id") or "")
+        conv = db.get_conversation(conv_id)
+        if conv is None:
+            continue
+        message_payload = message_view(
+            db,
+            hub,
+            row,
+            viewer_type="bot",
+            viewer_id=str(bot["id"]),
+        )
+        sender_raw = message_payload.get("sender")
+        sender = sender_raw if isinstance(sender_raw, Mapping) else {}
+        sender_id = str(
+            sender.get("id")
+            or row.get("sender_id")
+            or ""
+        )
+        sender_name = str(
+            sender.get("displayName")
+            or sender_id
+            or ""
+        )
+        message_payload.setdefault("senderId", sender_id)
+        message_payload.setdefault("senderName", sender_name)
+        message_payload.setdefault(
+            "upload", message_payload.get("attachment")
+        )
+        mentioned = db.parse_mentioned_bot_ids(row)
+        try:
+            settings = db.get_settings(conv_id) or {}
+        except Exception:  # noqa: BLE001 - settings best effort
+            settings = {}
+        messages.append(
+            {
+                "type": "message.inbound",
+                "message": message_payload,
+                "conversation": conversation_view(
+                    db,
+                    hub,
+                    conv,
+                    viewer_type="bot",
+                    viewer_id=str(bot["id"]),
+                ),
+                "groupContext": {
+                    "wasMentioned": str(bot["id"]) in mentioned,
+                    "autonomyEnabled": bool(
+                        settings.get("autonomy_enabled", True)
+                    ),
+                    "botsSinceLastUser": 0,
+                    "inFlightSpeakers": [],
+                },
+            }
+        )
+    return {
+        "serverNow": server_now,
+        "messages": messages,
+        "hasMore": has_more,
+    }
+
+
+@router.get("/internal/messages/deletions")
+async def catchup_bot_deletions(
+    since_ts: int = Query(default=0, ge=0, alias="sinceTs"),
+    since_id: str = Query(default="", alias="sinceId"),
+    limit: int = Query(default=200, ge=1, le=500),
+    bot: dict[str, Any] = Depends(get_current_bot),
+    db: ChatDatabase = Depends(get_db),
+) -> dict[str, Any]:
+    deletions, has_more = db.list_deleted_messages_since(
+        viewer_type="bot",
+        viewer_id=str(bot["id"]),
+        since_ts=since_ts,
+        since_id=since_id,
+        limit=limit,
+    )
+    return {
+        "serverNow": db.now_ms(),
+        "deletions": deletions,
+        "hasMore": has_more,
     }
 
 

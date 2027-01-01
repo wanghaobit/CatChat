@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 
+from agent_runtime.channels.base import InboundEnvelope
 from agent_runtime.channels.catchat_adapter import CatChatAdapter
 from agent_runtime.config import BotConfig
 from agent_runtime.session_store import SessionStore
@@ -313,3 +314,409 @@ async def test_note_user_presence_forwards_activity_from_keyword_fields(
     assert body["userId"] == "u-1"
     assert body["presenceAction"] == "present"
     store.close()
+
+class _PersistingSyncActor:
+    """Minimal actor double mirroring SessionStore ingest/purge behavior."""
+
+    def __init__(self, store: SessionStore) -> None:
+        self.store = store
+        self.events: list[InboundEnvelope] = []
+
+    def effective_timezone(self) -> str:
+        return "Asia/Shanghai"
+
+    def ingest_event(self, envelope: Any) -> tuple[int, bool]:
+        if not isinstance(envelope, InboundEnvelope):
+            envelope = InboundEnvelope.model_validate(envelope)
+        self.events.append(envelope)
+        meta = dict(envelope.meta or {})
+        event_name = str(
+            meta.get("event")
+            or meta.get("event_type")
+            or envelope.event_type
+            or ""
+        )
+        if event_name == "message.deleted" or str(
+            envelope.external_msg_id or ""
+        ).startswith("deleted:"):
+            target_id = str(
+                meta.get("message_id")
+                or meta.get("target_msg_id")
+                or ""
+            ).strip()
+            stats = self.store.purge_message(target_id)
+            self.store.record_audit(
+                "message_purged",
+                channel_type=envelope.channel_type,
+                channel_id=envelope.channel_id,
+                detail={"message_id": target_id, **stats},
+            )
+            return (0, False)
+        visibility = (
+            "direct"
+            if envelope.is_mandatory_reply
+            or envelope.was_mentioned
+            or str(envelope.channel_type).endswith("direct")
+            or envelope.channel_type == "cli"
+            else "observed"
+        )
+        seq, inserted = self.store.append_event(
+            channel_type=envelope.channel_type,
+            channel_id=envelope.channel_id,
+            channel_label=envelope.channel_label or envelope.channel_id,
+            role="user",
+            sender_type=envelope.sender_type,
+            sender_id=envelope.sender_id,
+            sender_name=envelope.sender_name,
+            content=envelope.text,
+            external_msg_id=envelope.external_msg_id,
+            attachments=envelope.attachments or [],
+            visibility=visibility,
+            was_mentioned=bool(envelope.was_mentioned),
+            meta=meta,
+        )
+        return (int(seq), bool(inserted))
+
+
+def _sync_bot() -> BotConfig:
+    return BotConfig(
+        id="xiaohe",
+        display_name="苏禾",
+        account_id="xiaohe",
+        bot_token="secret-token",
+        bio="测试",
+    )
+
+
+@pytest.mark.asyncio
+async def test_catchat_first_baseline_sets_cursors_without_replaying_history(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "bot-baseline")
+    store.create_epoch("ZONE-A", "ZONE-B", 0)
+    store.append_event(
+        channel_type="catchat_direct",
+        channel_id="dm-old",
+        channel_label="私聊「旧好友」",
+        role="user",
+        sender_type="user",
+        sender_id="u-old",
+        sender_name="旧好友",
+        content="历史旧秘密",
+        external_msg_id="old-msg",
+        visibility="direct",
+    )
+    actor = _PersistingSyncActor(store)
+    requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        requests.append((path, dict(request.url.params)))
+        if path == "/internal/messages/catchup":
+            return httpx.Response(
+                200,
+                json={
+                    "serverNow": 1_700_000_000_000,
+                    "messages": [
+                        {
+                            "type": "message.inbound",
+                            "message": {
+                                "id": "old-msg",
+                                "conversationId": "dm-old",
+                                "senderType": "user",
+                                "senderId": "u-old",
+                                "senderName": "旧好友",
+                                "type": "text",
+                                "text": "历史旧秘密",
+                                "mentionedBotIds": [],
+                                "replyToId": None,
+                                "createdAt": 1_600_000_000_000,
+                                "upload": None,
+                            },
+                            "conversation": {
+                                "id": "dm-old",
+                                "type": "direct",
+                                "kind": "normal",
+                                "title": "旧好友",
+                            },
+                        }
+                    ],
+                    "hasMore": False,
+                },
+            )
+        if path == "/internal/messages/deletions":
+            return httpx.Response(
+                200,
+                json={
+                    "serverNow": 1_700_000_000_000,
+                    "deletions": [
+                        {
+                            "messageId": "old-msg",
+                            "conversationId": "dm-old",
+                            "deletedAt": 1_610_000_000_000,
+                            "deletedByType": "user",
+                            "deletedById": "u-old",
+                        }
+                    ],
+                    "hasMore": False,
+                },
+            )
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            adapter = CatChatAdapter(
+                bot_config=_sync_bot(),
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+            )
+            result = await adapter.sync_missed_messages_and_deletions()
+        assert result == {"messages": 0, "deletions": 0}
+        assert actor.events == []
+        # Historical message must not be replayed or purged during baseline.
+        assert store.count_events() == 1
+        assert not any(
+            log["event_type"] == "message_purged"
+            for log in store.list_audit_logs()
+        )
+        inbound_cursor = json.loads(
+            str(store.get_kv("catchat_inbound_cursor"))
+        )
+        deletion_cursor = json.loads(
+            str(store.get_kv("catchat_deletion_cursor"))
+        )
+        assert inbound_cursor == {"ts": 1_700_000_000_000, "id": ""}
+        assert deletion_cursor == {"ts": 1_700_000_000_000, "id": ""}
+        assert ("/internal/messages/catchup", {"sinceTs": "0"}) in requests
+        assert ("/internal/messages/deletions", {"sinceTs": "0"}) in requests
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_catchat_reconnect_syncs_messages_deletions_and_dedups(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "bot-reconnect")
+    store.create_epoch("ZONE-A", "ZONE-B", 0)
+    store.append_event(
+        channel_type="catchat_direct",
+        channel_id="dm-1",
+        channel_label="私聊「王同学」",
+        role="user",
+        sender_type="user",
+        sender_id="u1",
+        sender_name="王同学",
+        content="离线期间撤回的秘密",
+        external_msg_id="old-msg",
+        visibility="direct",
+    )
+    store.set_kv(
+        "catchat_inbound_cursor", json.dumps({"ts": 1000, "id": ""})
+    )
+    store.set_kv(
+        "catchat_deletion_cursor", json.dumps({"ts": 1000, "id": ""})
+    )
+    actor = _PersistingSyncActor(store)
+    private_frame = {
+        "type": "message.inbound",
+        "message": {
+            "id": "m1",
+            "conversationId": "dm-1",
+            "senderType": "user",
+            "senderId": "u1",
+            "senderName": "王同学",
+            "type": "text",
+            "text": "离线私聊",
+            "mentionedBotIds": [],
+            "replyToId": None,
+            "createdAt": 1100,
+            "upload": None,
+        },
+        "conversation": {
+            "id": "dm-1",
+            "type": "direct",
+            "kind": "normal",
+            "title": "王同学",
+        },
+    }
+    mention_frame = {
+        "type": "message.inbound",
+        "message": {
+            "id": "m2",
+            "conversationId": "g1",
+            "senderType": "user",
+            "senderId": "u1",
+            "senderName": "王同学",
+            "type": "text",
+            "text": "@苏禾 看这里",
+            "mentionedBotIds": ["srv-bot-uuid-1"],
+            "replyToId": None,
+            "createdAt": 1200,
+            "upload": None,
+        },
+        "conversation": {
+            "id": "g1",
+            "type": "group",
+            "kind": "normal",
+            "title": "群聊",
+        },
+    }
+    deletion = {
+        "messageId": "old-msg",
+        "conversationId": "dm-1",
+        "deletedAt": 1300,
+        "deletedByType": "user",
+        "deletedById": "u1",
+    }
+    calls: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        calls.append((path, dict(request.url.params)))
+        if path == "/internal/messages/catchup":
+            return httpx.Response(
+                200,
+                json={
+                    "serverNow": 2000,
+                    "messages": [private_frame, mention_frame],
+                    "hasMore": False,
+                },
+            )
+        if path == "/internal/messages/deletions":
+            return httpx.Response(
+                200,
+                json={
+                    "serverNow": 2000,
+                    "deletions": [deletion],
+                    "hasMore": False,
+                },
+            )
+        return httpx.Response(404, json={"error": {"code": "NOT_FOUND"}})
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            adapter = CatChatAdapter(
+                bot_config=_sync_bot(),
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+            )
+            adapter.server_bot_id = "srv-bot-uuid-1"
+            result = await adapter.sync_missed_messages_and_deletions()
+            assert result == {"messages": 2, "deletions": 1}
+            assert store.count_events() == 2
+            events = store.fetch_unprocessed(0)
+            by_external = {
+                str(event.get("external_msg_id")): event
+                for event in events
+            }
+            assert set(by_external) == {"m1", "m2"}
+            assert int(by_external["m2"].get("was_mentioned") or 0) == 1
+            assert "离线期间撤回的秘密" not in [
+                str(event.get("content")) for event in events
+            ]
+            assert any(
+                log["event_type"] == "message_purged"
+                and log["detail"].get("message_id") == "old-msg"
+                for log in store.list_audit_logs()
+            )
+            inbound_cursor = json.loads(
+                str(store.get_kv("catchat_inbound_cursor"))
+            )
+            deletion_cursor = json.loads(
+                str(store.get_kv("catchat_deletion_cursor"))
+            )
+            assert inbound_cursor == {"ts": 1200, "id": "m2"}
+            assert deletion_cursor == {"ts": 1300, "id": "old-msg"}
+            assert any(
+                path == "/internal/messages/catchup"
+                and params.get("sinceTs") == "1000"
+                for path, params in calls
+            )
+            assert any(
+                path == "/internal/messages/deletions"
+                and params.get("sinceTs") == "1000"
+                for path, params in calls
+            )
+
+            # Reconnect again (or receive same WS frame): external_msg_id
+            # dedup prevents duplicate session events and cursor regression.
+            before_count = store.count_events()
+            result_again = await adapter.sync_missed_messages_and_deletions()
+            assert result_again["messages"] == 2
+            assert result_again["deletions"] == 1
+            assert store.count_events() == before_count
+            await adapter._handle_raw(json.dumps(private_frame))
+            await adapter._handle_raw(json.dumps(mention_frame))
+            assert store.count_events() == before_count
+            assert json.loads(
+                str(store.get_kv("catchat_inbound_cursor"))
+            ) == {"ts": 1200, "id": "m2"}
+
+            # A genuinely new online message advances the cursor monotonically.
+            followup = dict(private_frame)
+            followup_message = dict(private_frame["message"])
+            followup_message.update(
+                {"id": "m3", "text": "重新上线后的新消息", "createdAt": 1500}
+            )
+            followup["message"] = followup_message
+            await adapter._handle_raw(json.dumps(followup))
+            assert store.count_events() == before_count + 1
+            assert json.loads(
+                str(store.get_kv("catchat_inbound_cursor"))
+            ) == {"ts": 1500, "id": "m3"}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_catchat_catchup_404_degrades_silently(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "bot-404")
+    store.create_epoch("ZONE-A", "ZONE-B", 0)
+    actor = _PersistingSyncActor(store)
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(
+            404, json={"error": {"code": "NOT_FOUND", "message": "missing"}}
+        )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ) as client:
+            adapter = CatChatAdapter(
+                bot_config=_sync_bot(),
+                chat_server_url="http://gateway.test",
+                actor=actor,
+                http_client=client,
+            )
+            result = await adapter.sync_missed_messages_and_deletions()
+        assert result == {"messages": 0, "deletions": 0}
+        assert actor.events == []
+        assert store.count_events() == 0
+        assert "/internal/messages/catchup" in requests
+        assert "/internal/messages/deletions" in requests
+        inbound_cursor = json.loads(
+            str(store.get_kv("catchat_inbound_cursor"))
+        )
+        deletion_cursor = json.loads(
+            str(store.get_kv("catchat_deletion_cursor"))
+        )
+        assert inbound_cursor["ts"] > 0 and inbound_cursor["id"] == ""
+        assert deletion_cursor["ts"] > 0 and deletion_cursor["id"] == ""
+        audits = store.list_audit_logs(event_type="error")
+        assert any(
+            log["detail"].get("kind") == "catchat_sync_baseline"
+            and log["detail"].get("status") == 404
+            for log in audits
+        )
+    finally:
+        store.close()
