@@ -827,7 +827,10 @@ class WorldTools:
             '"canonical_name":"新建或标准名","scope":"local"|"area",'
             '"add_alias":true|false}。'
             "local 表示可面对面相遇的具体小地点；area 表示学校、城市、大区域等泛区域。"
-            "如果地名有歧义、无法确定或不确定是否同一地点，保守选择 create 且 scope=area。"
+            "如果地名有歧义、无法确定或不确定是否同一地点，"
+            "保守选择现有地点：必须 decision=reuse，填写 openPlaces 中"
+            "最相近地点的 place_id，并沿用其 scope；不要用 create。"
+            "只有确认现有地点都不符合时才 create。"
         )
 
     def _place_user_prompt(
@@ -1044,7 +1047,7 @@ class WorldTools:
                         self._place_user_prompt(
                             raw_location, new_places, excerpts
                         ),
-                        max_tokens=160,
+                        max_tokens=640,
                         purpose="place_resolve_retry",
                     )
                     if isinstance(retry_decision, Mapping):
@@ -1156,7 +1159,7 @@ class WorldTools:
         decision = await runner.decide(
             self._place_system_prompt(),
             self._place_user_prompt(raw_text, places, excerpts),
-            max_tokens=160,
+            max_tokens=640,
             purpose="place_resolve",
         )
         if isinstance(decision, Mapping):

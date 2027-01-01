@@ -466,6 +466,9 @@ async def test_place_resolver_l4_ambiguous_alias_and_409_single_retry(
         assert "咱们实验室" in prompt_text
         assert "nearbyActors" not in prompt_text
         assert "members" not in prompt_text
+        assert "保守选择现有地点" in prompt_text
+        assert "保守选择 create" not in prompt_text
+        assert triage.calls[0]["max_tokens"] == 640
     finally:
         if tools.store is not None:
             tools.store.close()
@@ -550,6 +553,7 @@ async def test_place_resolver_l4_ambiguous_alias_and_409_single_retry(
         )
         assert "wp_new" in retry_prompt
         assert "wp_old" not in retry_prompt
+        assert triage2.calls[1]["max_tokens"] == 640
     finally:
         if tools2.store is not None:
             tools2.store.close()
