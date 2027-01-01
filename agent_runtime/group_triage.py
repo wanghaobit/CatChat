@@ -437,6 +437,39 @@ class GroupTriageEngine:
         # suppress when the latest bot message is itself a polite group ball.
         return self._looks_like_polite_ball(content)
 
+    def _effective_bot_streak_threshold(
+        self,
+        base_threshold: float,
+        *,
+        channel_type: str,
+        batch_events: Any,
+        social_context: Any,
+    ) -> float:
+        """Gently raise the good_addition threshold on consecutive bot turns.
+
+        Only applies to group channels when the latest message came from a bot
+        and at least 2 consecutive bot messages have occurred since the last
+        human message. Controlled by ``turn_continuation_drive`` (0..100,
+        default 25):
+        - drive >= 60: +0 boost
+        - drive == 25: +3.5 / +7.0 / +10.5 for bots_since = 2 / 3 / 4+
+        - drive == 0:  +6.0 / +12.0 / +18.0
+        Never applies to ``social_fit == "essential"`` and never hard-mutes.
+        """
+        if not is_group_channel(channel_type) and channel_type != "onebot":
+            return float(base_threshold)
+        trigger_from_bot, bots_since, drive, _content = self._context_flags(
+            batch_events, social_context
+        )
+        if not trigger_from_bot or bots_since < 2:
+            return float(base_threshold)
+        restraint = max(0.0, (60 - drive) / 60.0)
+        if restraint <= 0.0:
+            return float(base_threshold)
+        streak_steps = min(3, bots_since - 1)
+        boost = round(streak_steps * 6.0 * restraint, 1)
+        return min(92.0, float(base_threshold) + boost)
+
     def _build_messages(
         self,
         *,
@@ -625,8 +658,17 @@ class GroupTriageEngine:
                 )[:160],
             )
             return decision, False
+        good_addition_threshold = self._effective_bot_streak_threshold(
+            threshold,
+            channel_type=channel_type,
+            batch_events=batch_events,
+            social_context=social_context,
+        )
         should_speak = self._compute_should_speak(
-            decision, channel_type=channel_type, threshold=threshold
+            decision,
+            channel_type=channel_type,
+            threshold=threshold,
+            good_addition_threshold=good_addition_threshold,
         )
         return decision, should_speak
 
@@ -636,6 +678,7 @@ class GroupTriageEngine:
         *,
         channel_type: str,
         threshold: float,
+        good_addition_threshold: float | None = None,
     ) -> bool:
         if decision.action == "silent":
             return False
@@ -656,7 +699,12 @@ class GroupTriageEngine:
                 max(decision.weighted_score, float(decision.relevance_score))
                 >= minimum
             )
-        return decision.weighted_score >= minimum
+        effective_min = (
+            float(good_addition_threshold)
+            if good_addition_threshold is not None
+            else minimum
+        )
+        return decision.weighted_score >= effective_min
 
 
 __all__ = [

@@ -2657,16 +2657,20 @@ class WorldStateArbitrator:
             self.world_chats.reconcile_world_chats_tx(
                 conn, now_ms, events
             )
-            self._maybe_greet_candidate_tx(
-                conn,
-                actor_type,
-                actor_id,
-                actor_name,
-                new_place,
-                now_ms,
-                events,
-                tz_map,
-            )
+            if not (
+                actor_type == "bot"
+                and arrival_reason == "en_route_arrived"
+            ):
+                self._maybe_greet_candidate_tx(
+                    conn,
+                    actor_type,
+                    actor_id,
+                    actor_name,
+                    new_place,
+                    now_ms,
+                    events,
+                    tz_map,
+                )
         if actor_type == "user" and (actor_id not in affected_users):
             affected_users.append(actor_id)
         for uid in affected_users:

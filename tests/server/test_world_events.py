@@ -1378,3 +1378,73 @@ def test_proposal_accept_arrived_false_eta_auto_arrives(env: Any) -> None:
         and payload.get("reason") == "en_route_arrived"
         for bid, payload in env.bot_calls
     )
+    assert not any(
+        payload.get("type") == "world.encounter.greet_candidate"
+        for _bid, payload in env.bot_calls
+    )
+
+
+def test_en_route_bot_arrival_avoids_double_wakeup_while_user_arrival_greets(
+    env: Any,
+) -> None:
+    client = env.client
+    admin = env.admin_headers
+    clock = env.clock
+    user = _make_user(client, admin, "dedup-user", "王同学")
+    bot_a = _make_bot(client, admin, "dedup-a", "苏禾")
+    bot_b = _make_bot(client, admin, "dedup-b", "南枝")
+
+    lab_id = _resolve_place(client, bot_a, "301实验室")
+    _resolve_place(client, bot_a, "北门咖啡馆")
+
+    # Put user and bot_a in 301实验室 first.
+    _user_present(client, user, "301实验室", activity="整理实验记录")
+    _bot_present(client, bot_a, "301实验室", place_id=lab_id, activity="调试设备")
+
+    # bot_b departs en_route to 301实验室 with eta=10s.
+    start = clock["now"]
+    res_b = client.put(
+        "/internal/world/me",
+        headers=bot_b["headers"],
+        json={
+            "movementState": "en_route",
+            "destination": "301实验室",
+            "etaSeconds": 10,
+            "timezone": TZ,
+        },
+    )
+    assert res_b.status_code == 200, res_b.text
+
+    # Advance clock to auto-arrival; bot_b should get world.arrival.synced ONLY,
+    # without simultaneously firing world.encounter.greet_candidate.
+    env.bot_calls.clear()
+    clock["now"] = start + 10_000
+    view_b = client.get(
+        "/internal/world/view",
+        headers=bot_b["headers"],
+        params={"timezone": TZ},
+    )
+    assert view_b.status_code == 200, view_b.text
+    assert view_b.json()["movementState"] == "present"
+    assert any(
+        bid == bot_b["id"]
+        and payload.get("type") == "world.arrival.synced"
+        and payload.get("reason") == "en_route_arrived"
+        for bid, payload in env.bot_calls
+    )
+    assert not any(
+        payload.get("type") == "world.encounter.greet_candidate"
+        for _bid, payload in env.bot_calls
+    )
+
+    # By contrast, when the user explicitly arrives at a place with a bot,
+    # world.encounter.greet_candidate still fires normally.
+    clock["now"] += 40 * 60_000  # clear 30m encounter greet cooldown
+    _bot_present(client, bot_a, "北门咖啡馆", activity="看书")
+    env.bot_calls.clear()
+    _user_present(client, user, "北门咖啡馆", activity="买咖啡")
+    assert any(
+        bid == bot_a["id"]
+        and payload.get("type") == "world.encounter.greet_candidate"
+        for bid, payload in env.bot_calls
+    )
