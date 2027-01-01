@@ -251,3 +251,65 @@ async def test_world_arrival_synced_updates_cache_notice_and_wake(
             and log["detail"].get("grace_seconds") == 15
             for log in store.list_audit_logs()
         )
+
+
+@pytest.mark.asyncio
+async def test_note_user_presence_forwards_activity_from_keyword_fields(
+    tmp_path: Path,
+) -> None:
+    """note_user_presence must not drop activity when called with kwargs.
+
+    WorldTools invokes the adapter with keyword fields (including snake_case
+    aliases), so activity binds to the adapter's explicit parameter rather
+    than **kwargs. Regression for note requests being rejected with
+    "activity 不能为空".
+    """
+
+    store = SessionStore(tmp_path / "bot")
+    actor = SinkActor(store)
+    bot = BotConfig(
+        id="xiaohe",
+        display_name="小禾",
+        account_id="xiaohe",
+        bot_token="secret-token",
+        bio="测试",
+    )
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/internal/world/user-note":
+            seen["body"] = json.loads(request.content.decode("utf-8"))
+            return httpx.Response(
+                200, json={"ok": True, "deduplicated": False}
+            )
+        return httpx.Response(
+            404, json={"error": {"code": "NOT_FOUND"}}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as client:
+        adapter = CatChatAdapter(
+            bot_config=bot,
+            chat_server_url="http://gateway.test",
+            actor=actor,
+            http_client=client,
+        )
+        await adapter.note_user_presence(
+            userId="u-1",
+            user_id="u-1",
+            conversationId="conv-1",
+            conversation_id="conv-1",
+            location="餐厅",
+            activity="吃早饭",
+            presenceAction="present",
+            presence_action="present",
+            source="tool",
+        )
+
+    body = seen["body"]
+    assert body["activity"] == "吃早饭"
+    assert body["location"] == "餐厅"
+    assert body["userId"] == "u-1"
+    assert body["presenceAction"] == "present"
+    store.close()

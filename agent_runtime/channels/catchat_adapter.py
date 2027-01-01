@@ -3001,11 +3001,11 @@ class CatChatAdapter(ChannelAdapter):
             fields.update(payload)
         elif isinstance(payload, str):
             fields["location"] = payload
-            if isinstance(activity, str):
-                fields["activity"] = activity
         elif payload is not None:
             fields["payload"] = payload
         fields.update(kwargs)
+        if activity is not None:
+            fields["activity"] = str(activity)
         if presence_action is not None:
             fields["presenceAction"] = str(presence_action)
         if destination is not None:
