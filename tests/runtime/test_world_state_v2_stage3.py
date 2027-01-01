@@ -261,6 +261,8 @@ def test_send_reply_schema_closed_byte_stable_and_open_world_fields(
             "instant",
         ]
         assert props["scene_action_kind"]["default"] == "ongoing"
+        assert "update_my_presence" in props["scene_action"]["description"]
+        assert "不会离开现场" in props["scene_action"]["description"]
         assert send_on["parameters"]["required"] == ["text"]
 
         # Hot toggle back off restores byte-identical closed schema.
@@ -1222,6 +1224,9 @@ async def test_update_my_presence_schema_and_onsite_summary_cache(
         assert "note_user_presence" in note_desc or "此工具" in note_desc
         assert "来X找我" in note_desc
         assert "到X等我" in note_desc
+        update_desc = TOOL_SCHEMAS["update_my_presence"][0]
+        assert "要离开当前地点或现场时" in update_desc
+        assert "en_route" in update_desc
         registry = ToolRegistry(
             workspace=workspace,
             store=store,

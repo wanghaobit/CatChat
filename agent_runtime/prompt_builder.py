@@ -1222,6 +1222,12 @@ def render_world_anchor(
             "update_my_presence 设一次（非必须，顺手即可）。"
         )
     lines.append(
+        "要离开当前地点或现场时，必须调用 update_my_presence，"
+        "把 movement_state 设为 en_route 并填写 destination，"
+        "或直接更新到新地点；只在 send_reply 的 scene_action 里写"
+        "“往外走/离开”不会离场，也不会退出当前世界群聊。"
+    )
+    lines.append(
         "以上是你的当前生活背景，仅在话题相关时自然使用，"
         "平时无需复述，也不要据此编造未发生过的经历。"
     )

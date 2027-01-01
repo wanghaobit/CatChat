@@ -579,6 +579,7 @@ def test_zone_a_and_zone_b_byte_identical_and_world_block_rendering(
             "平时无需复述，也不要据此编造未发生过的经历。"
         )
         assert anti in enabled_text
+        assert "要离开当前地点或现场时" in enabled_text
         # Turn directive still present in Zone C alongside the world block.
         assert "<turn_directive>" in enabled_text
 

@@ -550,6 +550,10 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             "Default-No：只有你真实发生位置/动作变化或需要维护常驻点时调用，"
             "日常闲聊不要调用；本工具不会自动修改公开状态小标签，"
             "如需更新状态标签请自行按需调用 update_status。"
+            "要离开当前地点或现场时（包括“出门转转、先走了”），"
+            "必须调用本工具：把 movement_state 设为 en_route 并填写 "
+            "destination，或直接更新到新地点；只在聊天或 scene_action "
+            "里写“走了、往外走”不会离场，也不会退出当前世界群聊。"
         ),
         _schema_object(
             {
@@ -712,7 +716,11 @@ TOOL_ORDER = list(TOOL_SCHEMAS.keys())
 _SEND_REPLY_WORLD_EXTRA_PROPERTIES: dict[str, Any] = {
     "scene_action": _str_prop(
         "可选：你在当前面对面物理现场刚做出的可观察肢体动作"
-        "（只描述自己的动作，绝不替别人写反应/心理；普通网聊勿填）"
+        "（只描述自己的动作，绝不替别人写反应/心理；普通网聊勿填）。"
+        "如果动作表示你要离场或走出当前地点，必须同时调用 "
+        "update_my_presence，设置 movement_state='en_route' 和 "
+        "destination，或直接更新到新地点；仅填写本字段不会离开现场，"
+        "也不会退出当前世界群聊。"
     ),
     "scene_action_targets": _array_str_prop(
         "可选：动作涉及的在场对象昵称列表（如 [\"南枝\"]、[\"用户\"]），"
