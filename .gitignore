@@ -45,3 +45,7 @@ legacy/
 .DS_Store
 **/.DS_Store
 ._*
+
+# Web / PWA
+web_app/node_modules/
+web_app/.vite/

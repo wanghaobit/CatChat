@@ -21,6 +21,7 @@
 | `bots/<bot_id>/workspace/` | Companion's tool workspace (images, files, shell working dir) | ✅ Drop files here for the companion to share |
 | `bots/<bot_id>/sessions.sqlite` | Lifelong unified session, reminders, offline sync cursors | ❌ Do not hand-edit; back up with `catchat backup` |
 | `data/chat.sqlite` | Chat server database (users, bots, messages, feed, world places & aliases) | ⚠️ Use app/API normally; manual world places see Section 5 |
+| `web_app/` & `chat_server/web_dist/` | Mobile-first Web / PWA client source and pre-built static bundle (auto-hosted on port `8787`; no Node.js required on user servers) | ✅ For custom builds, run `npm run build` inside `web_app/` |
 
 ---
 
