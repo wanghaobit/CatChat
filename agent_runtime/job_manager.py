@@ -374,6 +374,10 @@ class BackgroundJobManager:
             "title": clean_title,
             "status": "running",
             "pid": process.pid,
+            "note": (
+                "后台任务已异步启动，严禁在本轮 sleep 或轮询等待；"
+                "请先用 send_reply 告知用户并结束本轮，任务完成后系统会自动推送汇报。"
+            ),
         }
 
     async def _drain_output(

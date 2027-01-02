@@ -2074,10 +2074,23 @@ class CatChatAdapter(ChannelAdapter):
         content: str,
         tags: list[str] | None = None,
         image_path: str | None = None,
+        image_paths: list[str] | None = None,
     ) -> dict[str, Any]:
-        upload_ids: list[str] = []
+        paths: list[str] = []
+        seen: set[str] = set()
+        raw_paths: list[str] = []
         if image_path:
-            upload = await self._upload_file(image_path, kind="image")
+            raw_paths.append(str(image_path))
+        if image_paths:
+            raw_paths.extend(str(item) for item in image_paths)
+        for raw in raw_paths:
+            text = raw.strip()
+            if text and text not in seen:
+                seen.add(text)
+                paths.append(text)
+        upload_ids: list[str] = []
+        for path in paths:
+            upload = await self._upload_file(path, kind="image")
             upload_ids.append(str(upload["id"]))
         payload: dict[str, Any] = {
             "content": content,

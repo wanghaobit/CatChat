@@ -2129,6 +2129,8 @@ class BotActor:
                 "这是后台任务结束汇报：请结合任务标题、状态、退出码与输出尾部，"
                 "用自然口吻调用 send_reply 向用户汇报结果（成功说明产出，"
                 "失败或超时说明原因），不要泄露内部思考过程。"
+                "如果任务产出了新图片需要分享，每张新图只需通过 "
+                "send_reply(image_path=...) 发送一次，不要复制改名或重复发送同一张图。"
             )
         return rendered
 
@@ -2394,6 +2396,12 @@ class BotActor:
                 )
                 for call, call_id, args_json in call_specs:
                     skipped = ctx.declined
+                    blocked_bg_wait = (
+                        not skipped
+                        and ctx.background_job_started
+                        and call.name
+                        in {"run_shell", "get_job_output", "list_jobs"}
+                    )
                     if skipped:
                         # Every tool_call_id in the assistant message must be
                         # closed with a role="tool" event, otherwise the next
@@ -2407,12 +2415,56 @@ class BotActor:
                             ensure_ascii=False,
                             separators=(",", ":"),
                         )
+                    elif blocked_bg_wait:
+                        ctx.background_wait_blocked_count += 1
+                        result_str = json.dumps(
+                            {
+                                "ok": False,
+                                "error": "background_job_wait_blocked",
+                                "message": (
+                                    "后台任务已异步启动，严禁在本轮使用 "
+                                    "run_shell/sleep、get_job_output 或 list_jobs "
+                                    "做同步等待或轮询。请立即调用 send_reply 简短回复用户"
+                                    "并结束本轮；任务完成后系统会自动推送 [后台任务汇报]。"
+                                ),
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        self.store.record_audit(
+                            "background_wait_blocked",
+                            channel_type=ctx.channel_type,
+                            channel_id=ctx.channel_id,
+                            detail={
+                                "tool": call.name,
+                                "blocked_count": ctx.background_wait_blocked_count,
+                                "job_ids": list(ctx.background_job_ids),
+                            },
+                        )
                     else:
                         result_str = await self.tool_registry.execute(
                             call.name, args_json, ctx
                         )
+                        if call.name == "start_background_job":
+                            parsed_bg: Any = None
+                            if isinstance(result_str, Mapping):
+                                parsed_bg = result_str
+                            else:
+                                try:
+                                    parsed_bg = json.loads(result_str)
+                                except (TypeError, ValueError):
+                                    parsed_bg = None
+                            if (
+                                isinstance(parsed_bg, Mapping)
+                                and parsed_bg.get("ok") is True
+                            ):
+                                ctx.background_job_started = True
+                                job_id = parsed_bg.get("job_id")
+                                if job_id:
+                                    ctx.background_job_ids.append(str(job_id))
                     if (
                         not skipped
+                        and not blocked_bg_wait
                         and heartbeat_event_ids
                         and call.name
                         in {
@@ -2479,6 +2531,11 @@ class BotActor:
                         },
                     )
                 if ctx.declined:
+                    break
+                if ctx.background_job_started and (
+                    ctx.sent_count > 0
+                    or ctx.background_wait_blocked_count >= 2
+                ):
                     break
 
             # turn_sent_guard:

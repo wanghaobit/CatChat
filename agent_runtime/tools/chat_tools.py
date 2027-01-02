@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import os
@@ -258,7 +259,7 @@ def _conv_label(
 class ChatTools:
     """Chat-facing tools bound to a bot actor and the active TurnContext."""
 
-    DEFAULT_IMAGE_DEDUP_WINDOW_SECONDS = 90.0
+    DEFAULT_IMAGE_DEDUP_WINDOW_SECONDS = 300.0
 
     def __init__(
         self,
@@ -280,18 +281,32 @@ class ChatTools:
         self._get_adapter_cb = get_adapter
         self._image_dedup_window_seconds = max(0.0, float(image_dedup_window_seconds))
         self._clock = clock or time.monotonic
-        # (channel_id, resolved_image_path) -> (fingerprint, sent_monotonic_ts)
+        # (channel_id, content_hash) -> (last_resolved_path, sent_monotonic_ts)
         self._recent_sent_images: dict[
-            tuple[str, str], tuple[tuple[str, int, int], float]
+            tuple[str, str], tuple[str, float]
         ] = {}
 
     @staticmethod
-    def _image_fingerprint(resolved_path: str) -> tuple[str, int, int]:
+    def _image_content_hash(resolved_path: str) -> str:
+        hasher = hashlib.sha256()
         try:
-            st = os.stat(resolved_path)
-            return (resolved_path, int(st.st_size), int(st.st_mtime_ns))
+            with open(resolved_path, "rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            return f"sha256:{hasher.hexdigest()}"
         except OSError:
-            return (resolved_path, -1, -1)
+            try:
+                st = os.stat(resolved_path)
+                return f"stat:{resolved_path}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
+            except OSError:
+                return f"path:{resolved_path}"
+
+    @classmethod
+    def _image_fingerprint(cls, resolved_path: str) -> str:
+        return cls._image_content_hash(resolved_path)
 
     def _prune_recent_sent_images(self, now: float) -> None:
         window = self._image_dedup_window_seconds
@@ -300,7 +315,7 @@ class ChatTools:
             return
         expired = [
             key
-            for key, (_fp, sent_ts) in self._recent_sent_images.items()
+            for key, (_path, sent_ts) in self._recent_sent_images.items()
             if (now - sent_ts) >= window
         ]
         for key in expired:
@@ -311,22 +326,25 @@ class ChatTools:
             return False
         now = float(self._clock())
         self._prune_recent_sent_images(now)
-        entry = self._recent_sent_images.get((str(channel_id), resolved_path))
+        content_hash = self._image_content_hash(resolved_path)
+        key = (str(channel_id), content_hash)
+        entry = self._recent_sent_images.get(key)
         if entry is None:
             return False
-        prev_fp, sent_ts = entry
+        _prev_path, sent_ts = entry
         if (now - sent_ts) >= self._image_dedup_window_seconds:
-            self._recent_sent_images.pop((str(channel_id), resolved_path), None)
+            self._recent_sent_images.pop(key, None)
             return False
-        return prev_fp == self._image_fingerprint(resolved_path)
+        return True
 
     def _record_sent_image(self, channel_id: str, resolved_path: str) -> None:
         if self._image_dedup_window_seconds <= 0.0:
             return
         now = float(self._clock())
         self._prune_recent_sent_images(now)
-        self._recent_sent_images[(str(channel_id), resolved_path)] = (
-            self._image_fingerprint(resolved_path),
+        content_hash = self._image_content_hash(resolved_path)
+        self._recent_sent_images[(str(channel_id), content_hash)] = (
+            resolved_path,
             now,
         )
 

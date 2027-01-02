@@ -39,6 +39,9 @@ class TurnContext:
     freshness_checker: Callable[..., Any] | None = None
     batch_events: list[Any] = field(default_factory=list)
     social_context: dict[str, Any] = field(default_factory=dict)
+    background_job_started: bool = False
+    background_job_ids: list[str] = field(default_factory=list)
+    background_wait_blocked_count: int = 0
 
     @property
     def channel(self) -> str:
@@ -204,14 +207,19 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         _schema_object({"post_id": _str_prop("动态 ID")}, ["post_id"]),
     ),
     "create_feed_post": (
-        "在动态广场发布一条新图文动态。",
+        "在动态广场发布一条新图文动态（支持单图或多图，最多 9 张）。",
         _schema_object(
             {
                 "content": _str_prop(
                     "动态正文（" + _CATGIRL_EMOJI_SHORT_HINT + "）"
                 ),
                 "tags": _array_str_prop("可选话题标签，不含 #"),
-                "image_path": _str_prop("可选：workspace 内图片路径"),
+                "image_path": _str_prop(
+                    "可选：workspace 内单张图片路径；若需附带多张图请使用 image_paths"
+                ),
+                "image_paths": _array_str_prop(
+                    "可选：workspace 内多张图片路径列表，最多 9 张（可替代或配合 image_path 使用）"
+                ),
             },
             ["content"],
         ),
@@ -510,6 +518,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             "可查看电脑状态、读写指定路径、运行脚本与本机命令；"
             "仍禁止全盘扫描根目录 /（find / 会被拦截），并受超时限制；"
             "高风险或不可逆操作前先向主人确认。"
+            "启动后台任务后请立即用 send_reply 简短告知用户任务已开始并结束本轮，"
+            "严禁在本轮使用 run_shell(sleep)、get_job_output 或 list_jobs 同步等待或轮询结果；"
+            "任务结束后系统会自动推送 [后台任务汇报] 通知你。"
         ),
         _schema_object(
             {
@@ -995,6 +1006,7 @@ class ToolRegistry:
             args.get("content", ""),
             tags=args.get("tags"),
             image_path=args.get("image_path"),
+            image_paths=args.get("image_paths"),
             ctx=ctx,
         )
 

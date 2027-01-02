@@ -158,6 +158,7 @@ class ChannelAdapter(ABC):
         content: str,
         tags: list[str] | None = None,
         image_path: str | None = None,
+        image_paths: list[str] | None = None,
     ) -> Any:
         raise NotImplementedError
 
