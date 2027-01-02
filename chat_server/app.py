@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
 
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import ServerConfig
@@ -162,4 +165,124 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     async def bot_websocket(websocket: WebSocket) -> None:
         await hub.handle_bot(websocket)
 
+    _register_web_static_routes(app)
     return app
+
+
+def _web_dist_dir() -> Path:
+    configured = str(os.environ.get("CATCHAT_WEB_DIST_DIR") or "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (Path(__file__).resolve().parent / "web_dist").resolve()
+
+
+def _is_reserved_web_path(path: str) -> bool:
+    normalized = "/" + str(path or "").lstrip("/")
+    for prefix in ("/api", "/internal", "/ws"):
+        if normalized == prefix or normalized.startswith(prefix + "/"):
+            return True
+    return normalized == "/health" or normalized.startswith("/health/")
+
+
+def _is_unsafe_static_path(raw_path: str) -> bool:
+    decoded = unquote(str(raw_path or ""))
+    if "\x00" in decoded or "\\" in decoded:
+        return True
+    candidate = PurePosixPath(decoded)
+    return any(part == ".." for part in candidate.parts)
+
+
+def _resolve_static_file(root: Path, raw_path: str) -> Path | None:
+    if _is_unsafe_static_path(raw_path):
+        return None
+    relative = unquote(str(raw_path or "")).lstrip("/")
+    if not relative:
+        return None
+    root_resolved = root.resolve()
+    try:
+        target = (root_resolved / relative).resolve()
+        target.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    if not target.is_file():
+        return None
+    return target
+
+
+def _static_response(
+    root: Path,
+    raw_path: str,
+    cache_control: str,
+    media_type: str | None = None,
+) -> FileResponse | JSONResponse:
+    target = _resolve_static_file(root, raw_path)
+    if target is None:
+        return _error_response(404, "NOT_FOUND", "Not Found")
+    headers = {"Cache-Control": cache_control}
+    return FileResponse(
+        target,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
+def _register_web_static_routes(app: FastAPI) -> None:
+    root = _web_dist_dir()
+    index_file = root / "index.html"
+    if not index_file.is_file():
+        return
+
+    @app.get("/assets/{asset_path:path}", include_in_schema=False, response_model=None)
+    async def serve_web_assets(asset_path: str) -> FileResponse | JSONResponse:
+        return _static_response(
+            root,
+            f"assets/{asset_path}",
+            "public, max-age=31536000, immutable",
+        )
+
+    @app.get("/cat-emojis/{emoji_path:path}", include_in_schema=False, response_model=None)
+    async def serve_web_cat_emojis(emoji_path: str) -> FileResponse | JSONResponse:
+        return _static_response(
+            root,
+            f"cat-emojis/{emoji_path}",
+            "public, max-age=2592000",
+        )
+
+    @app.get("/icons/{icon_path:path}", include_in_schema=False, response_model=None)
+    async def serve_web_icons(icon_path: str) -> FileResponse | JSONResponse:
+        return _static_response(
+            root,
+            f"icons/{icon_path}",
+            "public, max-age=2592000",
+        )
+
+    @app.get("/manifest.webmanifest", include_in_schema=False, response_model=None)
+    async def serve_web_manifest() -> FileResponse | JSONResponse:
+        return _static_response(
+            root,
+            "manifest.webmanifest",
+            "no-cache",
+            media_type="application/manifest+json",
+        )
+
+    @app.get("/sw.js", include_in_schema=False, response_model=None)
+    async def serve_web_service_worker() -> FileResponse | JSONResponse:
+        return _static_response(
+            root,
+            "sw.js",
+            "no-cache",
+            media_type="application/javascript",
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False, response_model=None)
+    async def serve_web_spa(full_path: str) -> FileResponse | JSONResponse:
+        normalized = "/" + str(full_path or "").lstrip("/")
+        if _is_reserved_web_path(normalized):
+            return _error_response(404, "NOT_FOUND", "Not Found")
+        if _is_unsafe_static_path(full_path):
+            return _error_response(404, "NOT_FOUND", "Not Found")
+        return FileResponse(
+            index_file,
+            media_type="text/html",
+            headers={"Cache-Control": "no-cache"},
+        )

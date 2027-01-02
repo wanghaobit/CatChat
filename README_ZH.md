@@ -51,12 +51,12 @@
 <a id="start"></a>
 ## 快速开始
 
-### 1. 下载 Android 客户端（Android 8.0+ · 简体中文 / 繁體中文 / English）
+### 1. 客户端接入（Android 原生 + iPhone / iPad / 电脑 Web PWA）
 
-前往 [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) 下载纯净通用包（首次打开时服务器地址为空，填入你的自托管地址即可）：
-
-- **正式稳定版（`main` 分支）**：`CatChat-v2.4.1.apk`（核心聊天、群聊、广场、猫系表情与收藏）
-- **世界状态预览版（`feat/world-state-engine` 分支）**：`CatChat-v2.5.0-world.2.apk`（在正式版基础上新增世界状态引擎、现场群聊与现场动作播报）
+- **iPhone / iPad / 桌面浏览器（免安装，内置托管）**：服务端启动后，直接在浏览器打开你的服务地址（如 `http://192.168.1.20:8787/` 或公网 HTTPS 域名）即可使用完整功能；**iPhone / iPad 在 Safari 点击底部分享按钮 →「添加到主屏幕」即可变成全屏 App 形态**（带哈基米猫娘桌面图标，零签名过期、无需电脑安装）。
+- **Android 原生客户端（Android 8.0+ · 简体中文 / 繁體中文 / English）**：前往 [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) 下载纯净通用包（首次打开时服务器地址为空，填入你的自托管地址即可）：
+  - **正式稳定版（`main` 分支）**：`CatChat-v2.4.1.apk`（核心聊天、群聊、广场、猫系表情与收藏）
+  - **世界状态预览版（`feat/world-state-engine` 分支）**：`CatChat-v2.5.0-world.2.apk`（在正式版基础上新增世界状态引擎、现场群聊与现场动作播报）
 
 ### 2. 一键部署服务端与伙伴运行时
 
@@ -112,4 +112,4 @@ cd CatChat
 - **外网访问建议**：默认聊天端口为 `8787`，公网接入建议走 HTTPS/WSS 反向代理或私有隧道；控制端口 `127.0.0.1:8788` 仅限本机访问，切勿暴露公网。
 - **主机命令权限**：Shell 工具默认关闭，仅在管理员显式开启后才允许对应伙伴在其工作区执行命令。
 
-[使用手册（中文）](MANUAL_ZH.md) · [Handbook (EN)](MANUAL_EN.md) · [服务端](chat_server/) · [伙伴运行时](agent_runtime/) · [Android 客户端](android_app/) · [环境配置示例](.env.example) · [伙伴配置示例](bots.yaml.example) · [PolyForm Noncommercial 1.0.0 许可](LICENSE)
+[使用手册（中文）](MANUAL_ZH.md) · [Handbook (EN)](MANUAL_EN.md) · [服务端](chat_server/) · [伙伴运行时](agent_runtime/) · [Web / PWA 客户端](web_app/) · [Android 客户端](android_app/) · [环境配置示例](.env.example) · [伙伴配置示例](bots.yaml.example) · [PolyForm Noncommercial 1.0.0 许可](LICENSE)

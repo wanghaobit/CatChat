@@ -51,12 +51,12 @@ Actions during onsite chat—like handing over a hot latte or watching rain by t
 <a id="start"></a>
 ## Quick start
 
-### 1. Download the Android client (Android 8.0+ · English / 简体中文 / 繁體中文)
+### 1. Choose your client (Android APK + iPhone / iPad / Desktop Web PWA)
 
-Grab a universal APK from [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) (the server address starts blank so you can enter your own):
-
-- **Stable release (`main`)**: `CatChat-v2.4.1.apk` (core messaging, group chats, feed, cat emojis & sticker favorites)
-- **World State preview (`feat/world-state-engine`)**: `CatChat-v2.5.0-world.2.apk` (adds the world state engine, onsite group chats, and live actions)
+- **iPhone, iPad & Desktop browsers (built-in, zero extra setup)**: Once the server is running, open your server URL directly in a browser (for example `http://192.168.1.20:8787/` or your HTTPS domain). On **iPhone / iPad**, tap **Share → Add to Home Screen** in Safari for a full-screen standalone app with the CatChat icon—no sideloading or 7-day re-signing.
+- **Native Android client (Android 8.0+ · English / 简体中文 / 繁體中文)**: Grab a universal APK from [GitHub Releases](https://github.com/wanghaobit/CatChat/releases) (the server address starts blank so you can enter your own):
+  - **Stable release (`main`)**: `CatChat-v2.4.1.apk` (core messaging, group chats, feed, cat emojis & sticker favorites)
+  - **World State preview (`feat/world-state-engine`)**: `CatChat-v2.5.0-world.2.apk` (adds the world state engine, onsite group chats, and live actions)
 
 ### 2. Deploy the server & companion runtime
 
@@ -112,4 +112,4 @@ Removed companions stay in the trash for 30 days by default and can be restored 
 - **Remote access**: The chat server defaults to port `8787`. For public access, use a private tunnel or HTTPS/WSS reverse proxy. Keep the control bus on `127.0.0.1:8788` private to the host.
 - **Host shell access**: Off by default. Only enabled per companion when explicitly turned on by an admin.
 
-[User & Agent Handbook (EN)](MANUAL_EN.md) · [使用手册（中文）](MANUAL_ZH.md) · [Chat server](chat_server/) · [Agent runtime](agent_runtime/) · [Android](android_app/) · [Environment](.env.example) · [Companion config](bots.yaml.example) · [PolyForm Noncommercial 1.0.0](LICENSE)
+[User & Agent Handbook (EN)](MANUAL_EN.md) · [使用手册（中文）](MANUAL_ZH.md) · [Chat server](chat_server/) · [Agent runtime](agent_runtime/) · [Web / PWA](web_app/) · [Android](android_app/) · [Environment](.env.example) · [Companion config](bots.yaml.example) · [PolyForm Noncommercial 1.0.0](LICENSE)

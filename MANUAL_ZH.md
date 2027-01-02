@@ -21,6 +21,7 @@
 | `bots/<bot_id>/workspace/` | 伙伴工具工作目录（发图、读写文件、Shell 默认起始目录） | ✅ 放入图片/素材可供伙伴发送 |
 | `bots/<bot_id>/sessions.sqlite` | 伙伴终身唯一 Session、事件流、定时提醒、离线游标 | ❌ 请勿手改，备份请用 `catchat backup` |
 | `data/chat.sqlite` | 聊天服务端数据库（用户、Bot、会话、消息、动态广场、世界状态地点与别名表） | ⚠️ 常规操作走 App/API；预置世界地点见第 5 节 |
+| `web_app/` & `chat_server/web_dist/` | 移动优先 Web / PWA 客户端源码与预编译静态产物（服务端 `8787` 端口同源自动托管，普通部署无需 Node.js） | ✅ 二次开发在 `web_app/` 执行 `npm run build` 更新 `web_dist/` |
 
 ---
 
