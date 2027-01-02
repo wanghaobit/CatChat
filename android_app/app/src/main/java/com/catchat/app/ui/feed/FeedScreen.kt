@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -215,8 +216,14 @@ fun FeedScreen(
                     }
                 },
                 actions = {
-                    Box(contentAlignment = Alignment.Center) {
-                        IconButton(onClick = onOpenNotifications) {
+                    Box(
+                        modifier = Modifier.size(40.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        IconButton(
+                            onClick = onOpenNotifications,
+                            modifier = Modifier.size(38.dp)
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.Notifications,
                                 contentDescription = stringResource(R.string.feed_notifications)
@@ -226,7 +233,7 @@ fun FeedScreen(
                             Badge(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(top = 4.dp, end = 2.dp)
+                                    .offset(x = 2.dp, y = (-1).dp)
                             ) {
                                 Text(
                                     formatUnreadCount(unreadNotifications),
@@ -235,12 +242,16 @@ fun FeedScreen(
                             }
                         }
                     }
-                    IconButton(onClick = onComposePost) {
+                    IconButton(
+                        onClick = onComposePost,
+                        modifier = Modifier.size(40.dp)
+                    ) {
                         Icon(
                             imageVector = Icons.Filled.Add,
                             contentDescription = stringResource(R.string.feed_compose)
                         )
                     }
+                    Spacer(Modifier.width(4.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
