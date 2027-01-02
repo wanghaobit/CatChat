@@ -167,7 +167,6 @@
     <string name="ui_save_failed">儲存失敗，請稍後重試</string>
     <string name="ui_saving">儲存中…</string>
     <string name="ui_save_gallery">儲存至相簿</string>
-    <string name="ui_pinch_zoom">雙指縮放 · 拖曳檢視</string>
     <string name="ui_yesterday_time">昨天 %1$s</string>
     <string name="ui_just_now">剛剛</string>
     <string name="ui_minutes_ago">%1$d 分鐘前</string>
@@ -549,6 +548,18 @@
     <string name="admin_api_key_optional">API Key（選填）</string>
     <string name="admin_add_provider">新增供應商</string>
     <string name="admin_global_default_llm">全域預設 LLM</string>
+    <string name="admin_global_provider_empty_hint">暫無可用供應商，請先在下方「供應商池」中新增供應商</string>
+    <string name="admin_provider_pool_empty_hint">暫無供應商，點擊「+ 新增供應商」新增</string>
+    <string name="admin_provider_pool_select_hint">選擇一個供應商作為全域預設</string>
+    <string name="admin_provider_global_default_badge">全域預設</string>
+    <string name="admin_provider_bound_bots">Bot 專用：%1$s</string>
+    <string name="admin_provider_unused">尚未綁定</string>
+    <string name="admin_primary_model_pool_optional">主模型微調（可留空跟隨池預設）</string>
+    <string name="admin_primary_model_optional">主模型名稱（留空使用供應商預設模型）</string>
+    <string name="admin_bot_provider_select_hint">從供應商池選擇一個供應商</string>
+    <string name="admin_bot_provider_empty_hint">暫無可用供應商，請先到「全域模型與供應商設定」新增供應商</string>
+    <string name="admin_follow_global_llm">目前跟隨全域預設：%1$s / %2$s</string>
+    <string name="admin_select_provider_required">請先選擇一個供應商</string>
     <string name="admin_context_tokens">上下文視窗 Tokens（選填）</string>
     <string name="admin_net_error">網路異常，請檢查伺服器連線</string>
     <string name="admin_request_failed_code">請求失敗（%1$d）</string>

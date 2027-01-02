@@ -150,14 +150,14 @@ class V21UiAndProtocolTest {
         assertTrue(portrait.first / portrait.second >= 0.55f - 0.01f)
 
         val extremeLandscape = computeImageThumbnailDp(4000, 500)
-        assertTrue(extremeLandscape.first in 120f..220f)
-        assertTrue(extremeLandscape.second in 100f..260f)
-        assertTrue(extremeLandscape.first / extremeLandscape.second <= 1.81f)
+        assertTrue(extremeLandscape.first <= 220f)
+        assertTrue(extremeLandscape.second <= 260f)
+        assertEquals(8f, extremeLandscape.first / extremeLandscape.second, 0.01f)
 
         val extremePortrait = computeImageThumbnailDp(500, 4000)
-        assertTrue(extremePortrait.first in 120f..220f)
-        assertTrue(extremePortrait.second in 100f..260f)
-        assertTrue(extremePortrait.first / extremePortrait.second >= 0.54f)
+        assertTrue(extremePortrait.first <= 220f)
+        assertTrue(extremePortrait.second <= 260f)
+        assertEquals(0.125f, extremePortrait.first / extremePortrait.second, 0.01f)
     }
 
     @Test

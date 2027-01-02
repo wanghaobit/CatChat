@@ -167,7 +167,6 @@
     <string name="ui_save_failed">Save failed. Try again later</string>
     <string name="ui_saving">Saving…</string>
     <string name="ui_save_gallery">Save to gallery</string>
-    <string name="ui_pinch_zoom">Pinch to zoom · drag to pan</string>
     <string name="ui_yesterday_time">Yesterday %1$s</string>
     <string name="ui_just_now">Just now</string>
     <string name="ui_minutes_ago">%1$dm ago</string>
@@ -549,6 +548,18 @@
     <string name="admin_api_key_optional">API Key (optional)</string>
     <string name="admin_add_provider">Add provider</string>
     <string name="admin_global_default_llm">Global default LLM</string>
+    <string name="admin_global_provider_empty_hint">No providers available yet. Add one in the Provider pool below first.</string>
+    <string name="admin_provider_pool_empty_hint">No providers yet. Tap “+ Add provider” to add one.</string>
+    <string name="admin_provider_pool_select_hint">Select a provider as the global default</string>
+    <string name="admin_provider_global_default_badge">Global default</string>
+    <string name="admin_provider_bound_bots">Bot override: %1$s</string>
+    <string name="admin_provider_unused">Not assigned</string>
+    <string name="admin_primary_model_pool_optional">Primary model override (optional; leave blank for pool default)</string>
+    <string name="admin_primary_model_optional">Primary model (leave blank to use provider default)</string>
+    <string name="admin_bot_provider_select_hint">Select a provider from the provider pool</string>
+    <string name="admin_bot_provider_empty_hint">No providers available. Add one in Global model &amp; provider settings first.</string>
+    <string name="admin_follow_global_llm">Following global default: %1$s / %2$s</string>
+    <string name="admin_select_provider_required">Select a provider first</string>
     <string name="admin_context_tokens">Context window tokens (optional)</string>
     <string name="admin_net_error">Network error. Check server connection</string>
     <string name="admin_request_failed_code">Request failed (%1$d)</string>

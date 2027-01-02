@@ -828,31 +828,26 @@ fun formatUnreadCount(count: Int): String =
 
 /**
  * Adaptive image thumbnail dimensions in dp. Missing/non-positive metadata
- * falls back to 180x180; aspect ratio is clamped to 0.55..1.8 with width in
- * 120..220dp and height in 100..260dp.
+ * falls back to 180x180; valid metadata preserves the source aspect ratio and
+ * scales the thumbnail to fit within 220dp (width) x 260dp (height) without
+ * stretching or cropping.
  */
 fun computeImageThumbnailDp(width: Int?, height: Int?): Pair<Float, Float> {
     if (width == null || height == null || width <= 0 || height <= 0) {
         return 180f to 180f
     }
-    val ratio = (width.toFloat() / height.toFloat()).coerceIn(0.55f, 1.8f)
+    val ratio = width.toFloat() / height.toFloat()
     var w = 180f
     var h = 180f / ratio
-    if (w < 120f) {
-        w = 120f
-        h = w / ratio
-    } else if (w > 220f) {
+    if (w > 220f) {
         w = 220f
         h = w / ratio
     }
-    if (h < 100f) {
-        h = 100f
-        w = h * ratio
-    } else if (h > 260f) {
+    if (h > 260f) {
         h = 260f
         w = h * ratio
     }
-    return w.coerceIn(120f, 220f) to h.coerceIn(100f, 260f)
+    return w to h
 }
 
 private fun compareReplyOrder(

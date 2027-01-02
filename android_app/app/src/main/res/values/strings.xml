@@ -167,7 +167,6 @@
     <string name="ui_save_failed">保存失败，请稍后重试</string>
     <string name="ui_saving">保存中…</string>
     <string name="ui_save_gallery">保存到相册</string>
-    <string name="ui_pinch_zoom">双指缩放 · 拖动查看</string>
     <string name="ui_yesterday_time">昨天 %1$s</string>
     <string name="ui_just_now">刚刚</string>
     <string name="ui_minutes_ago">%1$d 分钟前</string>
@@ -549,6 +548,18 @@
     <string name="admin_api_key_optional">API Key（可选）</string>
     <string name="admin_add_provider">添加提供商</string>
     <string name="admin_global_default_llm">全局默认 LLM</string>
+    <string name="admin_global_provider_empty_hint">暂无可用提供商，请先在下方「提供商池」中添加提供商</string>
+    <string name="admin_provider_pool_empty_hint">暂无提供商，点击「+ 添加提供商」新增</string>
+    <string name="admin_provider_pool_select_hint">选择一个提供商作为全局默认</string>
+    <string name="admin_provider_global_default_badge">全局默认</string>
+    <string name="admin_provider_bound_bots">Bot 专用：%1$s</string>
+    <string name="admin_provider_unused">尚未绑定</string>
+    <string name="admin_primary_model_pool_optional">主模型微调（可留空跟随池默认）</string>
+    <string name="admin_primary_model_optional">主模型名（留空使用提供商默认模型）</string>
+    <string name="admin_bot_provider_select_hint">从提供商池选择一个提供商</string>
+    <string name="admin_bot_provider_empty_hint">暂无可用提供商，请先到「全局模型与提供商设置」添加提供商</string>
+    <string name="admin_follow_global_llm">当前跟随全局默认：%1$s / %2$s</string>
+    <string name="admin_select_provider_required">请先选择一个提供商</string>
     <string name="admin_context_tokens">上下文窗口 Tokens（可选）</string>
     <string name="admin_net_error">网络异常，请检查服务器连接</string>
     <string name="admin_request_failed_code">请求失败（%1$d）</string>
