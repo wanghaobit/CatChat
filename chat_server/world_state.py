@@ -984,7 +984,8 @@ class WorldStateArbitrator:
         rows = conn.execute(
             "SELECT DISTINCT p.* FROM world_place_aliases a "
             "JOIN world_places p ON p.id = a.place_id "
-            "WHERE a.normalized_alias = ? AND p.visibility = 'open'",
+            "WHERE a.normalized_alias = ? AND p.visibility = 'open' "
+            "AND p.merged_into_place_id IS NULL",
             (alias_key,),
         ).fetchall()
         if len(rows) != 1:
@@ -1032,6 +1033,10 @@ class WorldStateArbitrator:
         existing: dict[str, Any] | None = (
             dict(existing_row) if existing_row is not None else None
         )
+        if existing is not None and existing.get("merged_into_place_id"):
+            existing = self._place_row_by_id(
+                conn, existing.get("merged_into_place_id")
+            )
         if existing is None and visibility == "open":
             existing = self._find_unique_open_alias_place_tx(
                 conn, normalized
@@ -1156,7 +1161,8 @@ class WorldStateArbitrator:
             conn = self.db.conn
             version = self.db.get_world_places_version()
             rows = conn.execute(
-                "SELECT * FROM world_places WHERE visibility = 'open' "
+                "SELECT * FROM world_places "
+                "WHERE visibility = 'open' AND merged_into_place_id IS NULL "
                 "ORDER BY updated_at DESC, created_at DESC, rowid DESC"
             ).fetchall()
             places = [
@@ -1196,7 +1202,7 @@ class WorldStateArbitrator:
             for place_id in place_ids:
                 row = conn.execute(
                     "SELECT * FROM world_places WHERE id = ? "
-                    "AND visibility = 'open'",
+                    "AND visibility = 'open' AND merged_into_place_id IS NULL",
                     (place_id,),
                 ).fetchone()
                 if row is not None:
@@ -1205,7 +1211,8 @@ class WorldStateArbitrator:
                     )
         else:
             rows = conn.execute(
-                "SELECT * FROM world_places WHERE visibility = 'open' "
+                "SELECT * FROM world_places "
+                "WHERE visibility = 'open' AND merged_into_place_id IS NULL "
                 "ORDER BY updated_at DESC, created_at DESC, rowid DESC"
             ).fetchall()
             places = [
@@ -1252,6 +1259,10 @@ class WorldStateArbitrator:
         existing: dict[str, Any] | None = (
             dict(existing_row) if existing_row is not None else None
         )
+        if existing is not None and existing.get("merged_into_place_id"):
+            existing = self._place_row_by_id(
+                conn, existing.get("merged_into_place_id")
+            )
         if existing is None and actual_visibility == "open":
             existing = self._find_unique_open_alias_place_tx(
                 conn, canonical_norm
@@ -1487,16 +1498,271 @@ class WorldStateArbitrator:
                 "forcedCreate": False,
             }
 
+    @staticmethod
+    def _extract_place_number_tokens(text: Any) -> set[str]:
+        raw = str(text or "")
+        tokens: set[str] = set(re.findall(r"\d+", raw))
+        cn_digits = {
+            "一": "1",
+            "二": "2",
+            "两": "2",
+            "三": "3",
+            "四": "4",
+            "五": "5",
+            "六": "6",
+            "七": "7",
+            "八": "8",
+            "九": "9",
+            "十": "10",
+            "负一": "-1",
+            "地下一": "-1",
+            "地下二": "-2",
+        }
+        for match in re.finditer(
+            r"(负一|地下一|地下二|[一二两三四五六七八九十])(?:楼|层|号|室|区|栋|座|馆)",
+            raw,
+        ):
+            mapped = cn_digits.get(match.group(1))
+            if mapped:
+                tokens.add(f"f:{mapped}")
+        for match in re.finditer(r"(\d+)(?:楼|层|f|F)", raw):
+            tokens.add(f"f:{match.group(1)}")
+        return tokens
+
+    @staticmethod
+    def _has_attached_subspace_mismatch(name_a: Any, name_b: Any) -> bool:
+        subspaces = (
+            "门口",
+            "门外",
+            "门前",
+            "旁边",
+            "对面",
+            "外面",
+            "外边",
+            "楼下",
+            "楼上",
+            "停车场",
+            "咖啡厅",
+            "咖啡馆",
+            "楼梯间",
+            "楼梯口",
+            "电梯口",
+            "卫生间",
+            "洗手间",
+            "厕所",
+            "阳台",
+            "天台",
+        )
+        a = str(name_a or "").strip()
+        b = str(name_b or "").strip()
+        for token in subspaces:
+            if (token in a) != (token in b):
+                return True
+        return False
+
+    def merge_place_as_alias(
+        self,
+        *,
+        actor_key: str,
+        source_place_id: str,
+        target_place_id: str,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Logically merge an unoccupied duplicate open place into target as alias.
+
+        Preserves the source row with ``merged_into_place_id`` instead of
+        physically deleting it so historical ``world_events``, ``world_scenes``
+        and ``world_proposals`` references remain intact.
+        """
+
+        now = self._now(now_ms)
+        raw_source_id = str(source_place_id or "").strip()
+        raw_target_id = str(target_place_id or "").strip()
+        if not raw_source_id or not raw_target_id:
+            raise validation_error("sourcePlaceId 与 targetPlaceId 不能为空")
+        with self.db._db_lock, self.db.conn:
+            conn = self.db.conn
+            self._materialize_tx(conn, now)
+            raw_source_row = conn.execute(
+                "SELECT * FROM world_places WHERE id = ?", (raw_source_id,)
+            ).fetchone()
+            target = self._place_row_by_id(conn, raw_target_id)
+            if raw_source_row is None or target is None:
+                raise validation_error("源地点或目标地点不存在")
+            source = self._place_row_by_id(conn, raw_source_id)
+            if source is None:
+                raise validation_error("源地点不存在")
+            version = self.db.get_world_places_version()
+            if str(source["id"]) == str(target["id"]):
+                already = bool(dict(raw_source_row).get("merged_into_place_id"))
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "alreadyMerged": already,
+                    "reason": "already_same_place",
+                    "placesVersion": int(version),
+                    "place": self._place_public_view_tx(conn, target),
+                }
+            if (
+                str(source.get("visibility") or "open") != "open"
+                or str(target.get("visibility") or "open") != "open"
+            ):
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "reason": "non_open_place",
+                    "placesVersion": int(version),
+                }
+            if str(target.get("scope") or "local") != "local":
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "reason": "target_not_local",
+                    "placesVersion": int(version),
+                }
+            src_name = str(source.get("display_name") or "").strip()
+            tgt_name = str(target.get("display_name") or "").strip()
+            src_nums = self._extract_place_number_tokens(src_name)
+            tgt_nums = self._extract_place_number_tokens(tgt_name)
+            if src_nums and tgt_nums and src_nums != tgt_nums:
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "reason": "number_conflict",
+                    "placesVersion": int(version),
+                }
+            if self._has_attached_subspace_mismatch(src_name, tgt_name):
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "reason": "subspace_mismatch",
+                    "placesVersion": int(version),
+                }
+            src_id = str(source["id"])
+            tgt_id = str(target["id"])
+            occupied_actor = conn.execute(
+                "SELECT 1 FROM world_actors "
+                "WHERE (place_id = ? AND movement_state != 'unknown' "
+                "  AND (expires_at IS NULL OR expires_at > ?)) "
+                "OR (destination_place_id = ? AND movement_state = 'en_route') "
+                "LIMIT 1",
+                (src_id, int(now), src_id),
+            ).fetchone()
+            occupied_scene = conn.execute(
+                "SELECT 1 FROM world_scenes "
+                "WHERE status = 'active' AND place_id = ? LIMIT 1",
+                (src_id,),
+            ).fetchone()
+            occupied_chat = conn.execute(
+                "SELECT 1 FROM conversations "
+                "WHERE kind = 'world' AND world_place_id = ? "
+                "AND archived_at IS NULL LIMIT 1",
+                (src_id,),
+            ).fetchone()
+            if occupied_actor or occupied_scene or occupied_chat:
+                return {
+                    "ok": True,
+                    "merged": False,
+                    "reason": "source_place_occupied",
+                    "placesVersion": int(version),
+                }
+            target_norms = {
+                normalize_location_name(target.get("normalized_name") or ""),
+                normalize_location_name(tgt_name),
+            }
+            src_norm = normalize_location_name(src_name)
+            if src_norm and src_norm not in target_norms:
+                conn.execute(
+                    "INSERT OR IGNORE INTO world_place_aliases("
+                    "normalized_alias, place_id, raw_alias, created_at"
+                    ") VALUES (?, ?, ?, ?)",
+                    (src_norm, tgt_id, src_name, int(now)),
+                )
+            old_aliases = conn.execute(
+                "SELECT normalized_alias, raw_alias, created_at "
+                "FROM world_place_aliases WHERE place_id = ?",
+                (src_id,),
+            ).fetchall()
+            for alias_row in old_aliases:
+                norm_alias = str(alias_row["normalized_alias"] or "").strip()
+                if norm_alias and norm_alias not in target_norms:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO world_place_aliases("
+                        "normalized_alias, place_id, raw_alias, created_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            norm_alias,
+                            tgt_id,
+                            str(alias_row["raw_alias"] or norm_alias),
+                            int(alias_row["created_at"] or now),
+                        ),
+                    )
+            conn.execute(
+                "DELETE FROM world_place_aliases WHERE place_id = ?",
+                (src_id,),
+            )
+            conn.execute(
+                "UPDATE world_places SET merged_into_place_id = ?, updated_at = ? "
+                "WHERE id = ? OR merged_into_place_id = ?",
+                (tgt_id, int(now), src_id, src_id),
+            )
+            conn.execute(
+                "UPDATE world_places SET updated_at = ? WHERE id = ?",
+                (int(now), tgt_id),
+            )
+            version = self._bump_places_version_tx(
+                conn, int(now), place_id=tgt_id
+            )
+            actor_type, actor_id = self._parse_actor_key(actor_key)
+            self._insert_transition(
+                conn,
+                int(now),
+                actor_type or "system",
+                actor_id or "world",
+                "place_merged_alias",
+                summary=f"地点「{src_name}」归并为「{tgt_name}」的别名",
+                detail={
+                    "sourcePlaceId": src_id,
+                    "sourceName": src_name,
+                    "targetPlaceId": tgt_id,
+                    "targetName": tgt_name,
+                },
+            )
+            refreshed = self._place_row_by_id(conn, tgt_id) or target
+            return {
+                "ok": True,
+                "merged": True,
+                "sourcePlaceId": src_id,
+                "targetPlaceId": tgt_id,
+                "placesVersion": int(version),
+                "place": self._place_public_view_tx(conn, refreshed),
+            }
+
     def _place_row_by_id(
         self, conn: Any, place_id: Any
     ) -> dict[str, Any] | None:
         key = str(place_id or "").strip()
         if not key:
             return None
-        row = conn.execute(
-            "SELECT * FROM world_places WHERE id = ?", (key,)
-        ).fetchone()
-        return dict(row) if row is not None else None
+        seen: set[str] = set()
+        current: dict[str, Any] | None = None
+        for _ in range(8):
+            if not key or key in seen:
+                break
+            seen.add(key)
+            row = conn.execute(
+                "SELECT * FROM world_places WHERE id = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return current
+            current = dict(row)
+            merged_into = str(
+                current.get("merged_into_place_id") or ""
+            ).strip()
+            if not merged_into or merged_into in seen:
+                return current
+            key = merged_into
+        return current
 
     def _scene_place_tx(
         self,

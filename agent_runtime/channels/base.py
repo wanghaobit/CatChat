@@ -236,6 +236,13 @@ class ChannelAdapter(ABC):
     ) -> Any:
         raise NotImplementedError
 
+    async def merge_world_place_alias(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        raise NotImplementedError
+
     async def report_world_event(
         self,
         payload: Mapping[str, Any] | None = None,

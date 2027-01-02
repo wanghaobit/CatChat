@@ -47,7 +47,9 @@ from .tools.chat_tools import ChatTools
 from .tools.world_tools import WorldTools
 from .world_fallback import (
     WorldFallbackExtractor,
+    can_consider_place_alias_merge,
     is_bot_arrived_without_user,
+    is_user_colocated_in_world_view,
     matches_location_mismatch_probe,
 )
 
@@ -602,6 +604,8 @@ class BotActor:
         self._stopping = False
         self._started = False
         self._cli_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._pending_realign_alias: dict[str, Any] | None = None
+        self._realign_alias_tasks: set[asyncio.Task[Any]] = set()
         self._ingest_counter = 0
         self._ensure_initial_epoch()
 
@@ -913,6 +917,14 @@ class BotActor:
         for future in list(self._cli_waiters.values()):
             if not future.done():
                 future.cancel()
+        for alias_task in list(self._realign_alias_tasks):
+            if not alias_task.done():
+                alias_task.cancel()
+        if self._realign_alias_tasks:
+            await asyncio.gather(
+                *list(self._realign_alias_tasks), return_exceptions=True
+            )
+            self._realign_alias_tasks.clear()
         self._cli_waiters.clear()
         seen: set[int] = set()
         for adapter in self.adapters.values():
@@ -1314,16 +1326,50 @@ class BotActor:
             self._record_audit_error("world_places", exc)
             return None
 
+    def _recent_realign_excerpts(
+        self, batch: list[Any], limit: int = 6
+    ) -> list[str]:
+        lines: list[str] = []
+        try:
+            recent = self.store.list_recent_events(limit=max(12, limit * 3))
+        except Exception:  # noqa: BLE001
+            recent = []
+        seen_ids: set[int] = set()
+        for ev in list(recent) + list(batch):
+            seq = getattr(ev, "seq", None)
+            if isinstance(seq, int):
+                if seq in seen_ids:
+                    continue
+                seen_ids.add(seq)
+            vis = str(getattr(ev, "visibility", "") or "").strip().lower()
+            if vis in {"internal", "internal_tool"}:
+                continue
+            role = str(getattr(ev, "role", "") or "").strip().lower()
+            if role not in {"user", "assistant"}:
+                continue
+            text = " ".join(
+                str(getattr(ev, "content", "") or "").split()
+            ).strip()
+            if not text:
+                continue
+            speaker = (
+                str(getattr(ev, "sender_name", "") or "").strip()
+                or ("用户" if role == "user" else self.display_name)
+            )
+            lines.append(f"{speaker}: {text[:120]}")
+        return lines[-limit:]
+
     async def _maybe_fetch_realign_places(
         self,
         adapter: Any,
         batch: list[Any],
         world_view: Any,
         ctx: TurnContext,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         if not self.world_state_enabled or not isinstance(world_view, Mapping):
-            return []
+            return [], None
         matched_user_id: str | None = None
+        matched_probe = False
         for event in reversed(batch):
             sender_type = str(
                 getattr(event, "sender_type", "") or ""
@@ -1332,30 +1378,25 @@ class BotActor:
                 continue
             content = str(getattr(event, "content", "") or "")
             if matches_location_mismatch_probe(content):
+                matched_probe = True
                 matched_user_id = (
                     str(getattr(event, "sender_id", "") or "").strip() or None
                 )
                 break
-        if matched_user_id is None and not any(
-            str(getattr(ev, "sender_type", "") or "").strip().lower() == "user"
-            and matches_location_mismatch_probe(
-                str(getattr(ev, "content", "") or "")
-            )
-            for ev in batch
-        ):
-            return []
+        if not matched_probe:
+            return [], None
         if not is_bot_arrived_without_user(
             world_view,
             user_id=matched_user_id,
             conversation_kind=ctx.conversation_kind,
         ):
-            return []
+            return [], None
         places_payload = await self._safe_get_world_places(adapter)
         if not isinstance(places_payload, Mapping):
-            return []
+            return [], None
         raw_places = places_payload.get("places")
         if not isinstance(raw_places, list):
-            return []
+            return [], None
         self_raw = world_view.get("self")
         self_view = self_raw if isinstance(self_raw, Mapping) else {}
         bot_place_id = str(
@@ -1367,12 +1408,14 @@ class BotActor:
         ).strip()
         bot_location = str(self_view.get("location") or "").strip()
         candidates: list[dict[str, Any]] = []
+        candidate_names: dict[str, str] = {}
         seen_ids: set[str] = set()
         for item in raw_places:
             if not isinstance(item, Mapping):
                 continue
             visibility = str(item.get("visibility") or "open").strip().lower()
-            if visibility != "open":
+            scope = str(item.get("scope") or "local").strip().lower()
+            if visibility != "open" or scope != "local":
                 continue
             pid = str(item.get("id") or item.get("placeId") or "").strip()
             pname = str(item.get("name") or "").strip()
@@ -1380,21 +1423,238 @@ class BotActor:
                 continue
             seen_ids.add(pid)
             candidates.append(dict(item))
+            candidate_names[pid] = pname
             if len(candidates) >= 20:
                 break
-        if candidates:
+        if not candidates:
+            return [], None
+        self.store.record_audit(
+            "world_location_realign_triggered",
+            channel_type=ctx.channel_type,
+            channel_id=ctx.channel_id,
+            detail={
+                "bot_place_id": bot_place_id or None,
+                "bot_location": bot_location or None,
+                "trigger_user_id": matched_user_id,
+                "candidate_count": len(candidates),
+            },
+        )
+        realign_meta: dict[str, Any] = {
+            "source_place_id": bot_place_id,
+            "source_name": bot_location,
+            "user_id": matched_user_id,
+            "candidate_names": candidate_names,
+            "excerpts": self._recent_realign_excerpts(batch, limit=6),
+            "channel_type": ctx.channel_type,
+            "channel_id": ctx.channel_id,
+        }
+        return candidates, realign_meta
+
+    def _get_realign_alias_runner(self) -> Any:
+        from .ephemeral_runner import EphemeralContextRunner
+
+        world_tools = getattr(self, "world_tools", None)
+        getter = getattr(world_tools, "_get_ephemeral_runner", None)
+        if callable(getter):
+            try:
+                runner = getter()
+                if runner is not None:
+                    return runner
+            except Exception:  # noqa: BLE001, S110
+                pass
+        return EphemeralContextRunner(
+            llm_client=self.llm_client,
+            store=self.store,
+            timeout_seconds=15.0,
+            default_max_tokens=1536,
+        )
+
+    async def _run_realign_alias_judge(
+        self, adapter: Any, pending: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        source_place_id = str(pending.get("source_place_id") or "").strip()
+        source_name = str(pending.get("source_name") or "").strip()
+        target_place_id = str(pending.get("target_place_id") or "").strip()
+        target_name = str(pending.get("target_name") or "").strip()
+        if not can_consider_place_alias_merge(
+            source_place_id, source_name, target_place_id, target_name
+        ):
+            return None
+        merger = getattr(adapter, "merge_world_place_alias", None)
+        if not callable(merger):
+            return None
+        excerpts = [
+            str(line).strip()
+            for line in (pending.get("excerpts") or [])
+            if str(line).strip()
+        ]
+        system_prompt = (
+            "你是共享世界地图的地点同义归并审核员。只输出严格 JSON："
+            '{"should_merge_alias": true/false, "reason": "简短中文原因"}。\n'
+            "规则（宁缺毋滥，保守判断）：\n"
+            "1) 只有当原地点名和目标地点名结合近期对话，明确指代【同一个物理地点】且只是前缀/修饰/简称不同"
+            "（例如「豪宅厨房」与「厨房」、「学校实验室」与「实验室」、「主走廊厨房」与「厨房」）时，"
+            "才返回 should_merge_alias=true。\n"
+            "2) 不同功能空间（如「书房」与「厨房」、「卧室」与「客厅」）、不同楼层或房间号"
+            "（如「一楼厨房」与「二楼厨房」、「301实验室」与「302实验室」）、或附属/方位子空间"
+            "（如「实验室门口」与「实验室」、「图书馆旁边咖啡厅」与「图书馆」）必须返回 false。\n"
+            "3) 有任何不确定性一律返回 false。"
+        )
+        excerpts_block = (
+            "\n".join(f"- {line}" for line in excerpts[-6:])
+            if excerpts
+            else "- （无近期对话摘录）"
+        )
+        user_prompt = (
+            f"原误到达地点：{source_name} (place_id={source_place_id})\n"
+            f"二次移动对齐并成功与提问用户同处的目标地点：{target_name} (place_id={target_place_id})\n"
+            f"近期对话摘录：\n{excerpts_block}\n"
+            "请判断原地点名是否应归并为目标地点的别名。"
+        )
+        runner = self._get_realign_alias_runner()
+        try:
+            decision = await runner.decide(
+                system_prompt,
+                user_prompt,
+                max_tokens=1536,
+                purpose="realign_place_alias",
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort background task
+            self._record_audit_error("realign_place_alias", exc)
+            return None
+        if not isinstance(decision, Mapping) or decision.get(
+            "should_merge_alias"
+        ) is not True:
             self.store.record_audit(
-                "world_location_realign_triggered",
-                channel_type=ctx.channel_type,
-                channel_id=ctx.channel_id,
+                "world_place_alias_skipped",
+                channel_type=str(pending.get("channel_type") or ""),
+                channel_id=str(pending.get("channel_id") or ""),
                 detail={
-                    "bot_place_id": bot_place_id or None,
-                    "bot_location": bot_location or None,
-                    "trigger_user_id": matched_user_id,
-                    "candidate_count": len(candidates),
+                    "source_place_id": source_place_id,
+                    "source_name": source_name,
+                    "target_place_id": target_place_id,
+                    "target_name": target_name,
+                    "reason": (
+                        str(decision.get("reason") or "")
+                        if isinstance(decision, Mapping)
+                        else "invalid_or_timeout"
+                    ),
                 },
             )
-        return candidates
+            return None
+        try:
+            result = merger(
+                source_place_id=source_place_id,
+                target_place_id=target_place_id,
+            )
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - best effort
+            self._record_audit_error("realign_place_alias_merge", exc)
+            return None
+        self.store.record_audit(
+            "world_place_alias_learned",
+            channel_type=str(pending.get("channel_type") or ""),
+            channel_id=str(pending.get("channel_id") or ""),
+            detail={
+                "source_place_id": source_place_id,
+                "source_name": source_name,
+                "target_place_id": target_place_id,
+                "target_name": target_name,
+                "judge_reason": str(decision.get("reason") or ""),
+                "merged": (
+                    bool(result.get("merged"))
+                    if isinstance(result, Mapping)
+                    else False
+                ),
+                "server_reason": (
+                    str(result.get("reason") or "")
+                    if isinstance(result, Mapping)
+                    else ""
+                ),
+            },
+        )
+        return dict(result) if isinstance(result, Mapping) else None
+
+    def _schedule_realign_alias_judge(
+        self, adapter: Any, pending: dict[str, Any]
+    ) -> asyncio.Task[Any]:
+        task = asyncio.create_task(
+            self._run_realign_alias_judge(adapter, dict(pending)),
+            name=f"realign-alias-{self.bot_id}",
+        )
+        self._realign_alias_tasks.add(task)
+        task.add_done_callback(self._realign_alias_tasks.discard)
+        return task
+
+    async def wait_realign_alias_tasks(
+        self, timeout: float | None = 5.0
+    ) -> None:
+        if not self._realign_alias_tasks:
+            return
+        tasks = list(self._realign_alias_tasks)
+        if timeout is None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=timeout,
+            )
+
+    def _check_pending_realign_alias(
+        self,
+        adapter: Any,
+        world_view: Any,
+        ctx: TurnContext,
+        now_ms: int,
+    ) -> None:
+        pending = self._pending_realign_alias
+        if not isinstance(pending, Mapping):
+            return
+        created_at = int(pending.get("created_at_ms") or 0)
+        if created_at and (now_ms - created_at) > 10 * 60 * 1000:
+            self._pending_realign_alias = None
+            return
+        if not isinstance(world_view, Mapping):
+            return
+        self_raw = world_view.get("self")
+        self_view = self_raw if isinstance(self_raw, Mapping) else {}
+        movement_state = str(
+            world_view.get("movementState")
+            or world_view.get("movement_state")
+            or self_view.get("movementState")
+            or self_view.get("movement_state")
+            or ""
+        ).strip().lower()
+        current_place_id = str(
+            world_view.get("placeId")
+            or world_view.get("place_id")
+            or self_view.get("placeId")
+            or self_view.get("place_id")
+            or ""
+        ).strip()
+        dest_place_id = str(
+            world_view.get("destinationPlaceId")
+            or world_view.get("destination_place_id")
+            or ""
+        ).strip()
+        target_place_id = str(pending.get("target_place_id") or "").strip()
+        source_place_id = str(pending.get("source_place_id") or "").strip()
+        if movement_state == "en_route":
+            if dest_place_id and dest_place_id != target_place_id:
+                self._pending_realign_alias = None
+            return
+        if current_place_id == target_place_id:
+            self._pending_realign_alias = None
+            if is_user_colocated_in_world_view(
+                world_view,
+                user_id=pending.get("user_id"),
+                conversation_kind=ctx.conversation_kind,
+            ):
+                self._schedule_realign_alias_judge(adapter, dict(pending))
+            return
+        if current_place_id and current_place_id != source_place_id:
+            self._pending_realign_alias = None
 
     async def _consume_world_notices(
         self, adapter: Any, now_ms: int | None = None
@@ -3059,10 +3319,13 @@ class BotActor:
                 turn_drive = 25
             world_now_ms = _now_ms()
             world_view = await self._safe_get_world_view(adapter)
+            self._check_pending_realign_alias(
+                adapter, world_view, ctx, world_now_ms
+            )
             recent_world_notices = await self._consume_world_notices(
                 adapter, world_now_ms
             )
-            realign_places = await self._maybe_fetch_realign_places(
+            realign_places, realign_meta = await self._maybe_fetch_realign_places(
                 adapter, batch, world_view, ctx
             )
             messages = PromptBuilder.build_messages(
@@ -3247,6 +3510,127 @@ class BotActor:
                                 job_id = parsed_bg.get("job_id")
                                 if job_id:
                                     ctx.background_job_ids.append(str(job_id))
+                        if (
+                            call.name == "update_my_presence"
+                            and realign_meta is not None
+                        ):
+                            parsed_pres: Any = None
+                            if isinstance(result_str, Mapping):
+                                parsed_pres = result_str
+                            else:
+                                try:
+                                    parsed_pres = json.loads(result_str)
+                                except (TypeError, ValueError):
+                                    parsed_pres = None
+                            if (
+                                isinstance(parsed_pres, Mapping)
+                                and parsed_pres.get("ok") is not False
+                                and not parsed_pres.get("error")
+                            ):
+                                try:
+                                    parsed_call_args = json.loads(args_json)
+                                except (TypeError, ValueError):
+                                    parsed_call_args = {}
+                                if not isinstance(parsed_call_args, Mapping):
+                                    parsed_call_args = {}
+                                view_after = (
+                                    parsed_pres.get("view")
+                                    if isinstance(
+                                        parsed_pres.get("view"), Mapping
+                                    )
+                                    else parsed_pres
+                                )
+                                target_pid = str(
+                                    parsed_call_args.get("place_id")
+                                    or parsed_call_args.get("placeId")
+                                    or (
+                                        view_after.get("destinationPlaceId")
+                                        if isinstance(view_after, Mapping)
+                                        else ""
+                                    )
+                                    or (
+                                        view_after.get("placeId")
+                                        if isinstance(view_after, Mapping)
+                                        else ""
+                                    )
+                                    or ""
+                                ).strip()
+                                src_pid = str(
+                                    realign_meta.get("source_place_id") or ""
+                                ).strip()
+                                if target_pid and src_pid and target_pid != src_pid:
+                                    cand_names = realign_meta.get(
+                                        "candidate_names"
+                                    ) or {}
+                                    target_name = str(
+                                        cand_names.get(target_pid)
+                                        or parsed_call_args.get("destination")
+                                        or parsed_call_args.get("location")
+                                        or ""
+                                    ).strip()
+                                    pending_entry = {
+                                        "source_place_id": src_pid,
+                                        "source_name": realign_meta.get(
+                                            "source_name"
+                                        )
+                                        or "",
+                                        "target_place_id": target_pid,
+                                        "target_name": target_name,
+                                        "user_id": realign_meta.get("user_id"),
+                                        "excerpts": list(
+                                            realign_meta.get("excerpts") or []
+                                        ),
+                                        "channel_type": realign_meta.get(
+                                            "channel_type"
+                                        ),
+                                        "channel_id": realign_meta.get(
+                                            "channel_id"
+                                        ),
+                                        "created_at_ms": _now_ms(),
+                                    }
+                                    move_state = str(
+                                        parsed_call_args.get("movement_state")
+                                        or parsed_call_args.get("movementState")
+                                        or (
+                                            view_after.get("movementState")
+                                            if isinstance(view_after, Mapping)
+                                            else ""
+                                        )
+                                        or ""
+                                    ).strip().lower()
+                                    if move_state != "en_route":
+                                        check_view: Any = view_after
+                                        if not (
+                                            isinstance(check_view, Mapping)
+                                            and any(
+                                                k in check_view
+                                                for k in (
+                                                    "physicalCompanions",
+                                                    "physical_companions",
+                                                    "physicalScene",
+                                                    "physical_scene",
+                                                    "nearbyActors",
+                                                    "nearby_actors",
+                                                )
+                                            )
+                                        ):
+                                            check_view = (
+                                                await self._safe_get_world_view(
+                                                    adapter
+                                                )
+                                            )
+                                        if is_user_colocated_in_world_view(
+                                            check_view,
+                                            user_id=realign_meta.get("user_id"),
+                                        ):
+                                            self._pending_realign_alias = None
+                                            self._schedule_realign_alias_judge(
+                                                adapter, pending_entry
+                                            )
+                                    else:
+                                        self._pending_realign_alias = (
+                                            pending_entry
+                                        )
                     if (
                         not skipped
                         and not blocked_bg_wait

@@ -20,6 +20,7 @@ from .deps import (
 from .errors import ApiError, unauthorized
 from .schemas import (
     WorldEventReportRequest,
+    WorldPlaceMergeAliasRequest,
     WorldPlaceResolveRequest,
     WorldPresenceUpdateRequest,
     WorldProposalCreateRequest,
@@ -172,6 +173,21 @@ async def world_place_resolve(
         visibility=payload.visibility,
         add_alias=payload.add_alias,
         expected_places_version=payload.expected_places_version,
+    )
+
+
+@router.post("/internal/world/places/merge-alias")
+async def world_place_merge_alias(
+    payload: WorldPlaceMergeAliasRequest,
+    bot: dict[str, Any] = Depends(get_world_bot),
+    db: ChatDatabase = Depends(get_db),
+    world: WorldStateArbitrator = Depends(_world),
+) -> dict[str, Any]:
+    return await db.write_transaction(
+        world.merge_place_as_alias,
+        actor_key=f"bot:{bot['id']}",
+        source_place_id=payload.source_place_id,
+        target_place_id=payload.target_place_id,
     )
 
 

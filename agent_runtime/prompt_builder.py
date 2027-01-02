@@ -1324,11 +1324,11 @@ def render_world_anchor(
             lines.append(
                 f"[位置对齐兜底] 对方正在询问你的位置或表示没看到你，但你当前所在的"
                 f"{cur_label}与对方并不在同一现场（可能是同一地点被创建成了不同名称）。\n"
-                "以下是刚刚重新查询到的当前世界已知开放地点列表：\n"
+                "以下是刚刚重新查询到的当前世界已知可偶遇开放地点（仅含 open + local）：\n"
                 + "\n".join(place_lines)
-                + "\n请判断是否原本要去的就是上面某个已有地点（只是叫法不同）：\n"
-                "1) 若是，请立即从上面列表中选择对应地点，调用 update_my_presence 并传入"
-                "该地点的精确 place_id 与 destination 进行二次移动对齐"
+                + "\n请优先结合近期对话里约定好的地点或对方明确提到的位置进行判断（不要仅凭字面相似盲目乱选）：\n"
+                "1) 若确认你原本要去的就是上面某个已有地点（只是叫法不同），请立即从上面列表中选择对应地点，"
+                "调用 update_my_presence 并传入该地点的精确 place_id 与 destination 进行二次移动对齐"
                 "（例如 movement_state=\"en_route\", destination=\"厨房\", "
                 "place_id=\"place:厨房\", eta_seconds=5；或直接 location=\"厨房\", "
                 "place_id=\"place:厨房\" 到场）；\n"

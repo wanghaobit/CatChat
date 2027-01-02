@@ -570,3 +570,8 @@ class WorldPlaceResolveRequest(CamelModel):
     visibility: Literal["open", "private"] = "open"
     add_alias: bool = True
     expected_places_version: int | None = None
+
+
+class WorldPlaceMergeAliasRequest(CamelModel):
+    source_place_id: str = ""
+    target_place_id: str = ""

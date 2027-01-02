@@ -2406,13 +2406,14 @@ _LOCATION_MISMATCH_THIRD_PERSON_RE = re.compile(
 _LOCATION_MISMATCH_PROBE_RE = re.compile(
     r"(?:"
     r"(?:你|你们)(?:现在|目前|如今|这会|这会儿)?(?:人)?在(?:哪|哪里|哪儿|哪边|哪个地方|什么地方|哪个位置)"
-    r"|(?:你|你们)?人呢"
+    r"|(?:你|你们)?人呢(?:啊|呀)?$"
     r"|怎么没(?:看|见|找)?(?:到|见|着)(?:你|你们)"
     r"|(?:没|没有|看不|找不|见不)(?:看|见|找)?(?:到|见|着)(?:你|你们)"
-    r"|(?:怎么|为啥|为什么)?(?:这儿|这里|这边)?(?:没人|没有人|空荡荡)"
-    r"|(?:你|你们)?(?:怎么)?不在(?:这|这里|这儿|这边)"
+    r"|^(?:怎么|为啥|为什么)?(?:这儿|这里|这边)?(?:都)?(?:没人|没有人|空荡荡)(?:啊|呀|呢|吗|嘛|吧)?$"
+    r"|(?:你|你们)(?:怎么)?不在(?:这|这里|这儿|这边)"
+    r"|^(?:你|你们)?(?:已经)?(?:到了吗|到了没|到哪了|到哪儿了|到哪里了|怎么还没(?:到|来|过来))(?:啊|呀|呢)?$"
     r"|(?:你|你们)(?:已经)?(?:到了吗|到了没|到哪了|到哪儿了|到哪里了|怎么还没(?:到|来|过来))"
-    r"|(?:我|咱)(?:已经|都|早就)?(?:到了|在这|在这里|在这儿)[^，,。！？!?；;\n]{0,8}(?:等你|没看到|没人|你在哪|人呢)"
+    r"|(?:我|咱)(?:已经|都|早就)?(?:到了|在这|在这里|在这儿)[^，,。！？!?；;\n]{0,8}(?:等你|没看到|没人$|你在哪|人呢)"
     r"|\bwhere\s+are\s+you\b"
     r"|\b(?:can'?t|cannot|don'?t)\s+(?:see|find)\s+you\b"
     r"|\bare\s+you\s+(?:here|there)\b"
@@ -2449,6 +2450,72 @@ def _world_meaningful_str(value: Any) -> str:
     if not text or text.lower() in {"unknown", "none", "null", "n/a"}:
         return ""
     return text
+
+
+def is_user_colocated_in_world_view(
+    world_view: Any,
+    *,
+    user_id: str | None = None,
+    conversation_kind: str | None = None,
+) -> bool:
+    """Return True when the user is confirmed co-located with the bot."""
+
+    if str(conversation_kind or "").strip().lower() == "world":
+        return True
+    if not isinstance(world_view, Mapping):
+        return False
+    target_uid = str(user_id or "").strip()
+
+    def _contains_user(items: Any) -> bool:
+        if not isinstance(items, list):
+            return False
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            actor_type = str(
+                item.get("actorType")
+                or item.get("actor_type")
+                or item.get("type")
+                or ""
+            ).strip().lower()
+            if actor_type != "user":
+                continue
+            actor_id = str(
+                item.get("actorId")
+                or item.get("actor_id")
+                or item.get("id")
+                or ""
+            ).strip()
+            if not target_uid or not actor_id or actor_id == target_uid:
+                return True
+        return False
+
+    if _contains_user(
+        world_view.get("physicalCompanions")
+        or world_view.get("physical_companions")
+    ):
+        return True
+    physical_scene = (
+        world_view.get("physicalScene") or world_view.get("physical_scene")
+    )
+    if isinstance(physical_scene, Mapping) and _contains_user(
+        physical_scene.get("members")
+    ):
+        return True
+    if _contains_user(
+        world_view.get("nearbyActors") or world_view.get("nearby_actors")
+    ):
+        return True
+    nearby_scenes = (
+        world_view.get("nearbyScenes") or world_view.get("nearby_scenes")
+    )
+    if isinstance(nearby_scenes, list):
+        for scene in nearby_scenes:
+            if isinstance(scene, Mapping) and _contains_user(
+                scene.get("members")
+            ):
+                return True
+    return False
 
 
 def is_bot_arrived_without_user(
@@ -2492,64 +2559,101 @@ def is_bot_arrived_without_user(
     )
     if not bot_location and not bot_place_id:
         return False
+    return not is_user_colocated_in_world_view(
+        world_view,
+        user_id=user_id,
+        conversation_kind=conversation_kind,
+    )
 
-    target_uid = str(user_id or "").strip()
 
-    def _contains_user(items: Any) -> bool:
-        if not isinstance(items, list):
+_ALIAS_SUBSPACE_TOKENS = (
+    "门口",
+    "门外",
+    "门前",
+    "旁边",
+    "对面",
+    "外面",
+    "外边",
+    "楼下",
+    "楼上",
+    "停车场",
+    "咖啡厅",
+    "咖啡馆",
+    "楼梯间",
+    "楼梯口",
+    "电梯口",
+    "卫生间",
+    "洗手间",
+    "厕所",
+    "阳台",
+    "天台",
+)
+_ALIAS_CN_FLOOR_MAP = {
+    "一": "1",
+    "二": "2",
+    "两": "2",
+    "三": "3",
+    "四": "4",
+    "五": "5",
+    "六": "6",
+    "七": "7",
+    "八": "8",
+    "九": "9",
+    "十": "10",
+    "负一": "-1",
+    "地下一": "-1",
+    "地下二": "-2",
+}
+
+
+def _place_number_signature(text: Any) -> set[str]:
+    raw = str(text or "")
+    tokens: set[str] = set(re.findall(r"\d+", raw))
+    for match in re.finditer(
+        r"(负一|地下一|地下二|[一二两三四五六七八九十])(?:楼|层|号|室|区|栋|座|馆)",
+        raw,
+    ):
+        mapped = _ALIAS_CN_FLOOR_MAP.get(match.group(1))
+        if mapped:
+            tokens.add(f"f:{mapped}")
+    for match in re.finditer(r"(\d+)(?:楼|层|f|F)", raw):
+        tokens.add(f"f:{match.group(1)}")
+    return tokens
+
+
+def can_consider_place_alias_merge(
+    source_place_id: Any,
+    source_name: Any,
+    target_place_id: Any,
+    target_name: Any,
+) -> bool:
+    """Fast local pre-guard before asking the ephemeral branch to judge alias merge."""
+
+    src_id = str(source_place_id or "").strip()
+    tgt_id = str(target_place_id or "").strip()
+    src_label = str(source_name or "").strip()
+    tgt_label = str(target_name or "").strip()
+    if not src_id or not tgt_id or src_id == tgt_id:
+        return False
+    if src_id.startswith("private:") or tgt_id.startswith("private:"):
+        return False
+    if not src_label or not tgt_label:
+        return False
+    src_nums = _place_number_signature(src_label)
+    tgt_nums = _place_number_signature(tgt_label)
+    if src_nums and tgt_nums and src_nums != tgt_nums:
+        return False
+    for token in _ALIAS_SUBSPACE_TOKENS:
+        if (token in src_label) != (token in tgt_label):
             return False
-        for item in items:
-            if not isinstance(item, Mapping):
-                continue
-            actor_type = str(
-                item.get("actorType")
-                or item.get("actor_type")
-                or item.get("type")
-                or ""
-            ).strip().lower()
-            if actor_type != "user":
-                continue
-            actor_id = str(
-                item.get("actorId")
-                or item.get("actor_id")
-                or item.get("id")
-                or ""
-            ).strip()
-            if not target_uid or not actor_id or actor_id == target_uid:
-                return True
-        return False
-
-    if _contains_user(
-        world_view.get("physicalCompanions")
-        or world_view.get("physical_companions")
-    ):
-        return False
-    physical_scene = (
-        world_view.get("physicalScene") or world_view.get("physical_scene")
-    )
-    if isinstance(physical_scene, Mapping) and _contains_user(
-        physical_scene.get("members")
-    ):
-        return False
-    if _contains_user(
-        world_view.get("nearbyActors") or world_view.get("nearby_actors")
-    ):
-        return False
-    nearby_scenes = (
-        world_view.get("nearbyScenes") or world_view.get("nearby_scenes")
-    )
-    if isinstance(nearby_scenes, list):
-        for scene in nearby_scenes:
-            if isinstance(scene, Mapping) and _contains_user(
-                scene.get("members")
-            ):
-                return False
     return True
 
 
 __all__ = [
     "WorldFallbackExtractor",
+    "can_consider_place_alias_merge",
     "is_bot_arrived_without_user",
+    "is_user_colocated_in_world_view",
     "matches_location_mismatch_probe",
     "matches_onsite_leave_gate",
     "matches_scene_action_gate",

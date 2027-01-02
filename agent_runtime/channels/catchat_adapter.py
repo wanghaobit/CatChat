@@ -63,6 +63,8 @@ _WORLD_FIELD_ALIASES: dict[str, str] = {
     "source_message_ts": "sourceMessageTs",
     "proposal_id": "proposalId",
     "place_id": "placeId",
+    "source_place_id": "sourcePlaceId",
+    "target_place_id": "targetPlaceId",
     "place_scope": "placeScope",
     "raw_location": "rawLocation",
     "canonical_name": "canonicalName",
@@ -3277,6 +3279,16 @@ class CatChatAdapter(ChannelAdapter):
         fields = _camelize_world_fields(payload, kwargs)
         return await self._world_request(
             "POST", "/internal/world/places/resolve", json_body=fields
+        )
+
+    async def merge_world_place_alias(
+        self,
+        payload: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        fields = _camelize_world_fields(payload, kwargs)
+        return await self._world_request(
+            "POST", "/internal/world/places/merge-alias", json_body=fields
         )
 
     async def get_world_view(

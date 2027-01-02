@@ -225,6 +225,7 @@ CREATE TABLE IF NOT EXISTS world_places (
     visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
     scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'area')),
     owner_actor_key TEXT,
+    merged_into_place_id TEXT REFERENCES world_places(id) ON DELETE SET NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -559,6 +560,7 @@ class ChatDatabase:
                 visibility TEXT NOT NULL CHECK (visibility IN ('open', 'private')) DEFAULT 'open',
                 scope TEXT NOT NULL DEFAULT 'local' CHECK (scope IN ('local', 'area')),
                 owner_actor_key TEXT,
+                merged_into_place_id TEXT REFERENCES world_places(id) ON DELETE SET NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             )
@@ -570,6 +572,11 @@ class ChatDatabase:
                 "ALTER TABLE world_places ADD COLUMN scope TEXT "
                 "NOT NULL DEFAULT 'local' "
                 "CHECK (scope IN ('local', 'area'))"
+            )
+        if "merged_into_place_id" not in place_columns:
+            self.conn.execute(
+                "ALTER TABLE world_places ADD COLUMN merged_into_place_id TEXT "
+                "REFERENCES world_places(id) ON DELETE SET NULL"
             )
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_world_places_updated "
