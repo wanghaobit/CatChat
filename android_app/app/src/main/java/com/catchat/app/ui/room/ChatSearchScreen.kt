@@ -85,6 +85,7 @@ import com.catchat.app.ui.common.groupMessagesByDate
 import com.catchat.app.ui.common.messagePreviewText
 import com.catchat.app.ui.common.parseSingleAttachment
 import com.catchat.app.ui.common.showToast
+import com.catchat.app.ui.common.stickerCollectMessageRes
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -392,6 +393,25 @@ fun ChatSearchScreen(
                         ?: message
                     viewerImage = null
                     onMessageSelected(target.serverId ?: target.id)
+                },
+                onCollectSticker = { index ->
+                    val item = viewerEntries.getOrNull(index)?.second
+                    if (item != null) {
+                        scope.launch {
+                            val result = container.stickerRepository
+                                .collectFromImageSource(
+                                    imageUrlOrLocalPath = item.imageUrlOrLocalPath,
+                                    filename = item.filename,
+                                    mediaRepository = container.mediaRepository
+                                )
+                            showToast(
+                                context,
+                                context.getString(
+                                    stickerCollectMessageRes(result)
+                                )
+                            )
+                        }
+                    }
                 }
             )
         }

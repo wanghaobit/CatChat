@@ -83,6 +83,7 @@ import com.catchat.app.AppContainer
 import com.catchat.app.data.local.FeedPostEntity
 import com.catchat.app.data.remote.Attachment
 import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.CatEmojiText
 import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.TagChip
@@ -95,7 +96,9 @@ import com.catchat.app.ui.common.formatUnreadCount
 import com.catchat.app.ui.common.parseAttachments
 import com.catchat.app.ui.common.parseFeedFilter
 import com.catchat.app.ui.common.parseTags
+import com.catchat.app.ui.common.showToast
 import com.catchat.app.ui.common.splitContentWithHashtags
+import com.catchat.app.ui.common.stickerCollectMessageRes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -459,6 +462,25 @@ fun FeedScreen(
             onDismiss = {
                 viewerImages = emptyList()
                 viewerIndex = 0
+            },
+            onCollectSticker = { index ->
+                val attachment = viewerImages.getOrNull(index)
+                if (attachment != null) {
+                    scope.launch {
+                        val result = container.stickerRepository
+                            .collectFromImageSource(
+                                imageUrlOrLocalPath = attachment.url,
+                                filename = attachment.filename,
+                                mediaRepository = container.mediaRepository
+                            )
+                        showToast(
+                            context,
+                            context.getString(
+                                stickerCollectMessageRes(result)
+                            )
+                        )
+                    }
+                }
             }
         )
     }
@@ -560,11 +582,11 @@ private fun FeedPostCard(
             }
             if (post.content.isNotBlank()) {
                 Spacer(Modifier.height(10.dp))
-                Text(
-                    text = contentAnnotated,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                CatEmojiText(
+                    text = post.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    allowStandaloneLarge = false
                 )
             }
             if (extraTags.isNotEmpty()) {

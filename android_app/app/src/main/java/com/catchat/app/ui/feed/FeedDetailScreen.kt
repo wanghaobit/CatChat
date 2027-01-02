@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -71,6 +72,8 @@ import com.catchat.app.R
 import com.catchat.app.data.local.FeedPostEntity
 import com.catchat.app.data.local.FeedReplyEntity
 import com.catchat.app.data.remote.Attachment
+import com.catchat.app.ui.common.CatEmojiQuickPicker
+import com.catchat.app.ui.common.CatEmojiText
 import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
@@ -87,6 +90,7 @@ import com.catchat.app.ui.common.parseTags
 import com.catchat.app.ui.common.resolveMentionedIds
 import com.catchat.app.ui.common.shouldOpenMentionPicker
 import com.catchat.app.ui.common.showToast
+import com.catchat.app.ui.common.stickerCollectMessageRes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -139,6 +143,7 @@ fun FeedDetailScreen(
 
     var loaded by remember(postId) { mutableStateOf(false) }
     var commentText by remember(postId) { mutableStateOf("") }
+    var showEmojiPicker by remember(postId) { mutableStateOf(false) }
     var replyTarget by remember(postId) { mutableStateOf<FeedReplyEntity?>(null) }
     var sendingReply by remember { mutableStateOf(false) }
     var showMentionPicker by remember(postId) { mutableStateOf(false) }
@@ -341,12 +346,43 @@ fun FeedDetailScreen(
                             }
                         }
                     }
+                    if (showEmojiPicker) {
+                        CatEmojiQuickPicker(
+                            onEmojiSelected = { item ->
+                                commentText += item.code
+                                showEmojiPicker = false
+                            },
+                            modifier = Modifier.padding(
+                                horizontal = 8.dp,
+                                vertical = 4.dp
+                            )
+                        )
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.Bottom
                     ) {
+                        IconButton(
+                            onClick = {
+                                showEmojiPicker = !showEmojiPicker
+                            },
+                            enabled = !sendingReply,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SentimentSatisfied,
+                                contentDescription = stringResource(
+                                    R.string.cat_emoji_quick_pick
+                                ),
+                                tint = if (showEmojiPicker) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                         IconButton(
                             onClick = {
                                 showMentionPicker = !showMentionPicker
@@ -692,6 +728,25 @@ fun FeedDetailScreen(
             onDismiss = {
                 viewerImages = emptyList()
                 viewerIndex = 0
+            },
+            onCollectSticker = { index ->
+                val attachment = viewerImages.getOrNull(index)
+                if (attachment != null) {
+                    scope.launch {
+                        val result = container.stickerRepository
+                            .collectFromImageSource(
+                                imageUrlOrLocalPath = attachment.url,
+                                filename = attachment.filename,
+                                mediaRepository = container.mediaRepository
+                            )
+                        showToast(
+                            context,
+                            context.getString(
+                                stickerCollectMessageRes(result)
+                            )
+                        )
+                    }
+                }
             }
         )
     }
@@ -754,10 +809,11 @@ private fun PostDetailCard(
             }
             if (post.content.isNotBlank()) {
                 Spacer(Modifier.size(12.dp))
-                Text(
+                CatEmojiText(
                     text = post.content,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    allowStandaloneLarge = false
                 )
             }
             if (tags.isNotEmpty()) {
@@ -950,10 +1006,11 @@ private fun FeedReplyRow(
                         }
                     }
                     Spacer(Modifier.size(4.dp))
-                    Text(
+                    CatEmojiText(
                         text = reply.content,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        allowStandaloneLarge = false
                     )
                     if (attachments.isNotEmpty()) {
                         Spacer(Modifier.size(6.dp))

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -734,7 +735,8 @@ fun CompactInputField(
     enabled: Boolean = true,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
-    textStyle: TextStyle? = null
+    textStyle: TextStyle? = null,
+    onFocus: (() -> Unit)? = null
 ) {
     var focused by remember { mutableStateOf(false) }
     val resolvedTextStyle = (
@@ -782,7 +784,10 @@ fun CompactInputField(
                     onValueChange = onValueChange,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { focused = it.isFocused },
+                        .onFocusChanged {
+                            focused = it.isFocused
+                            if (it.isFocused) onFocus?.invoke()
+                        },
                     enabled = enabled,
                     textStyle = resolvedTextStyle,
                     keyboardOptions = keyboardOptions,
@@ -815,14 +820,16 @@ fun FullscreenImageViewerDialog(
     filename: String?,
     mediaRepository: MediaRepository,
     onDismiss: () -> Unit,
-    onLocate: (() -> Unit)? = null
+    onLocate: (() -> Unit)? = null,
+    onCollectSticker: ((Int) -> Unit)? = null
 ) {
     FullscreenImageViewerDialog(
         images = listOf(ViewerImageItem(imageUrlOrLocalPath, filename)),
         initialIndex = 0,
         mediaRepository = mediaRepository,
         onDismiss = onDismiss,
-        onLocate = onLocate?.let { callback -> { _: Int -> callback() } }
+        onLocate = onLocate?.let { callback -> { _: Int -> callback() } },
+        onCollectSticker = onCollectSticker
     )
 }
 
@@ -833,7 +840,8 @@ fun FullscreenImageViewerDialog(
     initialIndex: Int = 0,
     mediaRepository: MediaRepository,
     onDismiss: () -> Unit,
-    onLocate: ((Int) -> Unit)? = null
+    onLocate: ((Int) -> Unit)? = null,
+    onCollectSticker: ((Int) -> Unit)? = null
 ) {
     if (images.isEmpty()) return
     val container = currentAppContainer()
@@ -1058,6 +1066,27 @@ fun FullscreenImageViewerDialog(
                             imageVector = Icons.Filled.Search,
                             contentDescription = stringResource(
                                 R.string.component_locate_chat
+                            ),
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                if (onCollectSticker != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .clickable {
+                                onCollectSticker(pagerState.currentPage)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.StarBorder,
+                            contentDescription = stringResource(
+                                R.string.cat_emoji_collect_action
                             ),
                             tint = Color.White,
                             modifier = Modifier.size(22.dp)

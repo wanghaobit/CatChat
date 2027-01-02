@@ -19,6 +19,7 @@ class AuthRepository(
     private val chatRepository: ChatRepository? = null,
     private val feedRepository: FeedRepository? = null,
     private val worldRepository: WorldRepository? = null,
+    private val stickerRepository: StickerRepository? = null,
     private val imageLoader: ImageLoader? = null,
     private val avatarCacheSaver: (suspend (String?) -> String?)? = null
 ) {
@@ -59,6 +60,7 @@ class AuthRepository(
         // performs the single connect() + syncAll() + refreshFeed().
         realtimeClient.disconnect()
         prefs.saveLogin(normalized, response.accessToken, response.user)
+        stickerRepository?.reloadForCurrentUser()
         cacheLoginAvatarFor(response.user)
         return response.user
     }
@@ -141,6 +143,7 @@ class AuthRepository(
         chatRepository?.resetInMemoryState()
         feedRepository?.resetInMemoryState()
         worldRepository?.resetInMemoryState()
+        stickerRepository?.reloadForCurrentUser()
     }
 
     fun currentUser(): UserProfile? = prefs.currentUser()

@@ -16,6 +16,7 @@ import com.catchat.app.data.repo.AuthenticatedImageLoaderFactory
 import com.catchat.app.data.repo.ChatRepository
 import com.catchat.app.data.repo.FeedRepository
 import com.catchat.app.data.repo.MediaRepository
+import com.catchat.app.data.repo.StickerRepository
 import com.catchat.app.data.repo.WorldRepository
 import com.catchat.app.data.remote.WorldUserView
 import kotlinx.coroutines.CoroutineScope
@@ -100,6 +101,10 @@ class AppContainer(context: Context) {
         scope = applicationScope,
         cacheDir = appContext.cacheDir
     )
+    val stickerRepository: StickerRepository = StickerRepository(
+        context = appContext,
+        prefs = prefs
+    )
     val authRepository: AuthRepository = AuthRepository(
         prefs = prefs,
         apiClient = apiClient,
@@ -108,6 +113,7 @@ class AppContainer(context: Context) {
         chatRepository = chatRepository,
         feedRepository = feedRepository,
         worldRepository = worldRepository,
+        stickerRepository = stickerRepository,
         imageLoader = imageLoader,
         avatarCacheSaver = { url ->
             if (url.isNullOrBlank()) null else mediaRepository.cacheLoginAvatar(url)
@@ -115,6 +121,7 @@ class AppContainer(context: Context) {
     )
 
     init {
+        stickerRepository.reloadForCurrentUser()
         chatRepository.start()
         feedRepository.start()
         worldRepository.start()

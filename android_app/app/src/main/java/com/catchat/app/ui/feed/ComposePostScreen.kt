@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AlternateEmail
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -69,6 +70,7 @@ import androidx.compose.ui.unit.dp
 import com.catchat.app.AppContainer
 import com.catchat.app.R
 import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.CatEmojiQuickPicker
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.appendHashtag
@@ -110,6 +112,7 @@ fun ComposePostScreen(
         buildFriendItems(bots, users, currentUserId)
     }
     var content by remember { mutableStateOf("") }
+    var showEmojiPicker by remember { mutableStateOf(false) }
     var topicInput by remember { mutableStateOf("") }
     var imagePaths by remember { mutableStateOf<List<String>>(emptyList()) }
     var copyingImages by remember { mutableStateOf(false) }
@@ -277,6 +280,22 @@ fun ComposePostScreen(
                             Spacer(Modifier.width(4.dp))
                             Text(stringResource(R.string.mention_label))
                         }
+                        IconButton(
+                            onClick = { showEmojiPicker = !showEmojiPicker },
+                            enabled = !publishing
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SentimentSatisfied,
+                                contentDescription = stringResource(
+                                    R.string.cat_emoji_quick_pick
+                                ),
+                                tint = if (showEmojiPicker) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                         Spacer(Modifier.weight(1f))
                         val mentionCount =
                             mentionedBotIds.size + mentionedUserIds.size
@@ -287,6 +306,15 @@ fun ComposePostScreen(
                                 color = MaterialTheme.colorScheme.primary
                             )
                         }
+                    }
+                    if (showEmojiPicker) {
+                        Spacer(Modifier.height(8.dp))
+                        CatEmojiQuickPicker(
+                            onEmojiSelected = { item ->
+                                content += item.code
+                                showEmojiPicker = false
+                            }
+                        )
                     }
                     if (showMentionPicker) {
                         Surface(
