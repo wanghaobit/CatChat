@@ -836,7 +836,7 @@ async def test_compaction_preserves_tool_pairs_at_cutoff(tmp_path: Path) -> None
     store.advance_watermark(last_seq)
 
     llm_config = LlmConfig(
-        context_window_tokens=4000,
+        context_window_tokens=4500,
         high_watermark_ratio=0.80,
         low_watermark_ratio=0.35,
     )
@@ -932,7 +932,7 @@ async def test_compaction_extra_trim_merges_into_summary_without_loss(
     stub = SequencedSummaryLLM([first_summary, second_summary])
     compressor = ContextCompressor()
     llm_config = LlmConfig(
-        context_window_tokens=4000,
+        context_window_tokens=4500,
         high_watermark_ratio=0.80,
         low_watermark_ratio=0.35,
     )
@@ -980,7 +980,7 @@ async def test_compaction_extra_trim_fallback_keeps_all_history(tmp_path: Path) 
     stub = SequencedSummaryLLM([first_summary, RuntimeError("summary merge failed")])
     compressor = ContextCompressor()
     llm_config = LlmConfig(
-        context_window_tokens=4000,
+        context_window_tokens=4500,
         high_watermark_ratio=0.80,
         low_watermark_ratio=0.35,
     )

@@ -18,6 +18,7 @@ class AuthRepository(
     private val database: CatChatDatabase? = null,
     private val chatRepository: ChatRepository? = null,
     private val feedRepository: FeedRepository? = null,
+    private val stickerRepository: StickerRepository? = null,
     private val imageLoader: ImageLoader? = null,
     private val avatarCacheSaver: (suspend (String?) -> String?)? = null
 ) {
@@ -58,6 +59,7 @@ class AuthRepository(
         // performs the single connect() + syncAll() + refreshFeed().
         realtimeClient.disconnect()
         prefs.saveLogin(normalized, response.accessToken, response.user)
+        stickerRepository?.reloadForCurrentUser()
         cacheLoginAvatarFor(response.user)
         return response.user
     }
@@ -139,6 +141,7 @@ class AuthRepository(
         // Switching to a different user or server clears the DB in login().
         chatRepository?.resetInMemoryState()
         feedRepository?.resetInMemoryState()
+        stickerRepository?.reloadForCurrentUser()
     }
 
     fun currentUser(): UserProfile? = prefs.currentUser()

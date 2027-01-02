@@ -23,10 +23,43 @@ from .bot_workspace import BotWorkspace
 from .channels.base import is_group_channel
 from .timezone_utils import format_local_clock, format_local_datetime
 
+CATGIRL_EMOJI_CODES: tuple[str, ...] = (
+    "[猫娘撒娇]",
+    "[猫娘开心]",
+    "[猫娘星星眼]",
+    "[猫娘心动]",
+    "[猫娘笑哭]",
+    "[猫娘得意]",
+    "[猫娘害羞]",
+    "[猫娘调皮]",
+    "[猫娘贴贴]",
+    "[猫娘点赞]",
+    "[猫娘委屈]",
+    "[猫娘大哭]",
+    "[猫娘生气]",
+    "[猫娘震惊]",
+    "[猫娘流汗]",
+    "[猫娘疑惑]",
+    "[猫娘晕了]",
+    "[猫娘困了]",
+    "[猫娘酷]",
+    "[猫娘馋了]",
+)
+
+CATGIRL_EMOJI_RULE = (
+    "[猫系小表情规则]\n"
+    "应用内置了哈基米猫娘小表情。聊天或发动态/评论时，可在合适的地方"
+    "自然穿插以下方括号短码（客户端会自动渲染为图片表情）："
+    + " ".join(CATGIRL_EMOJI_CODES)
+    + "。\n克制使用，不要每句都刷，也不要编造列表以外的方括号表情码。"
+)
+
 CORE_RULES = """[CORE RULES]
 - 保持真实自然的好友沟通方式，严禁客服腔、公文体和“作为AI”表述。
 - 内部推理与工具决策仅在幕后完成，绝不输出任何内心独白或“本轮不发言”提示。
-- 遵循下方 AGENT 规则与 SOUL 个性设定。"""
+- 遵循下方 AGENT 规则与 SOUL 个性设定。
+
+""" + CATGIRL_EMOJI_RULE
 
 DEFAULT_TURN_DIRECTIVE = "action: 自然地回应；不适合发言时保持沉默。"
 FEED_MENTION_DIRECTIVE = "有人在动态广场 `@` 了你，自然回应一下"
@@ -747,6 +780,8 @@ build_zone_a = PromptBuilder.build_zone_a
 build_messages = PromptBuilder.build_messages
 
 __all__ = [
+    "CATGIRL_EMOJI_CODES",
+    "CATGIRL_EMOJI_RULE",
     "CORE_RULES",
     "FEED_MENTION_DIRECTIVE",
     "GROUP_NON_REPEAT_DIRECTIVE",

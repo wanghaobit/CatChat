@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .channels.base import is_chat_channel
+from .prompt_builder import CATGIRL_EMOJI_CODES
 from .tools.chat_tools import ChatTools
 from .tools.feed_tools import FeedTools
 from .tools.filesystem import FilesystemTools
@@ -77,13 +78,25 @@ def _array_str_prop(description: str) -> dict[str, Any]:
     }
 
 
+_CATGIRL_EMOJI_HINT = (
+    "可自然穿插内置哈基米猫娘表情短码（克制使用，不要每句都刷，"
+    "勿编造列表外短码）："
+    + " ".join(CATGIRL_EMOJI_CODES)
+)
+_CATGIRL_EMOJI_SHORT_HINT = (
+    "可适度穿插内置猫娘表情短码如 [猫娘开心] [猫娘笑哭]，克制自然，"
+    "勿编造列表外短码"
+)
+
 # name -> (description, parameters schema)
 TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
     "send_reply": (
         "向当前活跃渠道发送回复（零 UUID，自动绑定当前渠道），会经过防泄漏清洗与发送守卫。",
         _schema_object(
             {
-                "text": _str_prop("要发送的自然回复正文"),
+                "text": _str_prop(
+                    "要发送的自然回复正文。" + _CATGIRL_EMOJI_HINT
+                ),
                 "reply_to_index": _int_prop("可选：引用当前批次中的消息编号（如 1,2）"),
                 "image_path": _str_prop("可选：workspace 内要发送的图片路径"),
                 "file_path": _str_prop(
@@ -102,7 +115,11 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         _schema_object(
             {
                 "channel_alias": _str_prop("群名或好友名等可读别名"),
-                "text": _str_prop("要发送的正文（仅发图/文件时可留空）"),
+                "text": _str_prop(
+                    "要发送的正文（仅发图/文件时可留空；"
+                    + _CATGIRL_EMOJI_SHORT_HINT
+                    + "）"
+                ),
                 "image_path": _str_prop("可选：workspace 内图片路径，与 file_path 互斥"),
                 "file_path": _str_prop("可选：workspace 内文件路径，与 image_path 互斥"),
             },
@@ -190,7 +207,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         "在动态广场发布一条新图文动态。",
         _schema_object(
             {
-                "content": _str_prop("动态正文"),
+                "content": _str_prop(
+                    "动态正文（" + _CATGIRL_EMOJI_SHORT_HINT + "）"
+                ),
                 "tags": _array_str_prop("可选话题标签，不含 #"),
                 "image_path": _str_prop("可选：workspace 内图片路径"),
             },
@@ -202,7 +221,9 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
         _schema_object(
             {
                 "post_id": _str_prop("动态 ID"),
-                "content": _str_prop("评论正文"),
+                "content": _str_prop(
+                    "评论正文（" + _CATGIRL_EMOJI_SHORT_HINT + "）"
+                ),
                 "parent_reply_id": _str_prop("可选：上级评论 ID"),
                 "as_top_level": _bool_prop(
                     "可选：true 强制作为原动态的一级评论；默认 false 自动楼中楼",

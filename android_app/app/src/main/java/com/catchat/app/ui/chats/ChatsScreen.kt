@@ -70,6 +70,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.catchat.app.AppContainer
 import com.catchat.app.data.local.BotEntity
 import com.catchat.app.data.local.ConversationEntity
@@ -81,6 +82,7 @@ import com.catchat.app.ui.common.FriendItem
 import com.catchat.app.ui.common.GroupAvatar
 import com.catchat.app.ui.common.MultiFriendSelectionList
 import com.catchat.app.ui.common.SingleFriendPickerDialog
+import com.catchat.app.ui.common.CatEmojiText
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.conversationTitle
@@ -662,21 +664,24 @@ private fun ConversationListItem(
                 }
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
+                    CatEmojiText(
                         text = preview,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontWeight = if (hasDraft) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            }
+                        ),
                         color = if (hasDraft) {
                             MaterialTheme.colorScheme.error
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
-                        fontWeight = if (hasDraft) {
-                            FontWeight.SemiBold
-                        } else {
-                            FontWeight.Normal
-                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        inlineEmojiSize = 16.sp,
+                        allowStandaloneLarge = false,
                         modifier = Modifier.weight(1f)
                     )
                     if (conversation.unreadCount > 0) {

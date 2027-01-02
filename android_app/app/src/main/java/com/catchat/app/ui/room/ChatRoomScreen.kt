@@ -17,11 +17,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -55,6 +60,9 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Backspace
+import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.SentimentSatisfied
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -83,11 +91,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.catchat.app.AppContainer
 import com.catchat.app.CatChatNotificationHelper
 import com.catchat.app.data.local.ConversationEntity
@@ -97,8 +108,15 @@ import com.catchat.app.data.remote.CardActionRequest
 import com.catchat.app.data.remote.SlashCommandDescriptor
 import com.catchat.app.data.remote.SlashCommandReceipt
 import com.catchat.app.data.repo.ChatRepository
+import com.catchat.app.data.repo.FavoriteSticker
 import com.catchat.app.data.repo.OutboxState
 import com.catchat.app.ui.common.AuthImage
+import com.catchat.app.ui.common.CatEmojiItem
+import com.catchat.app.ui.common.CatEmojiPack
+import com.catchat.app.ui.common.CatEmojiText
+import com.catchat.app.ui.common.catEmojisForPack
+import com.catchat.app.ui.common.deleteLastCatEmojiOrChar
+import com.catchat.app.ui.common.stickerCollectMessageRes
 import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FriendItem
@@ -171,6 +189,17 @@ fun shouldAutoScrollToBottom(
         return false
     }
     return isAtBottom || isOwnLastMessage
+}
+
+private enum class EmojiPanelTab(
+    val labelRes: Int,
+    val pack: CatEmojiPack?
+) {
+    CATGIRL(R.string.cat_emoji_tab_catgirl, CatEmojiPack.CATGIRL),
+    FAVORITES(R.string.cat_emoji_tab_favorites, null),
+    CREAM(R.string.cat_emoji_tab_cream, CatEmojiPack.CREAM),
+    ORANGE(R.string.cat_emoji_tab_orange, CatEmojiPack.ORANGE),
+    INK(R.string.cat_emoji_tab_ink, CatEmojiPack.INK)
 }
 
 @Composable
@@ -263,6 +292,12 @@ fun ChatRoomScreen(
     var imageSending by remember { mutableStateOf(false) }
     var highlightedMessageKey by remember(conversationId) { mutableStateOf<String?>(null) }
     var showAttachmentPanel by remember(conversationId) { mutableStateOf(false) }
+    var showEmojiPanel by remember(conversationId) { mutableStateOf(false) }
+    var emojiPanelTab by remember(conversationId) {
+        mutableStateOf(EmojiPanelTab.CATGIRL)
+    }
+    val favoriteStickers by container.stickerRepository.favorites.collectAsState()
+    var favoriteToDelete by remember { mutableStateOf<FavoriteSticker?>(null) }
     var isRecording by remember { mutableStateOf(false) }
     var recordingElapsedMs by remember { mutableStateOf(0L) }
     var recordingStartedAt by remember { mutableStateOf(0L) }
@@ -492,6 +527,23 @@ fun ChatRoomScreen(
                 mentionedBotIds = emptySet()
                 showMentionPicker = false
                 imageSending = false
+            }
+        }
+    }
+
+    val stickerPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val result = container.stickerRepository.collectFromUri(
+                    context,
+                    uri
+                )
+                showToast(
+                    context,
+                    context.getString(stickerCollectMessageRes(result))
+                )
             }
         }
     }
@@ -872,6 +924,7 @@ fun ChatRoomScreen(
                 },
                 onPickImage = {
                     showAttachmentPanel = false
+                    showEmojiPanel = false
                     if (!imageSending) {
                         imagePickerLauncher.launch(
                             PickVisualMediaRequest(
@@ -882,6 +935,7 @@ fun ChatRoomScreen(
                 },
                 onPickFile = {
                     showAttachmentPanel = false
+                    showEmojiPanel = false
                     filePickerLauncher.launch(arrayOf("*/*"))
                 },
                 imageSending = imageSending,
@@ -889,8 +943,79 @@ fun ChatRoomScreen(
                 onToggleAttachmentPanel = {
                     if (!isRecording) {
                         showAttachmentPanel = !showAttachmentPanel
+                        if (showAttachmentPanel) showEmojiPanel = false
                     }
                 },
+                showEmojiPanel = showEmojiPanel,
+                onToggleEmojiPanel = {
+                    if (!isRecording) {
+                        showEmojiPanel = !showEmojiPanel
+                        if (showEmojiPanel) {
+                            showAttachmentPanel = false
+                            showMentionPicker = false
+                        }
+                    }
+                },
+                emojiPanelTab = emojiPanelTab,
+                onEmojiTabChange = { emojiPanelTab = it },
+                favorites = favoriteStickers,
+                onEmojiSelected = { code ->
+                    inputText += code
+                },
+                onEmojiBackspace = {
+                    inputText = deleteLastCatEmojiOrChar(inputText)
+                },
+                onAddFavorite = {
+                    stickerPickerLauncher.launch(
+                        PickVisualMediaRequest(
+                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                        )
+                    )
+                },
+                onSendFavorite = { sticker ->
+                    scope.launch {
+                        val file = File(sticker.localPath)
+                        if (!file.isFile) {
+                            showToast(
+                                context,
+                                context.getString(
+                                    R.string.cat_emoji_favorite_send_failed
+                                )
+                            )
+                            return@launch
+                        }
+                        val replyId = replyTarget?.let {
+                            it.serverId ?: it.id
+                        }
+                        val mentions = resolveMentionedBotIds(
+                            text = inputText,
+                            members = members,
+                            pickedBotIds = mentionedBotIds
+                        )
+                        val ok = runCatching {
+                            container.chatRepository.sendImageMessage(
+                                conversationId = conversationId,
+                                localMediaPath = file.absolutePath,
+                                replyToId = replyId,
+                                mentionedBotIds = mentions
+                            )
+                        }.isSuccess
+                        if (ok) {
+                            replyTarget = null
+                            mentionedBotIds = emptySet()
+                            showMentionPicker = false
+                            showEmojiPanel = false
+                        } else {
+                            showToast(
+                                context,
+                                context.getString(
+                                    R.string.cat_emoji_favorite_send_failed
+                                )
+                            )
+                        }
+                    }
+                },
+                onLongPressFavorite = { favoriteToDelete = it },
                 slashSuggestionsVisible = inputText.startsWith("/") &&
                     !inputText.contains(' ') &&
                     !inputText.contains('\n'),
@@ -899,13 +1024,17 @@ fun ChatRoomScreen(
                     inputText = slashCommandFillText(command)
                     showMentionPicker = false
                     showAttachmentPanel = false
+                    showEmojiPanel = false
                 },
                 isRecording = isRecording,
                 recordingElapsedMs = recordingElapsedMs,
                 onToggleVoice = { toggleVoiceRecording() },
                 onCancelRecording = { stopRecording(cancel = true) },
                 onSendRecording = { stopRecording(cancel = false) },
-                onSend = { sendTextMessage() }
+                onSend = {
+                    showEmojiPanel = false
+                    sendTextMessage()
+                }
             )
         }
     ) { innerPadding ->
@@ -1168,6 +1297,33 @@ fun ChatRoomScreen(
                 selectedMessage = null
                 showMentionPicker = false
             },
+            onCollectSticker = if (
+                message.messageType == "image" &&
+                !message.deletedOnServer
+            ) {
+                {
+                    val item = messageViewerImageItem(container, message)
+                    selectedMessage = null
+                    if (item != null) {
+                        scope.launch {
+                            val result = container.stickerRepository
+                                .collectFromImageSource(
+                                    imageUrlOrLocalPath = item.imageUrlOrLocalPath,
+                                    filename = item.filename,
+                                    mediaRepository = container.mediaRepository
+                                )
+                            showToast(
+                                context,
+                                context.getString(
+                                    stickerCollectMessageRes(result)
+                                )
+                            )
+                        }
+                    }
+                }
+            } else {
+                null
+            },
             onDeleteLocal = {
                 selectedMessage = null
                 scope.launch {
@@ -1189,6 +1345,50 @@ fun ChatRoomScreen(
                             showToast(context, context.getString(R.string.chat_recall_failed))
                         }
                     }
+                }
+            }
+        )
+    }
+
+    favoriteToDelete?.let { sticker ->
+        AlertDialog(
+            onDismissRequest = { favoriteToDelete = null },
+            title = {
+                Text(stringResource(R.string.cat_emoji_favorite_delete_title))
+            },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.cat_emoji_favorite_delete_confirm
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        favoriteToDelete = null
+                        scope.launch {
+                            container.stickerRepository.removeFavorite(
+                                sticker.id
+                            )
+                            showToast(
+                                context,
+                                context.getString(
+                                    R.string.cat_emoji_favorite_removed
+                                )
+                            )
+                        }
+                    }
+                ) {
+                    Text(
+                        stringResource(R.string.common_delete),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { favoriteToDelete = null }) {
+                    Text(stringResource(R.string.common_cancel))
                 }
             }
         )
@@ -1220,7 +1420,26 @@ fun ChatRoomScreen(
                 images = viewerEntries.map { it.second },
                 initialIndex = initialIndex,
                 mediaRepository = container.mediaRepository,
-                onDismiss = { viewerMessage = null }
+                onDismiss = { viewerMessage = null },
+                onCollectSticker = { index ->
+                    val item = viewerEntries.getOrNull(index)?.second
+                    if (item != null) {
+                        scope.launch {
+                            val result = container.stickerRepository
+                                .collectFromImageSource(
+                                    imageUrlOrLocalPath = item.imageUrlOrLocalPath,
+                                    filename = item.filename,
+                                    mediaRepository = container.mediaRepository
+                                )
+                            showToast(
+                                context,
+                                context.getString(
+                                    stickerCollectMessageRes(result)
+                                )
+                            )
+                        }
+                    }
+                }
             )
         }
     }
@@ -1409,15 +1628,17 @@ private fun ChatMessageItem(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.padding(bottom = 4.dp)
                     ) {
-                        Text(
+                        CatEmojiText(
                             text = "${
                                 quotedMessage?.senderName
                                     ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
                             }: $quotePreview",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            inlineEmojiSize = 16.sp,
+                            allowStandaloneLarge = false,
                             modifier = Modifier.padding(
                                 horizontal = 8.dp,
                                 vertical = 5.dp
@@ -1508,15 +1729,17 @@ private fun ChatMessageItem(
                                         .background(quoteBg)
                                         .padding(horizontal = 8.dp, vertical = 5.dp)
                                 ) {
-                                    Text(
+                                    CatEmojiText(
                                         text = "${
                                             quotedMessage?.senderName
                                                 ?.takeIf { it.isNotBlank() } ?: stringResource(R.string.chat_title)
                                         }: $quotePreview",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = quoteText,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        inlineEmojiSize = 16.sp,
+                                        allowStandaloneLarge = false
                                     )
                                 }
                                 Spacer(Modifier.height(6.dp))
@@ -1533,10 +1756,11 @@ private fun ChatMessageItem(
                                     val caption = message.text?.trim().orEmpty()
                                     if (caption.isNotEmpty()) {
                                         Spacer(Modifier.height(6.dp))
-                                        Text(
+                                        CatEmojiText(
                                             text = caption,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = contentColor
+                                            color = contentColor,
+                                            allowStandaloneLarge = false
                                         )
                                     }
                                 }
@@ -1565,10 +1789,11 @@ private fun ChatMessageItem(
                                         )
                                     }
                                 }
-                                else -> Text(
+                                else -> CatEmojiText(
                                     text = message.text.orEmpty(),
                                     style = MaterialTheme.typography.bodyMedium,
-                                    color = contentColor
+                                    color = contentColor,
+                                    allowStandaloneLarge = true
                                 )
                             }
                         }
@@ -1625,6 +1850,7 @@ private fun MessageActionDialog(
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
     onReply: () -> Unit,
+    onCollectSticker: (() -> Unit)? = null,
     onDeleteLocal: () -> Unit,
     onRecall: () -> Unit
 ) {
@@ -1650,6 +1876,19 @@ private fun MessageActionDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(stringResource(R.string.chat_quote_reply), modifier = Modifier.fillMaxWidth())
+                }
+                if (onCollectSticker != null) {
+                    TextButton(
+                        onClick = onCollectSticker,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.cat_emoji_collect_action
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
                 TextButton(
                     onClick = onDeleteLocal,
@@ -1857,7 +2096,17 @@ private fun ChatInputBar(
     onToggleVoice: () -> Unit,
     onCancelRecording: () -> Unit,
     onSendRecording: () -> Unit,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    showEmojiPanel: Boolean,
+    onToggleEmojiPanel: () -> Unit,
+    emojiPanelTab: EmojiPanelTab,
+    onEmojiTabChange: (EmojiPanelTab) -> Unit,
+    favorites: List<FavoriteSticker>,
+    onEmojiSelected: (String) -> Unit,
+    onEmojiBackspace: () -> Unit,
+    onAddFavorite: () -> Unit,
+    onSendFavorite: (FavoriteSticker) -> Unit,
+    onLongPressFavorite: (FavoriteSticker) -> Unit
 ) {
     val context = LocalContext.current
     val languageTag = languageTagFor(context)
@@ -1990,12 +2239,14 @@ private fun ChatInputBar(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
-                    Text(
+                    CatEmojiText(
                         text = localizedMessagePreviewText(replyTarget, languageTag),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        inlineEmojiSize = 16.sp,
+                        allowStandaloneLarge = false
                     )
                 }
                 IconButton(
@@ -2082,8 +2333,32 @@ private fun ChatInputBar(
                     placeholder = null,
                     singleLine = false,
                     minLines = 1,
-                    maxLines = 4
+                    maxLines = 4,
+                    onFocus = {
+                        if (showEmojiPanel) onToggleEmojiPanel()
+                    }
                 )
+                IconButton(
+                    onClick = onToggleEmojiPanel,
+                    enabled = !imageSending && !isRecording,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = if (showEmojiPanel) {
+                            Icons.Outlined.Keyboard
+                        } else {
+                            Icons.Outlined.SentimentSatisfied
+                        },
+                        contentDescription = stringResource(
+                            if (showEmojiPanel) {
+                                R.string.cat_emoji_close_panel
+                            } else {
+                                R.string.cat_emoji_open_panel
+                            }
+                        ),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 IconButton(
                     onClick = onToggleVoice,
                     enabled = !imageSending,
@@ -2109,6 +2384,219 @@ private fun ChatInputBar(
                             MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                         }
                     )
+                }
+            }
+        }
+        if (showEmojiPanel && !isRecording) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(272.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            EmojiPanelTab.entries.forEach { tab ->
+                                val selected = emojiPanelTab == tab
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                    modifier = Modifier.clickable {
+                                        onEmojiTabChange(tab)
+                                    }
+                                ) {
+                                    Text(
+                                        text = stringResource(tab.labelRes),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) {
+                                            FontWeight.SemiBold
+                                        } else {
+                                            FontWeight.Normal
+                                        },
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.padding(
+                                            horizontal = 10.dp,
+                                            vertical = 5.dp
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = onEmojiBackspace,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Backspace,
+                                contentDescription = stringResource(
+                                    R.string.cat_emoji_backspace
+                                ),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    val activePack = emojiPanelTab.pack
+                    if (activePack != null) {
+                        val items = catEmojisForPack(activePack)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            items.chunked(5).forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    rowItems.forEach { item ->
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(
+                                                    MaterialTheme.colorScheme.surface
+                                                )
+                                                .clickable {
+                                                    onEmojiSelected(item.code)
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Image(
+                                                painter = painterResource(
+                                                    item.drawableRes
+                                                ),
+                                                contentDescription = stringResource(
+                                                    item.labelRes
+                                                ),
+                                                modifier = Modifier.size(46.dp),
+                                                contentScale = ContentScale.Fit
+                                            )
+                                        }
+                                    }
+                                    repeat(5 - rowItems.size) {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val cells: List<FavoriteSticker?> =
+                            listOf<FavoriteSticker?>(null) + favorites
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            cells.chunked(4).forEach { rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    rowItems.forEach { favorite ->
+                                        if (favorite == null) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .aspectRatio(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(
+                                                        MaterialTheme.colorScheme.surface
+                                                    )
+                                                    .clickable { onAddFavorite() },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Add,
+                                                        contentDescription = stringResource(
+                                                            R.string.cat_emoji_add_favorite
+                                                        ),
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
+                                                    Text(
+                                                        text = stringResource(
+                                                            R.string.cat_emoji_add_favorite
+                                                        ),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .aspectRatio(1f)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .combinedClickable(
+                                                        onClick = {
+                                                            onSendFavorite(favorite)
+                                                        },
+                                                        onLongClick = {
+                                                            onLongPressFavorite(favorite)
+                                                        }
+                                                    )
+                                            ) {
+                                                AuthImage(
+                                                    model = File(favorite.localPath),
+                                                    contentDescription = favorite.filename
+                                                        ?: stringResource(
+                                                            R.string.cat_emoji_tab_favorites
+                                                        ),
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    contentScale = ContentScale.Fit
+                                                )
+                                            }
+                                        }
+                                    }
+                                    repeat(4 - rowItems.size) {
+                                        Spacer(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
