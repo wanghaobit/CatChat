@@ -2445,7 +2445,7 @@ class BotActor:
                         result_str = await self.tool_registry.execute(
                             call.name, args_json, ctx
                         )
-                        if call.name == "start_background_job":
+                        if call.name in {"start_background_job", "run_shell"}:
                             parsed_bg: Any = None
                             if isinstance(result_str, Mapping):
                                 parsed_bg = result_str
@@ -2454,8 +2454,16 @@ class BotActor:
                                     parsed_bg = json.loads(result_str)
                                 except (TypeError, ValueError):
                                     parsed_bg = None
+                            promoted = (
+                                call.name == "start_background_job"
+                                or bool(
+                                    isinstance(parsed_bg, Mapping)
+                                    and parsed_bg.get("promoted_to_background")
+                                )
+                            )
                             if (
-                                isinstance(parsed_bg, Mapping)
+                                promoted
+                                and isinstance(parsed_bg, Mapping)
                                 and parsed_bg.get("ok") is True
                             ):
                                 ctx.background_job_started = True

@@ -460,6 +460,7 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
             "可查看电脑状态、读写指定路径、运行脚本与本机命令；"
             "仍禁止全盘扫描根目录 /（find / 一律拦截，请在当前工作目录 . 内查找文件），"
             "并受超时限制；高风险或不可逆操作前先向主人确认。"
+            "若命令运行超过 10 秒未结束，系统会自动无缝转为后台异步任务并返回 job_id（不会中断进程）。"
         ),
         _schema_object(
             {
@@ -576,6 +577,8 @@ TOOL_ORDER = list(TOOL_SCHEMAS.keys())
 class ToolRegistry:
     """Registers OpenAI tools and safely parses/executes model tool calls."""
 
+    DEFAULT_AUTO_DETACH_SHELL_SECONDS = 10.0
+
     def __init__(
         self,
         actor: Any | None = None,
@@ -592,6 +595,7 @@ class ToolRegistry:
         skill_manager: Any | None = None,
         adapters: dict[str, Any] | None = None,
         get_adapter: Callable[[str, str | None], Any] | None = None,
+        auto_detach_shell_seconds: float = DEFAULT_AUTO_DETACH_SHELL_SECONDS,
         auto_register: bool = True,
     ) -> None:
         self.actor = actor
@@ -602,6 +606,7 @@ class ToolRegistry:
         self._skill_manager_override = skill_manager
         self._adapters_override = adapters
         self._get_adapter_cb = get_adapter
+        self.auto_detach_shell_seconds = max(0.0, float(auto_detach_shell_seconds))
         self._web_config_explicit = web_config is not None
         resolved_web_config = web_config
         if resolved_web_config is None and actor is not None:
@@ -1209,10 +1214,54 @@ class ToolRegistry:
     async def _tool_run_shell(self, args: dict[str, Any], ctx: TurnContext) -> Any:
         if not self.enable_shell:
             raise PermissionError("run_shell is disabled for this bot")
+        job_manager = getattr(self.actor, "job_manager", None)
+        detach_after = (
+            self.auto_detach_shell_seconds
+            if job_manager is not None
+            and hasattr(job_manager, "adopt_process")
+            and self.auto_detach_shell_seconds > 0.0
+            else None
+        )
+        on_detach = None
+        if detach_after is not None and job_manager is not None:
+            channel = str(
+                getattr(ctx, "channel_type", None)
+                or getattr(ctx, "channel", None)
+                or "cli"
+            ).strip()
+            channel_id = str(
+                getattr(ctx, "channel_id", None) or "terminal"
+            ).strip()
+
+            def _detach(
+                proc: Any,
+                stdout_collector: Any,
+                stderr_collector: Any,
+                stdout_task: Any,
+                stderr_task: Any,
+                cmd: str,
+                started_at_ms: int,
+            ) -> dict[str, Any]:
+                return job_manager.adopt_process(
+                    proc,
+                    cmd,
+                    stdout_collector=stdout_collector,
+                    stderr_collector=stderr_collector,
+                    stdout_task=stdout_task,
+                    stderr_task=stderr_task,
+                    channel=channel,
+                    channel_id=channel_id,
+                    started_at=started_at_ms,
+                    detach_seconds=detach_after,
+                )
+
+            on_detach = _detach
         return await self._shell_tools().run_shell(
             args.get("command", ""),
             timeout_sec=args.get("timeout_sec", 30),
             ctx=ctx,
+            detach_after_seconds=detach_after,
+            on_detach=on_detach,
         )
 
     async def _tool_create_reminder(

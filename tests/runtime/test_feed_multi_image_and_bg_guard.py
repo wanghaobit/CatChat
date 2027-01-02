@@ -733,3 +733,333 @@ async def test_sha256_image_dedup_blocks_renamed_copy_and_uses_5min_window(
         assert len(sent_calls) == 4
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Universal run_shell >10s seamless auto-detach into BackgroundJobManager
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_run_shell_auto_detaches_slow_command_without_killing_and_delivers_tail(
+    tmp_path: Path,
+) -> None:
+    """When the LLM bypasses start_background_job and directly runs a slow script
+    via run_shell, exceeding the foreground threshold seamlessly promotes the live
+    process to BackgroundJobManager without killing it, sets background_job_started,
+    blocks subsequent sync sleep, frees the Actor, and delivers the completion tail."""
+
+    assert ToolRegistry.DEFAULT_AUTO_DETACH_SHELL_SECONDS == 10.0
+
+    workspace = BotWorkspace(tmp_path / "ws")
+    workspace.ensure_initialized()
+    store = SessionStore(tmp_path / "session.sqlite")
+    adapter = _FakeChannelAdapter()
+
+    # Slow script: prints before detach, writes file & prints tail after detach.
+    script = (
+        "import pathlib, sys, time; "
+        "print('stage_1_start', flush=True); "
+        "time.sleep(0.55); "
+        "pathlib.Path('generated_out.png').write_bytes(b'\\x89PNG-done'); "
+        "print('SAVED: generated_out.png', flush=True)"
+    )
+
+    state = {"phase": 0, "sleep_blocked": False, "saw_tail": False}
+
+    class _DirectRunShellLLM:
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            **_: Any,
+        ) -> LLMResponse:
+            del tools
+            last = messages[-1]
+            role = last.get("role")
+            content = str(last.get("content") or "")
+
+            if role == "user" and ("后台任务结果" in content or "后台任务汇报" in content):
+                if "SAVED: generated_out.png" in content:
+                    state["saw_tail"] = True
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="c_send_gen",
+                            name="send_reply",
+                            arguments_json=json.dumps(
+                                {
+                                    "text": "图画好啦，发给你~",
+                                    "image_path": "generated_out.png",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    ],
+                    usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+                )
+
+            if role == "tool" and last.get("name") == "run_shell":
+                parsed = json.loads(content)
+                if parsed.get("promoted_to_background") is True:
+                    # Try a stubborn sync sleep right after auto-detach — must be blocked!
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            LLMToolCall(
+                                id="c_bad_sleep",
+                                name="run_shell",
+                                arguments_json=json.dumps({"command": "sleep 30"}),
+                            )
+                        ],
+                        usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+                    )
+                if parsed.get("error") == "background_job_wait_blocked":
+                    state["sleep_blocked"] = True
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            LLMToolCall(
+                                id="c_ack",
+                                name="send_reply",
+                                arguments_json=json.dumps(
+                                    {"text": "已经在后台画啦，画好立刻发你~"},
+                                    ensure_ascii=False,
+                                ),
+                            )
+                        ],
+                        usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+                    )
+
+            if role == "user" and "随便问一句" in content:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        LLMToolCall(
+                            id="c_chat",
+                            name="send_reply",
+                            arguments_json=json.dumps(
+                                {"text": "在的呢，边画边聊"}, ensure_ascii=False
+                            ),
+                        )
+                    ],
+                    usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+                )
+
+            state["phase"] += 1
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    LLMToolCall(
+                        id="c_direct_shell",
+                        name="run_shell",
+                        arguments_json=json.dumps(
+                            {"command": f"python3 -c {json.dumps(script)}"},
+                            ensure_ascii=False,
+                        ),
+                    )
+                ],
+                usage=LLMUsage(prompt_tokens=10, completion_tokens=10),
+            )
+
+    cfg = BotConfig(
+        id="yunxuan",
+        account_id="yunxuan",
+        display_name="杨韵璇",
+        workspace_dir=workspace.root,
+        enable_shell=True,
+    )
+    actor = BotActor(
+        bot_config=cfg,
+        workspace=workspace,
+        store=store,
+        skill_manager=SkillManager(workspace),
+        llm_client=_DirectRunShellLLM(),
+        adapters={"clawchat_dm": adapter},
+    )
+    actor.tool_registry.auto_detach_shell_seconds = 0.2
+
+    try:
+        await actor.start()
+        actor.ingest_event(
+            InboundEnvelope(
+                channel_type="clawchat_dm",
+                channel_id="conv-detach",
+                channel_label="私聊「起风了」",
+                external_msg_id="m-draw",
+                sender_type="user",
+                sender_id="u1",
+                sender_name="起风了",
+                text="直接用脚本帮我画张图",
+                is_mandatory_reply=True,
+            )
+        )
+        # Bot should quickly acknowledge after auto-detach (~0.2s) instead of waiting 0.55s+.
+        await _wait_until(
+            lambda: any("后台画啦" in item["text"] for item in adapter.sent),
+            timeout=3.0,
+        )
+        assert state["sleep_blocked"] is True
+
+        # Send another message while the adopted job is running — Actor must stay responsive.
+        actor.ingest_event(
+            InboundEnvelope(
+                channel_type="clawchat_dm",
+                channel_id="conv-detach",
+                channel_label="私聊「起风了」",
+                external_msg_id="m-chat",
+                sender_type="user",
+                sender_id="u1",
+                sender_name="起风了",
+                text="随便问一句你在干嘛",
+                is_mandatory_reply=True,
+            )
+        )
+        await _wait_until(
+            lambda: any("边画边聊" in item["text"] for item in adapter.sent),
+            timeout=3.0,
+        )
+
+        # Adopted process completes uninterrupted and triggers job.completed with tail.
+        await _wait_until(
+            lambda: any("图画好啦" in item["text"] for item in adapter.sent),
+            timeout=5.0,
+        )
+        assert state["saw_tail"] is True
+        assert (workspace.workspace_dir / "generated_out.png").is_file()
+        sent_img = next(
+            item for item in adapter.sent if "图画好啦" in item["text"]
+        )
+        assert str(sent_img["image_path"]).endswith("generated_out.png")
+    finally:
+        await actor.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_shell_fast_command_and_short_timeout_stay_synchronous(
+    tmp_path: Path,
+) -> None:
+    workspace = BotWorkspace(tmp_path / "ws")
+    workspace.ensure_initialized()
+    store = SessionStore(tmp_path / "session.sqlite")
+    adapter = _FakeChannelAdapter()
+
+    class _NoopLLM:
+        async def complete(self, *_: Any, **__: Any) -> LLMResponse:
+            return LLMResponse(content="ok", usage=LLMUsage())
+
+    cfg = BotConfig(
+        id="yunxuan",
+        account_id="yunxuan",
+        display_name="杨韵璇",
+        workspace_dir=workspace.root,
+        enable_shell=True,
+    )
+    actor = BotActor(
+        bot_config=cfg,
+        workspace=workspace,
+        store=store,
+        skill_manager=SkillManager(workspace),
+        llm_client=_NoopLLM(),
+        adapters={"clawchat_dm": adapter},
+    )
+    actor.tool_registry.auto_detach_shell_seconds = 1.5
+    ctx = TurnContext(
+        channel_type="clawchat_dm",
+        channel_id="conv-sync",
+        channel_label="私聊「起风了」",
+    )
+    try:
+        # Fast command finishes synchronously well before detach threshold.
+        fast_raw = await actor.tool_registry.execute(
+            "run_shell",
+            json.dumps({"command": "echo hello_fast"}),
+            ctx,
+        )
+        fast = json.loads(fast_raw)
+        assert fast["ok"] is True
+        assert fast.get("promoted_to_background") is None
+        assert "hello_fast" in fast["stdout"]
+
+        # Explicit short timeout <= detach_after_seconds still times out synchronously.
+        short_raw = await actor.tool_registry.execute(
+            "run_shell",
+            json.dumps({"command": "sleep 3", "timeout_sec": 1}),
+            ctx,
+        )
+        short = json.loads(short_raw)
+        assert short["ok"] is False
+        assert short["error"] == "timeout"
+    finally:
+        await actor.stop()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_run_shell_auto_detach_preserves_tail_after_exceeding_8kb_head(
+    tmp_path: Path,
+) -> None:
+    """Even if a noisy command prints >8KB before detaching, post-detach output
+    must stream into the background job tail so the final result path is never lost."""
+
+    workspace = BotWorkspace(tmp_path / "ws")
+    workspace.ensure_initialized()
+    store = SessionStore(tmp_path / "session.sqlite")
+    adapter = _FakeChannelAdapter()
+
+    noisy_script = (
+        "import time; "
+        "print('X' * 12000, flush=True); "
+        "time.sleep(0.45); "
+        "print('FINAL_IMAGE_PATH=hero.png', flush=True)"
+    )
+
+    class _NoopLLM:
+        async def complete(self, *_: Any, **__: Any) -> LLMResponse:
+            return LLMResponse(content="ok", usage=LLMUsage())
+
+    cfg = BotConfig(
+        id="yunxuan",
+        account_id="yunxuan",
+        display_name="杨韵璇",
+        workspace_dir=workspace.root,
+        enable_shell=True,
+    )
+    actor = BotActor(
+        bot_config=cfg,
+        workspace=workspace,
+        store=store,
+        skill_manager=SkillManager(workspace),
+        llm_client=_NoopLLM(),
+        adapters={"clawchat_dm": adapter},
+    )
+    actor.tool_registry.auto_detach_shell_seconds = 0.18
+    ctx = TurnContext(
+        channel_type="clawchat_dm",
+        channel_id="conv-noisy",
+        channel_label="私聊「起风了」",
+    )
+    try:
+        raw = await actor.tool_registry.execute(
+            "run_shell",
+            json.dumps({"command": f"python3 -c {json.dumps(noisy_script)}"}),
+            ctx,
+        )
+        res = json.loads(raw)
+        assert res["ok"] is True
+        assert res["promoted_to_background"] is True
+        job_id = res["job_id"]
+
+        await _wait_until(
+            lambda: (store.get_background_job(job_id) or {}).get("status")
+            == "completed",
+            timeout=5.0,
+        )
+        job = store.get_background_job(job_id)
+        assert job is not None
+        assert "FINAL_IMAGE_PATH=hero.png" in str(job.get("output_tail") or "")
+    finally:
+        await actor.stop()
+        store.close()

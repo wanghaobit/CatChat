@@ -380,6 +380,133 @@ class BackgroundJobManager:
             ),
         }
 
+    def adopt_process(
+        self,
+        process: asyncio.subprocess.Process,
+        command: str,
+        *,
+        stdout_collector: Any,
+        stderr_collector: Any,
+        stdout_task: asyncio.Task[Any],
+        stderr_task: asyncio.Task[Any],
+        channel: str,
+        channel_id: str,
+        started_at: int | None = None,
+        timeout_seconds: float | None = None,
+        detach_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Seamlessly adopt a live ``run_shell`` subprocess without interrupting it."""
+        if self._stopping or self.store is None:
+            return {
+                "ok": False,
+                "error": "job_manager_unavailable",
+                "message": "后台任务管理器不可用",
+            }
+        running = [
+            item
+            for item in self.store.list_background_jobs(
+                include_finished=False, limit=100
+            )
+            if str(item.get("status")) == "running"
+        ]
+        if len(running) >= self.max_concurrent_jobs:
+            return {
+                "ok": False,
+                "error": "max_concurrent_jobs",
+                "message": f"并发后台任务已达上限 ({self.max_concurrent_jobs})",
+            }
+        clean_command = str(command or "").strip()
+        one_line = " ".join(clean_command.split())
+        short_cmd = one_line[:36] + ("…" if len(one_line) > 36 else "")
+        clean_title = f"后台命令: {short_cmd}" if short_cmd else "后台命令"
+        timeout = (
+            self.default_timeout_seconds
+            if timeout_seconds is None
+            else max(1.0, float(timeout_seconds))
+        )
+        job_id = f"job_{uuid.uuid4().hex[:12]}"
+        job_started_at = (
+            int(started_at) if started_at is not None else self._now_ms()
+        )
+        job = self.store.create_background_job(
+            job_id,
+            clean_title,
+            clean_command,
+            str(channel or "cli"),
+            str(channel_id or "terminal"),
+            pid=process.pid,
+            started_at=job_started_at,
+        )
+        tail_buffer = bytearray()
+
+        def _append_tail(chunk: bytes) -> None:
+            if not chunk:
+                return
+            tail_buffer.extend(chunk)
+            if len(tail_buffer) > self.tail_bytes:
+                del tail_buffer[: len(tail_buffer) - self.tail_bytes]
+            text = bytes(tail_buffer).decode("utf-8", errors="replace")
+            self._live_tails[job_id] = text
+            now = time.monotonic()
+            last = self._last_flush.get(job_id)
+            if last is None or now - last >= 0.1:
+                if self.store is not None:
+                    try:
+                        self.store.update_background_job(
+                            job_id, output_tail=text
+                        )
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                self._last_flush[job_id] = now
+
+        init_out = stdout_collector.attach_tail_sink(_append_tail)
+        init_err = stderr_collector.attach_tail_sink(_append_tail)
+        self._live_tails[job_id] = ""
+        if init_out:
+            _append_tail(init_out)
+        if init_err:
+            _append_tail(init_err)
+        self._processes[job_id] = process
+        self._tasks[job_id] = asyncio.create_task(
+            self._monitor_job(
+                dict(job),
+                process,
+                timeout,
+                reader_tasks=(stdout_task, stderr_task),
+            ),
+            name=f"background-job-{job_id}",
+        )
+        self._audit(
+            "job_started",
+            dict(job),
+            {
+                "title": clean_title,
+                "pid": process.pid,
+                "promoted_from_run_shell": True,
+            },
+        )
+        detach_label = (
+            str(int(detach_seconds))
+            if float(detach_seconds).is_integer()
+            else f"{float(detach_seconds):.1f}"
+        )
+        return {
+            "ok": True,
+            "promoted_to_background": True,
+            "job_id": job_id,
+            "title": clean_title,
+            "status": "running",
+            "pid": process.pid,
+            "stdout": init_out.decode("utf-8", errors="replace")[:1000],
+            "stderr": init_err.decode("utf-8", errors="replace")[:1000],
+            "note": (
+                f"该命令运行超过 {detach_label} 秒，已自动无缝转为后台任务继续执行（未中断进程）。"
+                "严禁在本轮再用 run_shell/sleep、get_job_output 或 list_jobs 等待或轮询；"
+                "请立即调用 send_reply 简短告知用户任务正在后台进行并结束本轮，"
+                "任务完成后系统会自动推送 [后台任务汇报]。"
+            ),
+        }
+
     async def _drain_output(
         self, job_id: str, process: asyncio.subprocess.Process
     ) -> None:
@@ -456,12 +583,19 @@ class BackgroundJobManager:
         job: dict[str, Any],
         process: asyncio.subprocess.Process,
         timeout_seconds: float,
+        *,
+        reader_tasks: tuple[asyncio.Task[Any], ...] | None = None,
     ) -> None:
         job_id = str(job["job_id"])
-        reader = asyncio.create_task(
-            self._drain_output(job_id, process),
-            name=f"background-job-output-{job_id}",
-        )
+        if reader_tasks is None:
+            readers: tuple[asyncio.Task[Any], ...] = (
+                asyncio.create_task(
+                    self._drain_output(job_id, process),
+                    name=f"background-job-output-{job_id}",
+                ),
+            )
+        else:
+            readers = tuple(reader_tasks)
         timed_out = False
         try:
             try:
@@ -476,13 +610,19 @@ class BackgroundJobManager:
                     timeout=self.kill_timeout_seconds,
                 )
             try:
-                await asyncio.wait_for(reader, timeout=1.0)
+                await asyncio.wait_for(
+                    asyncio.gather(*readers, return_exceptions=True),
+                    timeout=1.0,
+                )
             except TimeoutError:
-                reader.cancel()
-                try:
-                    await reader
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
-                    pass
+                for reader in readers:
+                    if not reader.done():
+                        reader.cancel()
+                for reader in readers:
+                    try:
+                        await reader
+                    except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                        pass
             except asyncio.CancelledError:
                 raise
             if job_id in self._cancelled or self._stopping:
@@ -545,8 +685,9 @@ class BackgroundJobManager:
                 {"kind": "job_monitor", "error": str(exc)},
             )
         finally:
-            if not reader.done():
-                reader.cancel()
+            for reader in readers:
+                if not reader.done():
+                    reader.cancel()
             self._processes.pop(job_id, None)
             self._tasks.pop(job_id, None)
 
