@@ -2400,8 +2400,157 @@ class WorldFallbackExtractor:
     flush = wait_for_pending
 
 
+_LOCATION_MISMATCH_THIRD_PERSON_RE = re.compile(
+    r"(?:他|她|它|他们|她们)(?:现在|目前)?(?:人)?(?:在|去|到|没|找)"
+)
+_LOCATION_MISMATCH_PROBE_RE = re.compile(
+    r"(?:"
+    r"(?:你|你们)(?:现在|目前|如今|这会|这会儿)?(?:人)?在(?:哪|哪里|哪儿|哪边|哪个地方|什么地方|哪个位置)"
+    r"|(?:你|你们)?人呢"
+    r"|怎么没(?:看|见|找)?(?:到|见|着)(?:你|你们)"
+    r"|(?:没|没有|看不|找不|见不)(?:看|见|找)?(?:到|见|着)(?:你|你们)"
+    r"|(?:怎么|为啥|为什么)?(?:这儿|这里|这边)?(?:没人|没有人|空荡荡)"
+    r"|(?:你|你们)?(?:怎么)?不在(?:这|这里|这儿|这边)"
+    r"|(?:你|你们)(?:已经)?(?:到了吗|到了没|到哪了|到哪儿了|到哪里了|怎么还没(?:到|来|过来))"
+    r"|(?:我|咱)(?:已经|都|早就)?(?:到了|在这|在这里|在这儿)[^，,。！？!?；;\n]{0,8}(?:等你|没看到|没人|你在哪|人呢)"
+    r"|\bwhere\s+are\s+you\b"
+    r"|\b(?:can'?t|cannot|don'?t)\s+(?:see|find)\s+you\b"
+    r"|\bare\s+you\s+(?:here|there)\b"
+    r"|\bhave\s+you\s+arrived\b"
+    r"|\bwhere\s+did\s+you\s+go\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def matches_location_mismatch_probe(user_text: Any) -> bool:
+    """Fast local gate for user asking where the bot is / not seeing the bot."""
+
+    raw = str(user_text or "").strip()
+    if not raw:
+        return False
+    for raw_clause in re.split(r"[，,。！？!?；;\n]+", raw):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if _EXCLUSION_RE.search(clause):
+            continue
+        if _LOCATION_MISMATCH_THIRD_PERSON_RE.search(clause) and not re.search(
+            r"(?:你|你们|you)", clause, re.IGNORECASE
+        ):
+            continue
+        if _LOCATION_MISMATCH_PROBE_RE.search(clause):
+            return True
+    return False
+
+
+def _world_meaningful_str(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text or text.lower() in {"unknown", "none", "null", "n/a"}:
+        return ""
+    return text
+
+
+def is_bot_arrived_without_user(
+    world_view: Any,
+    *,
+    user_id: str | None = None,
+    conversation_kind: str | None = None,
+) -> bool:
+    """Return True when the bot has arrived at a concrete place, yet the user
+    is not co-located in the bot's current physical scene or nearby view."""
+
+    if str(conversation_kind or "").strip().lower() == "world":
+        return False
+    if not isinstance(world_view, Mapping):
+        return False
+    self_raw = world_view.get("self")
+    self_view = self_raw if isinstance(self_raw, Mapping) else {}
+    movement_state = str(
+        world_view.get("movementState")
+        or world_view.get("movement_state")
+        or self_view.get("movementState")
+        or self_view.get("movement_state")
+        or ""
+    ).strip().lower()
+    if movement_state in {"en_route", "unknown"}:
+        return False
+    confidence = str(
+        self_view.get("confidence") or world_view.get("confidence") or ""
+    ).strip().lower()
+    if confidence in {"routine", "home", "baseline", "unknown"}:
+        return False
+    tier = str(self_view.get("tier") or "").strip().lower()
+    if tier == "unknown":
+        return False
+    bot_location = _world_meaningful_str(self_view.get("location"))
+    bot_place_id = _world_meaningful_str(
+        world_view.get("placeId")
+        or world_view.get("place_id")
+        or self_view.get("placeId")
+        or self_view.get("place_id")
+    )
+    if not bot_location and not bot_place_id:
+        return False
+
+    target_uid = str(user_id or "").strip()
+
+    def _contains_user(items: Any) -> bool:
+        if not isinstance(items, list):
+            return False
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            actor_type = str(
+                item.get("actorType")
+                or item.get("actor_type")
+                or item.get("type")
+                or ""
+            ).strip().lower()
+            if actor_type != "user":
+                continue
+            actor_id = str(
+                item.get("actorId")
+                or item.get("actor_id")
+                or item.get("id")
+                or ""
+            ).strip()
+            if not target_uid or not actor_id or actor_id == target_uid:
+                return True
+        return False
+
+    if _contains_user(
+        world_view.get("physicalCompanions")
+        or world_view.get("physical_companions")
+    ):
+        return False
+    physical_scene = (
+        world_view.get("physicalScene") or world_view.get("physical_scene")
+    )
+    if isinstance(physical_scene, Mapping) and _contains_user(
+        physical_scene.get("members")
+    ):
+        return False
+    if _contains_user(
+        world_view.get("nearbyActors") or world_view.get("nearby_actors")
+    ):
+        return False
+    nearby_scenes = (
+        world_view.get("nearbyScenes") or world_view.get("nearby_scenes")
+    )
+    if isinstance(nearby_scenes, list):
+        for scene in nearby_scenes:
+            if isinstance(scene, Mapping) and _contains_user(
+                scene.get("members")
+            ):
+                return False
+    return True
+
+
 __all__ = [
     "WorldFallbackExtractor",
+    "is_bot_arrived_without_user",
+    "matches_location_mismatch_probe",
     "matches_onsite_leave_gate",
     "matches_scene_action_gate",
     "matches_user_presence_gate",

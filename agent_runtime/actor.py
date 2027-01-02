@@ -45,7 +45,11 @@ from .timezone_utils import is_in_quiet_hours, resolve_timezone
 from .tool_registry import ToolRegistry, TurnContext
 from .tools.chat_tools import ChatTools
 from .tools.world_tools import WorldTools
-from .world_fallback import WorldFallbackExtractor
+from .world_fallback import (
+    WorldFallbackExtractor,
+    is_bot_arrived_without_user,
+    matches_location_mismatch_probe,
+)
 
 
 def _now_ms() -> int:
@@ -1290,6 +1294,107 @@ class BotActor:
         except Exception as exc:  # noqa: BLE001 - anchor is best effort
             self._record_audit_error("world_view", exc)
             return None
+
+    async def _safe_get_world_places(
+        self, adapter: Any
+    ) -> dict[str, Any] | None:
+        if not self.world_state_enabled or adapter is None:
+            return None
+        getter = getattr(adapter, "get_world_places", None)
+        if not callable(getter):
+            return None
+        try:
+            result = getter()
+            if inspect.isawaitable(result):
+                result = await result
+            return dict(result) if isinstance(result, Mapping) else None
+        except NotImplementedError:
+            return None
+        except Exception as exc:  # noqa: BLE001 - realign lookup is best effort
+            self._record_audit_error("world_places", exc)
+            return None
+
+    async def _maybe_fetch_realign_places(
+        self,
+        adapter: Any,
+        batch: list[Any],
+        world_view: Any,
+        ctx: TurnContext,
+    ) -> list[dict[str, Any]]:
+        if not self.world_state_enabled or not isinstance(world_view, Mapping):
+            return []
+        matched_user_id: str | None = None
+        for event in reversed(batch):
+            sender_type = str(
+                getattr(event, "sender_type", "") or ""
+            ).strip().lower()
+            if sender_type != "user":
+                continue
+            content = str(getattr(event, "content", "") or "")
+            if matches_location_mismatch_probe(content):
+                matched_user_id = (
+                    str(getattr(event, "sender_id", "") or "").strip() or None
+                )
+                break
+        if matched_user_id is None and not any(
+            str(getattr(ev, "sender_type", "") or "").strip().lower() == "user"
+            and matches_location_mismatch_probe(
+                str(getattr(ev, "content", "") or "")
+            )
+            for ev in batch
+        ):
+            return []
+        if not is_bot_arrived_without_user(
+            world_view,
+            user_id=matched_user_id,
+            conversation_kind=ctx.conversation_kind,
+        ):
+            return []
+        places_payload = await self._safe_get_world_places(adapter)
+        if not isinstance(places_payload, Mapping):
+            return []
+        raw_places = places_payload.get("places")
+        if not isinstance(raw_places, list):
+            return []
+        self_raw = world_view.get("self")
+        self_view = self_raw if isinstance(self_raw, Mapping) else {}
+        bot_place_id = str(
+            world_view.get("placeId")
+            or world_view.get("place_id")
+            or self_view.get("placeId")
+            or self_view.get("place_id")
+            or ""
+        ).strip()
+        bot_location = str(self_view.get("location") or "").strip()
+        candidates: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw_places:
+            if not isinstance(item, Mapping):
+                continue
+            visibility = str(item.get("visibility") or "open").strip().lower()
+            if visibility != "open":
+                continue
+            pid = str(item.get("id") or item.get("placeId") or "").strip()
+            pname = str(item.get("name") or "").strip()
+            if not pid or not pname or pid == bot_place_id or pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+            candidates.append(dict(item))
+            if len(candidates) >= 20:
+                break
+        if candidates:
+            self.store.record_audit(
+                "world_location_realign_triggered",
+                channel_type=ctx.channel_type,
+                channel_id=ctx.channel_id,
+                detail={
+                    "bot_place_id": bot_place_id or None,
+                    "bot_location": bot_location or None,
+                    "trigger_user_id": matched_user_id,
+                    "candidate_count": len(candidates),
+                },
+            )
+        return candidates
 
     async def _consume_world_notices(
         self, adapter: Any, now_ms: int | None = None
@@ -2957,6 +3062,9 @@ class BotActor:
             recent_world_notices = await self._consume_world_notices(
                 adapter, world_now_ms
             )
+            realign_places = await self._maybe_fetch_realign_places(
+                adapter, batch, world_view, ctx
+            )
             messages = PromptBuilder.build_messages(
                 self.store,
                 batch,
@@ -2968,6 +3076,7 @@ class BotActor:
                 world_view=world_view,
                 world_state_enabled=self.world_state_enabled,
                 recent_notices=recent_world_notices,
+                realign_places=realign_places or None,
             )
             tools = self.tool_registry.export_tools()
             usage = LLMUsage()

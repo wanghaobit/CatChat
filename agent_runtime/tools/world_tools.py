@@ -1474,6 +1474,21 @@ class WorldTools:
                 explicit_place_id=place_id,
                 explicit_place_scope=place_scope,
             )
+        elif (
+            place_id
+            and str(place_id).strip()
+            and scene_action_norm not in {"leave", "end_activity"}
+        ):
+            explicit_scope = str(place_scope or "").strip().lower()
+            resolution = {
+                "placeId": str(place_id).strip(),
+                "placeScope": (
+                    explicit_scope
+                    if explicit_scope in {"local", "area"}
+                    else None
+                ),
+                "layer": "L1_explicit_place_id",
+            }
         fields: dict[str, Any] = {}
         for key, value in (
             ("location", location),

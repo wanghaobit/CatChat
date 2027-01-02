@@ -800,6 +800,7 @@ def render_world_anchor(
     now_ms: int | None = None,
     *,
     world_state_enabled: bool = True,
+    realign_places: list[Mapping[str, Any]] | None = None,
 ) -> str:
     """Render the minimal Zone C ``<world>`` background block."""
 
@@ -1290,6 +1291,49 @@ def render_world_anchor(
             "[提示] 你尚未设定日常常驻点与作息，可按自己人设用 "
             "update_my_presence 设一次（非必须，顺手即可）。"
         )
+    if realign_places:
+        cur_loc = location or "当前地点"
+        cur_pid = str(
+            _mapping_get(world_view, "placeId", "place_id")
+            or _mapping_get(self_view, "placeId", "place_id")
+            or ""
+        ).strip()
+        cur_label = (
+            f"「{cur_loc}」(place_id={cur_pid})"
+            if cur_pid
+            else f"「{cur_loc}」"
+        )
+        place_lines: list[str] = []
+        for item in realign_places[:20]:
+            if not isinstance(item, Mapping):
+                continue
+            pid = str(item.get("id") or item.get("placeId") or "").strip()
+            pname = str(item.get("name") or "").strip()
+            if not pid or not pname:
+                continue
+            aliases = [
+                str(a).strip()
+                for a in (item.get("aliases") or [])
+                if str(a).strip()
+            ]
+            alias_text = (
+                f", 别名: {'/'.join(aliases[:5])}" if aliases else ""
+            )
+            place_lines.append(f"- {pname} (place_id={pid}{alias_text})")
+        if place_lines:
+            lines.append(
+                f"[位置对齐兜底] 对方正在询问你的位置或表示没看到你，但你当前所在的"
+                f"{cur_label}与对方并不在同一现场（可能是同一地点被创建成了不同名称）。\n"
+                "以下是刚刚重新查询到的当前世界已知开放地点列表：\n"
+                + "\n".join(place_lines)
+                + "\n请判断是否原本要去的就是上面某个已有地点（只是叫法不同）：\n"
+                "1) 若是，请立即从上面列表中选择对应地点，调用 update_my_presence 并传入"
+                "该地点的精确 place_id 与 destination 进行二次移动对齐"
+                "（例如 movement_state=\"en_route\", destination=\"厨房\", "
+                "place_id=\"place:厨房\", eta_seconds=5；或直接 location=\"厨房\", "
+                "place_id=\"place:厨房\" 到场）；\n"
+                "2) 若你本来就和对方不在同一个地方（并非重名/走错），则如实告知你的位置即可，无需强行移动。"
+            )
     lines.append(
         "当你在聊天中说明自己此刻的位置或活动，且世界状态为空、过期或"
         "已经变化时，必须先调用 update_my_presence；只在普通群或私聊文字里"
@@ -1439,6 +1483,7 @@ class PromptBuilder:
         world_anchor: str | None = None,
         recent_notices: Any = None,
         recent_world_notices: Any = None,
+        realign_places: list[Mapping[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         batch_events = list(current_batch_events or [])
         timestamp = _now_ms() if now_ms is None else int(now_ms)
@@ -1569,6 +1614,7 @@ class PromptBuilder:
                 notice_source,
                 timestamp,
                 world_state_enabled=True,
+                realign_places=realign_places,
             )
         if anchor:
             zone_c_sections.append(anchor)

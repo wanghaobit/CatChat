@@ -620,6 +620,10 @@ TOOL_SCHEMAS: dict[str, tuple[str, dict[str, Any]]] = {
                 "destination": _str_prop(
                     "可选：en_route 时的目的地地点名"
                 ),
+                "place_id": _str_prop(
+                    "可选：从系统提供的已知地点列表中直接选中的精确 place_id（如 place:厨房），"
+                    "用于位置对齐二次移动时精准复用已有地点；禁止自行编造未在列表中出现的 ID"
+                ),
                 "eta_seconds": _int_prop(
                     "可选：en_route 预计到达秒数（5–300，默认 25）"
                 ),
@@ -1485,6 +1489,8 @@ class ToolRegistry:
             eta_seconds=args.get(
                 "eta_seconds", args.get("etaSeconds")
             ),
+            place_id=args.get("place_id", args.get("placeId")),
+            place_scope=args.get("place_scope", args.get("placeScope")),
             home_location=args.get("home_location"),
             home_activity=args.get("home_activity"),
             routine_slots=args.get("routine_slots"),
