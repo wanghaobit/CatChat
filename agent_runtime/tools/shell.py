@@ -8,9 +8,12 @@ operate the host computer through these tools (default working directory is
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import re
 import signal
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +21,39 @@ MAX_OUTPUT_BYTES = 8 * 1024
 _ROOT_SCAN_RE = re.compile(
     r"(?:^|[;&|]\s*)find(?:\s+-[HLP]+)*\s+/(?:\*|\s|$)"
 )
+
+
+class _LiveStreamCollector:
+    """Bounded head collector that can seamlessly switch into a live tail sink."""
+
+    def __init__(self, max_head_bytes: int) -> None:
+        self.max_head_bytes = max(0, int(max_head_bytes))
+        self.head = bytearray()
+        self.truncated = False
+        self._tail_sink: Callable[[bytes], None] | None = None
+
+    def attach_tail_sink(self, sink: Callable[[bytes], None]) -> bytes:
+        self._tail_sink = sink
+        return bytes(self.head)
+
+    async def drain(self, stream: Any, chunk_size: int = 4096) -> None:
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(chunk_size)
+            if not chunk:
+                break
+            sink = self._tail_sink
+            if sink is not None:
+                sink(chunk)
+                continue
+            if len(self.head) < self.max_head_bytes:
+                take = min(len(chunk), self.max_head_bytes - len(self.head))
+                self.head.extend(chunk[:take])
+                if take < len(chunk):
+                    self.truncated = True
+            else:
+                self.truncated = True
 
 
 class ShellTools:
@@ -182,6 +218,9 @@ class ShellTools:
         command: str,
         timeout_sec: float = 30,
         ctx: Any = None,
+        *,
+        detach_after_seconds: float | None = None,
+        on_detach: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         del ctx
         if not self.enabled:
@@ -215,23 +254,73 @@ class ShellTools:
         }
         if os.name == "posix":
             spawn_kwargs["start_new_session"] = True
+        started_monotonic = time.monotonic()
+        started_at_ms = int(time.time() * 1000)
         proc = await asyncio.create_subprocess_shell(
             command, **spawn_kwargs
         )
+        stdout_collector = _LiveStreamCollector(self.max_output_bytes)
+        stderr_collector = _LiveStreamCollector(self.max_output_bytes)
         stdout_task = asyncio.create_task(
-            self._read_stream(proc.stdout, self.max_output_bytes)
+            stdout_collector.drain(proc.stdout)
         )
         stderr_task = asyncio.create_task(
-            self._read_stream(proc.stderr, self.max_output_bytes)
+            stderr_collector.drain(proc.stderr)
+        )
+        wait_task: asyncio.Task[int] | None = None
+        can_detach = (
+            on_detach is not None
+            and detach_after_seconds is not None
+            and float(detach_after_seconds) > 0.0
+            and timeout > float(detach_after_seconds)
         )
         try:
-            results = await asyncio.wait_for(
-                asyncio.gather(
-                    proc.wait(), stdout_task, stderr_task
-                ),
-                timeout=timeout,
-            )
+            if can_detach:
+                wait_task = asyncio.create_task(proc.wait())
+                done, _pending = await asyncio.wait(
+                    {wait_task}, timeout=float(detach_after_seconds)
+                )
+                if not done:
+                    detached_raw = on_detach(
+                        proc,
+                        stdout_collector,
+                        stderr_collector,
+                        stdout_task,
+                        stderr_task,
+                        command,
+                        started_at_ms,
+                    )
+                    if inspect.isawaitable(detached_raw):
+                        detached_raw = await detached_raw
+                    if (
+                        isinstance(detached_raw, dict)
+                        and detached_raw.get("ok") is True
+                    ):
+                        wait_task.cancel()
+                        try:
+                            await wait_task
+                        except asyncio.CancelledError:
+                            pass
+                        return detached_raw
+                remaining = max(
+                    0.05, timeout - (time.monotonic() - started_monotonic)
+                )
+                await asyncio.wait_for(
+                    asyncio.gather(wait_task, stdout_task, stderr_task),
+                    timeout=remaining,
+                )
+            else:
+                await asyncio.wait_for(
+                    asyncio.gather(proc.wait(), stdout_task, stderr_task),
+                    timeout=timeout,
+                )
         except TimeoutError:
+            if wait_task is not None and not wait_task.done():
+                wait_task.cancel()
+                try:
+                    await wait_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                    pass
             await self._terminate_process_group(proc)
             await self._cancel_stream_tasks(stdout_task, stderr_task)
             return {
@@ -243,16 +332,24 @@ class ShellTools:
                 "truncated": False,
             }
         except asyncio.CancelledError:
+            if wait_task is not None and not wait_task.done():
+                wait_task.cancel()
+                try:
+                    await wait_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110
+                    pass
             await self._terminate_process_group(proc)
             await self._cancel_stream_tasks(stdout_task, stderr_task)
             raise
-        stdout_bytes, stdout_stream_truncated = results[1]
-        stderr_bytes, stderr_stream_truncated = results[2]
+        stdout_bytes = bytes(stdout_collector.head)
+        stderr_bytes = bytes(stderr_collector.head)
+        stdout_stream_truncated = stdout_collector.truncated
+        stderr_stream_truncated = stderr_collector.truncated
         stdout, truncated_stdout = self._truncate(
-            stdout_bytes or b"", self.max_output_bytes
+            stdout_bytes, self.max_output_bytes
         )
         stderr, truncated_stderr = self._truncate(
-            stderr_bytes or b"", self.max_output_bytes
+            stderr_bytes, self.max_output_bytes
         )
         returncode = int(proc.returncode or 0)
         return {
