@@ -1151,3 +1151,41 @@ def test_catchat_update_restart_policy_and_non_git_guidance(
     assert code != 0
     assert "Git" in combined
 
+
+def test_catchat_update_default_remote_is_public_https() -> None:
+    assert launcher.DEFAULT_UPDATE_REMOTE == "https://github.com/wanghaobit/CatChat.git"
+    assert not launcher.DEFAULT_UPDATE_REMOTE.startswith("git@")
+
+
+def test_catchat_update_follows_current_feature_branch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, _bare, seed = _make_update_repos(tmp_path, "world_branch")
+    _prepare_update_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(launcher, "_gateway_is_running", lambda _home: False)
+
+    # Create and switch to a feature branch on both remote and local clone.
+    _run_git(seed, "checkout", "-b", "feat/world-state-engine")
+    (seed / "world.txt").write_text("world-v1\n", encoding="utf-8")
+    _run_git(seed, "add", "world.txt")
+    _run_git(seed, "commit", "-m", "feat: world v1")
+    _run_git(seed, "push", "-u", "origin", "feat/world-state-engine")
+
+    _run_git(home, "fetch", "origin", "feat/world-state-engine")
+    _run_git(home, "checkout", "-b", "feat/world-state-engine", "FETCH_HEAD")
+
+    # Push a second commit on the feature branch (while main stays older).
+    (seed / "world.txt").write_text("world-v2\n", encoding="utf-8")
+    _run_git(seed, "add", "world.txt")
+    _run_git(seed, "commit", "-m", "feat: world v2")
+    _run_git(seed, "push", "origin", "feat/world-state-engine")
+    expected_hash = _run_git(seed, "rev-parse", "--short", "HEAD").stdout.strip()
+
+    assert launcher.main(["update", "--no-restart"], home=home) == 0
+    out = capsys.readouterr().out
+    assert "feat/world-state-engine" in out
+    assert _head_hash(home) == expected_hash
+    assert (home / "world.txt").read_text(encoding="utf-8") == "world-v2\n"
+
