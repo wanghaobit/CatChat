@@ -752,12 +752,13 @@ fun UserSettingsDrawer(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            Spacer(Modifier.width(14.dp))
                             Switch(
                                 checked = notificationsEnabled,
                                 onCheckedChange = { toggleNotifications(it) }
                             )
                         }
-                        Spacer(Modifier.size(6.dp))
+                        Spacer(Modifier.size(12.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Filled.Shield,
@@ -777,6 +778,7 @@ fun UserSettingsDrawer(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                            Spacer(Modifier.width(14.dp))
                             Switch(
                                 checked = keepaliveEnabled,
                                 onCheckedChange = { toggleKeepalive(it) }
@@ -815,6 +817,7 @@ fun UserSettingsDrawer(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                Spacer(Modifier.width(14.dp))
                                 if (worldToggleLoading) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(16.dp),
@@ -861,6 +864,7 @@ fun UserSettingsDrawer(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                Spacer(Modifier.width(14.dp))
                                 Text(
                                     text = stringResource(R.string.drawer_enter),
                                     style = MaterialTheme.typography.labelMedium,

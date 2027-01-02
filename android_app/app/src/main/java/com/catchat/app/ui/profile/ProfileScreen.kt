@@ -607,8 +607,11 @@ private fun ProfilePostCard(
                 Spacer(Modifier.height(10.dp))
                 FeedImageGrid(
                     attachments = images,
-                    onImageClick = { attachment ->
-                        onOpenImage(attachment.url)
+                    onImageClick = { gridImages, index ->
+                        val target = gridImages.getOrNull(index)
+                        if (target != null) {
+                            onOpenImage(target.url)
+                        }
                     }
                 )
             }

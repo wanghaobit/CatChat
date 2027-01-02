@@ -76,6 +76,7 @@ import com.catchat.app.data.repo.openFileWithSystem
 import com.catchat.app.ui.common.AuthImage
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.ViewerImageItem
 import com.catchat.app.ui.common.conversationTitle
 import com.catchat.app.ui.common.formatByteSize
 import com.catchat.app.ui.common.formatChatTime
@@ -365,23 +366,32 @@ fun ChatSearchScreen(
     }
 
     viewerImage?.let { message ->
-        val attachment = parseSingleAttachment(message.attachmentJson)
-        val localFile = message.localMediaPath
-            ?.takeIf { it.isNotBlank() }
-            ?.let { File(it).takeIf { file -> file.isFile } }
-        val source = localFile?.absolutePath
-            ?: attachment?.url?.takeIf { it.isNotBlank() }
-                ?.let { container.prefs.resolveUrl(it) }
-            ?: ""
-        if (source.isNotBlank()) {
+        val viewerEntries = remember(images, container.prefs.serverUrl) {
+            images
+                .filter { !it.deletedOnServer }
+                .sortedWith(
+                    compareBy<MessageEntity>({ it.createdAt }, { it.id })
+                )
+                .mapNotNull { item ->
+                    searchMessageViewerItem(container, item)?.let {
+                        item to it
+                    }
+                }
+        }
+        if (viewerEntries.isNotEmpty()) {
+            val initialIndex = viewerEntries
+                .indexOfFirst { it.first.id == message.id }
+                .coerceAtLeast(0)
             FullscreenImageViewerDialog(
-                imageUrlOrLocalPath = source,
-                filename = attachment?.filename,
+                images = viewerEntries.map { it.second },
+                initialIndex = initialIndex,
                 mediaRepository = container.mediaRepository,
                 onDismiss = { viewerImage = null },
-                onLocate = {
+                onLocate = { index ->
+                    val target = viewerEntries.getOrNull(index)?.first
+                        ?: message
                     viewerImage = null
-                    onMessageSelected(message.serverId ?: message.id)
+                    onMessageSelected(target.serverId ?: target.id)
                 }
             )
         }
@@ -598,7 +608,7 @@ private fun ImageHistoryTab(
                                 .weight(1f)
                                 .aspectRatio(1f),
                             shape = RoundedCornerShape(6.dp),
-                            contentScale = ContentScale.Crop,
+                            contentScale = ContentScale.Fit,
                             onClick = { onOpen(message) }
                         )
                     }
@@ -927,4 +937,26 @@ private fun highlightMatches(
             cursor = index + query.length
         }
     }
+}
+
+private fun searchMessageViewerItem(
+    container: AppContainer,
+    message: MessageEntity
+): ViewerImageItem? {
+    if (message.messageType != "image" || message.deletedOnServer) {
+        return null
+    }
+    val attachment = parseSingleAttachment(message.attachmentJson)
+    val localFile = message.localMediaPath
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it).takeIf { file -> file.isFile } }
+    val source = localFile?.absolutePath
+        ?: attachment?.url?.takeIf { it.isNotBlank() }
+            ?.let { container.prefs.resolveUrl(it) }
+        ?: ""
+    if (source.isBlank()) return null
+    return ViewerImageItem(
+        imageUrlOrLocalPath = source,
+        filename = attachment?.filename
+    )
 }

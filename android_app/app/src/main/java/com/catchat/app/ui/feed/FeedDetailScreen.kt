@@ -76,6 +76,7 @@ import com.catchat.app.ui.common.FriendRow
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.ViewerImageItem
 import com.catchat.app.ui.common.applyMentionSelection
 import com.catchat.app.ui.common.buildFriendItems
 import com.catchat.app.ui.common.formatChatTime
@@ -148,7 +149,8 @@ fun FeedDetailScreen(
     var deletingPost by remember { mutableStateOf(false) }
     var deleteReplyTarget by remember { mutableStateOf<FeedReplyEntity?>(null) }
     var deletingReply by remember { mutableStateOf(false) }
-    var viewerImage by remember { mutableStateOf<Attachment?>(null) }
+    var viewerImages by remember { mutableStateOf<List<Attachment>>(emptyList()) }
+    var viewerIndex by remember { mutableStateOf(0) }
     val replyTargetDisplayName = replyTarget?.let { target ->
         feedAuthorDisplayName(
             context,
@@ -479,7 +481,10 @@ fun FeedDetailScreen(
                             }
                         },
                         onDeletePost = { showDeletePostConfirm = true },
-                        onOpenImage = { attachment -> viewerImage = attachment },
+                        onOpenImage = { images, index ->
+                            viewerImages = images
+                            viewerIndex = index
+                        },
                         onOpenAuthorProfile = {
                             onOpenProfile(
                                 currentPost.authorType,
@@ -569,7 +574,10 @@ fun FeedDetailScreen(
                             selected = selected || highlightedReply == reply.id,
                             onClick = { replyTarget = reply },
                             onDelete = { deleteReplyTarget = reply },
-                            onOpenImage = { attachment -> viewerImage = attachment },
+                            onOpenImage = { images, index ->
+                                viewerImages = images
+                                viewerIndex = index
+                            },
                             onOpenProfile = {
                                 onOpenProfile(
                                     reply.authorType,
@@ -673,15 +681,19 @@ fun FeedDetailScreen(
         )
     }
 
-    viewerImage?.let { attachment ->
-        if (attachment.url.isNotBlank()) {
-            FullscreenImageViewerDialog(
-                imageUrlOrLocalPath = attachment.url,
-                filename = attachment.filename,
-                mediaRepository = container.mediaRepository,
-                onDismiss = { viewerImage = null }
-            )
-        }
+    if (viewerImages.isNotEmpty()) {
+        val safeIndex = viewerIndex.coerceIn(0, viewerImages.lastIndex)
+        FullscreenImageViewerDialog(
+            images = viewerImages.map {
+                ViewerImageItem(it.url, it.filename)
+            },
+            initialIndex = safeIndex,
+            mediaRepository = container.mediaRepository,
+            onDismiss = {
+                viewerImages = emptyList()
+                viewerIndex = 0
+            }
+        )
     }
 }
 
@@ -695,7 +707,7 @@ private fun PostDetailCard(
     canDeletePost: Boolean,
     onToggleLike: () -> Unit,
     onDeletePost: () -> Unit,
-    onOpenImage: (Attachment) -> Unit,
+    onOpenImage: (List<Attachment>, Int) -> Unit,
     onOpenAuthorProfile: () -> Unit
 ) {
     val context = LocalContext.current
@@ -762,6 +774,7 @@ private fun PostDetailCard(
             }
             if (attachments.isNotEmpty()) {
                 Spacer(Modifier.size(10.dp))
+                // Single post images render via FeedImageGrid with ContentScale.Fit.
                 FeedImageGrid(
                     attachments = attachments,
                     onImageClick = onOpenImage
@@ -855,7 +868,7 @@ private fun FeedReplyRow(
     selected: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
-    onOpenImage: (Attachment) -> Unit,
+    onOpenImage: (List<Attachment>, Int) -> Unit,
     onOpenProfile: () -> Unit
 ) {
     val context = LocalContext.current

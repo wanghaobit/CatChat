@@ -10,6 +10,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +36,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -54,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
@@ -63,6 +67,7 @@ import com.catchat.app.data.remote.ApiException
 import com.catchat.app.data.remote.BotProfile
 import com.catchat.app.data.remote.HeartbeatConfigView
 import com.catchat.app.data.remote.LlmConfigUpdate
+import com.catchat.app.data.remote.ProviderConfigView
 import com.catchat.app.data.remote.RuntimeBotConfigView
 import com.catchat.app.data.remote.RuntimeConfigView
 import com.catchat.app.data.remote.SocialDriveView
@@ -310,14 +315,12 @@ fun AdminBotConfigScreen(
     var enableWeb by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.enableWeb ?: true)
     }
+    var runtimeConfig by remember { mutableStateOf<RuntimeConfigView?>(null) }
     var useCustomLlm by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.useCustomLlm ?: false)
     }
     var provider by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.llmOverride?.provider.orEmpty())
-    }
-    var baseUrl by remember(runtimeKey) {
-        mutableStateOf(runtimeBot?.llmOverride?.baseUrl.orEmpty())
     }
     var model by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.llmOverride?.model.orEmpty())
@@ -325,7 +328,6 @@ fun AdminBotConfigScreen(
     var triageModel by remember(runtimeKey) {
         mutableStateOf(runtimeBot?.llmOverride?.triageModel.orEmpty())
     }
-    var apiKey by remember(runtimeKey) { mutableStateOf("") }
 
     fun loadConfig() {
         loading = true
@@ -341,12 +343,13 @@ fun AdminBotConfigScreen(
                 serverError = runtimeErrorMessage(context, error)
                 null
             }
-            val runtimeConfig = try {
+            val loadedRuntimeConfig = try {
                 container.apiClient.getRuntimeConfig()
             } catch (error: Exception) {
                 runtimeError = runtimeErrorMessage(context, error)
                 null
             }
+            runtimeConfig = loadedRuntimeConfig
             if (serverBots == null) {
                 loadError = serverError ?: context.getString(R.string.admin_bot_profile_load_failed)
                 loading = false
@@ -354,7 +357,7 @@ fun AdminBotConfigScreen(
             }
             val matched = matchServerAndRuntimeBot(
                 serverBots = serverBots,
-                runtimeBots = runtimeConfig?.bots.orEmpty(),
+                runtimeBots = loadedRuntimeConfig?.bots.orEmpty(),
                 routeBotId = botId
             )
             if (matched == null) {
@@ -364,7 +367,7 @@ fun AdminBotConfigScreen(
             }
             match = matched
             runtimeOfflineMessage = when {
-                runtimeConfig == null -> context.getString(R.string.admin_runtime_offline_edit)
+                loadedRuntimeConfig == null -> context.getString(R.string.admin_runtime_offline_edit)
                 matched.runtimeBot == null ->
                     context.getString(R.string.admin_runtime_no_config)
                 else -> null
@@ -422,6 +425,10 @@ fun AdminBotConfigScreen(
         val parsedMaxPosts = maxDailyPosts.trim().toIntOrNull()
         val parsedMaxDms = maxDailyDms.trim().toIntOrNull()
         if (currentMatch.runtimeBot != null) {
+            if (useCustomLlm && provider.isBlank()) {
+                saveError = context.getString(R.string.admin_select_provider_required)
+                return
+            }
             if (parsedMinInterval == null || parsedMinInterval < 1) {
                 saveError = context.getString(R.string.admin_err_min_interval)
                 return
@@ -456,10 +463,6 @@ fun AdminBotConfigScreen(
                                 provider = provider.trim().takeIf {
                                     it.isNotBlank()
                                 },
-                                baseUrl = baseUrl.trim().takeIf {
-                                    it.isNotBlank()
-                                },
-                                apiKey = apiKey.takeIf { it.isNotBlank() },
                                 model = model.trim().takeIf {
                                     it.isNotBlank()
                                 },
@@ -495,6 +498,7 @@ fun AdminBotConfigScreen(
                                 enableWeb = enableWeb
                             )
                         )
+                        runtimeConfig = updated
                         val refreshedRuntime = updated.bots.firstOrNull {
                             it.accountId == currentMatch.accountId ||
                                 it.id == currentMatch.accountId
@@ -506,7 +510,6 @@ fun AdminBotConfigScreen(
                         }
                         match = updatedMatch
                         runtimeOfflineMessage = null
-                        apiKey = ""
                         showToast(context, context.getString(R.string.admin_saved_live))
                     } catch (error: Exception) {
                         if (
@@ -525,7 +528,6 @@ fun AdminBotConfigScreen(
                             }"
                     }
                 } else {
-                    apiKey = ""
                     showToast(
                         context,
                         context.getString(R.string.admin_saved_runtime_offline)
@@ -552,8 +554,6 @@ fun AdminBotConfigScreen(
                 val response = container.apiClient.testRuntimeLlm(
                     TestLlmRequest(
                         provider = provider.trim().takeIf { it.isNotBlank() },
-                        baseUrl = baseUrl.trim().takeIf { it.isNotBlank() },
-                        apiKey = apiKey.takeIf { it.isNotBlank() },
                         model = model.trim().takeIf { it.isNotBlank() },
                         fallbackBotId = currentMatch.accountId
                     )
@@ -944,65 +944,101 @@ fun AdminBotConfigScreen(
                             )
                             Switch(
                                 checked = useCustomLlm,
-                                onCheckedChange = { useCustomLlm = it }
+                                onCheckedChange = { enabled ->
+                                    useCustomLlm = enabled
+                                    if (enabled && provider.isBlank()) {
+                                        val first = runtimeConfig
+                                            ?.providers
+                                            ?.keys
+                                            ?.firstOrNull()
+                                        if (!first.isNullOrBlank()) {
+                                            provider = first
+                                        }
+                                    }
+                                }
                             )
                         }
+                        val providerPool = runtimeConfig?.providers.orEmpty()
                         if (!useCustomLlm) {
                             Text(
-                                text = "当前跟随全局默认：${
-                                    configBot.resolvedLlm.provider.ifBlank { context.getString(R.string.admin_default) }
-                                } / ${
-                                    configBot.resolvedLlm.model.ifBlank { context.getString(R.string.admin_default_model) }
-                                }",
+                                text = context.getString(
+                                    R.string.admin_follow_global_llm,
+                                    configBot.resolvedLlm.provider.ifBlank {
+                                        context.getString(R.string.admin_default)
+                                    },
+                                    configBot.resolvedLlm.model.ifBlank {
+                                        context.getString(R.string.admin_default_model)
+                                    }
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         } else {
-                            OutlinedTextField(
-                                value = provider,
-                                onValueChange = { provider = it },
-                                label = { Text(context.getString(R.string.admin_provider_name)) },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            OutlinedTextField(
-                                value = baseUrl,
-                                onValueChange = { baseUrl = it },
-                                label = { Text("Base URL") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                            if (providerPool.isEmpty()) {
+                                Text(
+                                    text = context.getString(
+                                        R.string.admin_bot_provider_empty_hint
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Text(
+                                    text = context.getString(
+                                        R.string.admin_bot_provider_select_hint
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                providerPool.forEach { (name, view) ->
+                                    ProviderPoolOption(
+                                        name = name,
+                                        baseUrl = view.baseUrl,
+                                        defaultModel = view.defaultModel,
+                                        selected = provider.trim() == name,
+                                        onClick = {
+                                            if (provider.trim() != name) {
+                                                if (runtimeBot?.llmOverride?.provider != name) {
+                                                    model = view.defaultModel
+                                                    triageModel = ""
+                                                } else {
+                                                    model = runtimeBot.llmOverride.model
+                                                    triageModel = runtimeBot.llmOverride.triageModel
+                                                }
+                                                provider = name
+                                                testMessage = null
+                                                testOk = null
+                                            }
+                                        }
+                                    )
+                                }
+                            }
                             OutlinedTextField(
                                 value = model,
                                 onValueChange = { model = it },
-                                label = { Text(context.getString(R.string.admin_primary_model)) },
+                                label = {
+                                    Text(
+                                        context.getString(
+                                            R.string.admin_primary_model_optional
+                                        )
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
                             OutlinedTextField(
                                 value = triageModel,
                                 onValueChange = { triageModel = it },
-                                label = { Text(context.getString(R.string.admin_triage_model)) },
+                                label = {
+                                    Text(
+                                        context.getString(
+                                            R.string.admin_triage_model
+                                        )
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            OutlinedTextField(
-                                value = apiKey,
-                                onValueChange = { apiKey = it },
-                                label = { Text(context.getString(R.string.admin_api_key_label)) },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            val masked = configBot.llmOverride.apiKeyMasked
-                                ?: configBot.resolvedLlm.apiKeyMasked
-                            if (!masked.isNullOrBlank()) {
-                                Text(
-                                    text = context.getString(R.string.admin_stored_key, masked),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
                             OutlinedButton(
                                 onClick = { runLlmTest() },
                                 enabled = !testing,
@@ -1015,7 +1051,15 @@ fun AdminBotConfigScreen(
                                     )
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text(context.getString(if (testing) R.string.admin_testing_short else R.string.admin_test_connection))
+                                Text(
+                                    context.getString(
+                                        if (testing) {
+                                            R.string.admin_testing_short
+                                        } else {
+                                            R.string.admin_test_connection
+                                        }
+                                    )
+                                )
                             }
                             if (testMessage != null) {
                                 Text(
@@ -1071,6 +1115,68 @@ fun AdminBotConfigScreen(
     }
 }
 
+@Composable
+private fun ProviderPoolOption(
+    name: String,
+    baseUrl: String,
+    defaultModel: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        },
+        border = if (selected) {
+            BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+        } else {
+            null
+        },
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(
+                selected = selected,
+                onClick = onClick
+            )
+            Spacer(Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = name,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (baseUrl.isNotBlank()) {
+                    Text(
+                        text = baseUrl,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (defaultModel.isNotBlank()) {
+                    Text(
+                        text = "${context.getString(R.string.admin_default_model)}: $defaultModel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
 private data class ProviderDraft(
     val baseUrl: String,
     val defaultModel: String,
@@ -1106,6 +1212,7 @@ fun AdminGlobalLlmScreen(
     var llmContextWindowTokens by remember { mutableStateOf("") }
     var llmApiKey by remember { mutableStateOf("") }
 
+    var showAddProviderForm by remember { mutableStateOf(false) }
     var newProviderName by remember { mutableStateOf("") }
     var newProviderBaseUrl by remember { mutableStateOf("") }
     var newProviderModel by remember { mutableStateOf("") }
@@ -1124,12 +1231,15 @@ fun AdminGlobalLlmScreen(
                 )
             }
             llmProvider = loaded.defaultLlm.provider
-            llmBaseUrl = loaded.defaultLlm.baseUrl
+            llmBaseUrl = ""
             llmModel = loaded.defaultLlm.model
             llmTriageModel = loaded.defaultLlm.triageModel
             llmContextWindowTokens =
                 loaded.defaultLlm.contextWindowTokens?.toString().orEmpty()
             llmApiKey = ""
+            if (force) {
+                showAddProviderForm = false
+            }
         }
     }
 
@@ -1151,6 +1261,13 @@ fun AdminGlobalLlmScreen(
         loadConfig()
     }
 
+    fun resetNewProviderForm() {
+        newProviderName = ""
+        newProviderBaseUrl = ""
+        newProviderModel = ""
+        newProviderApiKey = ""
+    }
+
     fun addProvider() {
         val name = newProviderName.trim()
         if (name.isEmpty()) {
@@ -1168,10 +1285,8 @@ fun AdminGlobalLlmScreen(
                 apiKey = newProviderApiKey
             )
         )
-        newProviderName = ""
-        newProviderBaseUrl = ""
-        newProviderModel = ""
-        newProviderApiKey = ""
+        resetNewProviderForm()
+        showAddProviderForm = false
         showToast(context, context.getString(R.string.admin_provider_added, name))
     }
 
@@ -1235,16 +1350,22 @@ fun AdminGlobalLlmScreen(
         testOk = null
         scope.launch {
             try {
+                val selectedDraft = providers[llmProvider.trim()]
                 val response = container.apiClient.testRuntimeLlm(
                     TestLlmRequest(
                         provider = llmProvider.trim().takeIf {
                             it.isNotBlank()
                         },
-                        baseUrl = llmBaseUrl.trim().takeIf {
+                        baseUrl = selectedDraft?.baseUrl?.trim()?.takeIf {
                             it.isNotBlank()
                         },
-                        apiKey = llmApiKey.takeIf { it.isNotBlank() },
                         model = llmModel.trim().takeIf { it.isNotBlank() }
+                            ?: selectedDraft?.defaultModel?.trim()?.takeIf {
+                                it.isNotBlank()
+                            },
+                        apiKey = selectedDraft?.apiKey?.takeIf {
+                            it.isNotBlank()
+                        }
                     )
                 )
                 testOk = response.ok
@@ -1343,15 +1464,122 @@ fun AdminGlobalLlmScreen(
                         }
                     }
 
+                    ConfigSection(title = context.getString(R.string.admin_global_default_llm)) {
+                        if (providers.isEmpty()) {
+                            Text(
+                                text = context.getString(
+                                    R.string.admin_global_provider_empty_hint
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Text(
+                                text = context.getString(
+                                    R.string.admin_provider_pool_select_hint
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            providers.forEach { (name, draft) ->
+                                ProviderPoolOption(
+                                    name = name,
+                                    baseUrl = draft.baseUrl,
+                                    defaultModel = draft.defaultModel,
+                                    selected = llmProvider.trim() == name,
+                                    onClick = {
+                                        if (llmProvider.trim() != name) {
+                                            llmProvider = name
+                                            llmModel = draft.defaultModel
+                                            llmTriageModel = ""
+                                            llmBaseUrl = ""
+                                            llmApiKey = ""
+                                            testMessage = null
+                                            testOk = null
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = llmModel,
+                            onValueChange = { llmModel = it },
+                            label = {
+                                Text(
+                                    context.getString(
+                                        R.string.admin_primary_model_pool_optional
+                                    )
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = llmTriageModel,
+                            onValueChange = { llmTriageModel = it },
+                            label = { Text(context.getString(R.string.admin_triage_model)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = llmContextWindowTokens,
+                            onValueChange = { llmContextWindowTokens = it },
+                            label = { Text(context.getString(R.string.admin_context_tokens)) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedButton(
+                            onClick = { runTest() },
+                            enabled = !testing,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (testing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(context.getString(if (testing) R.string.admin_testing_short else R.string.admin_test_connection))
+                        }
+                        if (testMessage != null) {
+                            Text(
+                                text = testMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when (testOk) {
+                                    true -> MaterialTheme.colorScheme.primary
+                                    false -> MaterialTheme.colorScheme.error
+                                    null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                    }
+
                     ConfigSection(title = context.getString(R.string.admin_provider_pool)) {
                         if (providers.isEmpty()) {
                             Text(
-                                text = context.getString(R.string.admin_no_providers),
+                                text = context.getString(
+                                    R.string.admin_provider_pool_empty_hint
+                                ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         providers.forEach { (name, draft) ->
+                            val isGlobalDefault = llmProvider.trim() == name
+                            val boundBots = config
+                                ?.bots
+                                .orEmpty()
+                                .filter {
+                                    it.useCustomLlm &&
+                                        it.llmOverride.provider == name
+                                }
+                                .map { bot ->
+                                    bot.displayName.ifBlank { bot.accountId }
+                                }
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(
@@ -1413,131 +1641,151 @@ fun AdminGlobalLlmScreen(
                                         visualTransformation = PasswordVisualTransformation(),
                                         modifier = Modifier.fillMaxWidth()
                                     )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (isGlobalDefault) {
+                                            Text(
+                                                text = context.getString(
+                                                    R.string.admin_provider_global_default_badge
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        if (boundBots.isNotEmpty()) {
+                                            Text(
+                                                text = context.getString(
+                                                    R.string.admin_provider_bound_bots,
+                                                    boundBots.joinToString(", ")
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (!isGlobalDefault && boundBots.isEmpty()) {
+                                            Text(
+                                                text = context.getString(
+                                                    R.string.admin_provider_unused
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = context.getString(R.string.admin_new_provider),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = newProviderName,
-                            onValueChange = { newProviderName = it },
-                            label = { Text(context.getString(R.string.admin_provider_name_example)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = newProviderBaseUrl,
-                            onValueChange = { newProviderBaseUrl = it },
-                            label = { Text("Base URL") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = newProviderModel,
-                            onValueChange = { newProviderModel = it },
-                            label = { Text(context.getString(R.string.admin_default_model)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = newProviderApiKey,
-                            onValueChange = { newProviderApiKey = it },
-                            label = { Text(context.getString(R.string.admin_api_key_optional)) },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
                         OutlinedButton(
-                            onClick = { addProvider() },
+                            onClick = { showAddProviderForm = true },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(context.getString(R.string.admin_add_provider))
-                        }
-                    }
-
-                    ConfigSection(title = context.getString(R.string.admin_global_default_llm)) {
-                        OutlinedTextField(
-                            value = llmProvider,
-                            onValueChange = { llmProvider = it },
-                            label = { Text(context.getString(R.string.admin_provider_name)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = llmBaseUrl,
-                            onValueChange = { llmBaseUrl = it },
-                            label = { Text("Base URL") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = llmModel,
-                            onValueChange = { llmModel = it },
-                            label = { Text(context.getString(R.string.admin_primary_model)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = llmTriageModel,
-                            onValueChange = { llmTriageModel = it },
-                            label = { Text(context.getString(R.string.admin_triage_model)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = llmContextWindowTokens,
-                            onValueChange = { llmContextWindowTokens = it },
-                            label = { Text(context.getString(R.string.admin_context_tokens)) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Number
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = llmApiKey,
-                            onValueChange = { llmApiKey = it },
-                            label = { Text(context.getString(R.string.admin_api_key_label)) },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        val masked = config?.defaultLlm?.apiKeyMasked
-                        if (!masked.isNullOrBlank()) {
                             Text(
-                                text = context.getString(R.string.admin_stored_key, masked),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { runTest() },
-                            enabled = !testing,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            if (testing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp
+                                "+ " + context.getString(
+                                    R.string.admin_add_provider
                                 )
-                                Spacer(Modifier.width(6.dp))
-                            }
-                            Text(context.getString(if (testing) R.string.admin_testing_short else R.string.admin_test_connection))
-                        }
-                        if (testMessage != null) {
-                            Text(
-                                text = testMessage.orEmpty(),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = when (testOk) {
-                                    true -> MaterialTheme.colorScheme.primary
-                                    false -> MaterialTheme.colorScheme.error
-                                    null -> MaterialTheme.colorScheme.onSurfaceVariant
-                                }
                             )
+                        }
+                        if (showAddProviderForm) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(
+                                    alpha = 0.35f
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = context.getString(
+                                            R.string.admin_new_provider
+                                        ),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    OutlinedTextField(
+                                        value = newProviderName,
+                                        onValueChange = { newProviderName = it },
+                                        label = {
+                                            Text(
+                                                context.getString(
+                                                    R.string.admin_provider_name_example
+                                                )
+                                            )
+                                        },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = newProviderBaseUrl,
+                                        onValueChange = { newProviderBaseUrl = it },
+                                        label = { Text("Base URL") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = newProviderModel,
+                                        onValueChange = { newProviderModel = it },
+                                        label = {
+                                            Text(
+                                                context.getString(
+                                                    R.string.admin_default_model
+                                                )
+                                            )
+                                        },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    OutlinedTextField(
+                                        value = newProviderApiKey,
+                                        onValueChange = { newProviderApiKey = it },
+                                        label = {
+                                            Text(
+                                                context.getString(
+                                                    R.string.admin_api_key_optional
+                                                )
+                                            )
+                                        },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                resetNewProviderForm()
+                                                showAddProviderForm = false
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                context.getString(
+                                                    R.string.common_cancel
+                                                )
+                                            )
+                                        }
+                                        Button(
+                                            onClick = { addProvider() },
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text(
+                                                context.getString(
+                                                    R.string.admin_add_provider
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 

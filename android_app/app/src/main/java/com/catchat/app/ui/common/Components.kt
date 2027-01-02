@@ -11,7 +11,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +51,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +67,8 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -792,8 +802,13 @@ fun CompactInputField(
 }
 
 // ---------------------------------------------------------------------------
-// Fullscreen image viewer with pinch zoom / pan + save to gallery
+// Fullscreen image viewer with multi-image pager / pinch zoom / pan + save
 // ---------------------------------------------------------------------------
+data class ViewerImageItem(
+    val imageUrlOrLocalPath: String,
+    val filename: String? = null
+)
+
 @Composable
 fun FullscreenImageViewerDialog(
     imageUrlOrLocalPath: String,
@@ -802,17 +817,42 @@ fun FullscreenImageViewerDialog(
     onDismiss: () -> Unit,
     onLocate: (() -> Unit)? = null
 ) {
+    FullscreenImageViewerDialog(
+        images = listOf(ViewerImageItem(imageUrlOrLocalPath, filename)),
+        initialIndex = 0,
+        mediaRepository = mediaRepository,
+        onDismiss = onDismiss,
+        onLocate = onLocate?.let { callback -> { _: Int -> callback() } }
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun FullscreenImageViewerDialog(
+    images: List<ViewerImageItem>,
+    initialIndex: Int = 0,
+    mediaRepository: MediaRepository,
+    onDismiss: () -> Unit,
+    onLocate: ((Int) -> Unit)? = null
+) {
+    if (images.isEmpty()) return
     val container = currentAppContainer()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val resolved = remember(imageUrlOrLocalPath, container.prefs.serverUrl) {
-        resolveImageModel(container, imageUrlOrLocalPath)
-    }
-    var scale by remember(imageUrlOrLocalPath) { mutableStateOf(1f) }
-    var offset by remember(imageUrlOrLocalPath) { mutableStateOf(Offset.Zero) }
+    val safeInitialIndex = initialIndex.coerceIn(0, images.lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = safeInitialIndex,
+        pageCount = { images.size }
+    )
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var saving by remember { mutableStateOf(false) }
-    var failed by remember(resolved) { mutableStateOf(false) }
+
+    LaunchedEffect(pagerState.currentPage) {
+        scale = 1f
+        offset = Offset.Zero
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -826,49 +866,134 @@ fun FullscreenImageViewerDialog(
                 .fillMaxSize()
                 .background(Color.Black)
                 .onSizeChanged { containerSize = it }
-                .pointerInput(imageUrlOrLocalPath) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        val newScale = (scale * zoom).coerceIn(1f, 5f)
-                        scale = newScale
-                        if (newScale <= 1f) {
-                            offset = Offset.Zero
-                        } else {
-                            val maxX = (containerSize.width * (newScale - 1f)) / 2f
-                            val maxY = (containerSize.height * (newScale - 1f)) / 2f
-                            offset = Offset(
-                                x = (offset.x + pan.x).coerceIn(-maxX, maxX),
-                                y = (offset.y + pan.y).coerceIn(-maxY, maxY)
-                            )
-                        }
-                    }
-                },
-            contentAlignment = Alignment.Center
         ) {
-            if (resolved != null && !failed) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(resolved)
-                        .crossfade(true)
-                        .build(),
-                    imageLoader = container.imageLoader,
-                    contentDescription = filename ?: stringResource(R.string.component_fullscreen_image),
-                    contentScale = ContentScale.Fit,
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = scale <= 1.02f,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                val item = images.getOrNull(page) ?: return@HorizontalPager
+                val resolved = remember(
+                    item.imageUrlOrLocalPath,
+                    container.prefs.serverUrl
+                ) {
+                    resolveImageModel(container, item.imageUrlOrLocalPath)
+                }
+                var failed by remember(item.imageUrlOrLocalPath) {
+                    mutableStateOf(false)
+                }
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
+                        .pointerInput(page) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale <= 1.05f) {
+                                        scale = 2.5f
+                                    } else {
+                                        scale = 1f
+                                    }
+                                    offset = Offset.Zero
+                                }
+                            )
+                        }
+                        .pointerInput(page) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                var hadMultiplePointers = false
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.none { it.pressed }) break
+                                    val pressedCount = event.changes.count {
+                                        it.pressed
+                                    }
+                                    if (pressedCount >= 2) {
+                                        hadMultiplePointers = true
+                                        val zoom = event.calculateZoom()
+                                        val pan = event.calculatePan()
+                                        val newScale = (scale * zoom).coerceIn(1f, 5f)
+                                        scale = newScale
+                                        if (newScale <= 1f) {
+                                            offset = Offset.Zero
+                                        } else {
+                                            val maxX =
+                                                (containerSize.width * (newScale - 1f)) / 2f
+                                            val maxY =
+                                                (containerSize.height * (newScale - 1f)) / 2f
+                                            offset = Offset(
+                                                x = (offset.x + pan.x)
+                                                    .coerceIn(-maxX, maxX),
+                                                y = (offset.y + pan.y)
+                                                    .coerceIn(-maxY, maxY)
+                                            )
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.positionChanged()) {
+                                                change.consume()
+                                            }
+                                        }
+                                    } else if (
+                                        hadMultiplePointers || scale > 1.02f
+                                    ) {
+                                        val change = event.changes.firstOrNull {
+                                            it.pressed
+                                        }
+                                        if (change != null) {
+                                            val delta = change.positionChange()
+                                            val maxX =
+                                                (containerSize.width * (scale - 1f)) / 2f
+                                            val maxY =
+                                                (containerSize.height * (scale - 1f)) / 2f
+                                            offset = Offset(
+                                                x = (offset.x + delta.x)
+                                                    .coerceIn(-maxX, maxX),
+                                                y = (offset.y + delta.y)
+                                                    .coerceIn(-maxY, maxY)
+                                            )
+                                            if (
+                                                scale > 1.02f &&
+                                                delta != Offset.Zero
+                                            ) {
+                                                change.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         },
-                    onError = { failed = true }
-                )
-            } else {
-                Text(
-                    text = stringResource(if (failed) R.string.ui_image_load_failed else R.string.ui_no_image),
-                    color = Color.White.copy(alpha = 0.8f),
-                    style = MaterialTheme.typography.bodyLarge
-                )
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (resolved != null && !failed) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(resolved)
+                                .crossfade(true)
+                                .build(),
+                            imageLoader = container.imageLoader,
+                            contentDescription = item.filename
+                                ?: stringResource(R.string.component_fullscreen_image),
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = offset.x
+                                    translationY = offset.y
+                                },
+                            onError = { failed = true }
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(
+                                if (failed) R.string.ui_image_load_failed
+                                else R.string.ui_no_image
+                            ),
+                            color = Color.White.copy(alpha = 0.8f),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
+                }
             }
 
             IconButton(
@@ -887,81 +1012,117 @@ fun FullscreenImageViewerDialog(
                 )
             }
 
+            if (images.size > 1) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = Color.Black.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 16.dp)
+                ) {
+                    Text(
+                        text = (pagerState.currentPage + 1).toString() +
+                            " / " +
+                            images.size.toString(),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp,
+                            vertical = 5.dp
+                        )
+                    )
+                }
+            }
+
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(bottom = 28.dp),
+                    .padding(end = 20.dp, bottom = 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (onLocate != null) {
-                    Button(
-                        onClick = onLocate
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .clickable {
+                                onLocate(pagerState.currentPage)
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Search,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            contentDescription = stringResource(
+                                R.string.component_locate_chat
+                            ),
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.component_locate_chat))
                     }
                 }
-                Button(
-                    onClick = {
-                        if (saving) return@Button
-                        saving = true
-                        scope.launch {
-                            val saved = withContext(Dispatchers.IO) {
-                                mediaRepository.saveImageToGallery(
-                                    imageUrlOrLocalPath,
-                                    filename
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .clickable(enabled = !saving) {
+                            if (saving) return@clickable
+                            val item = images.getOrNull(
+                                pagerState.currentPage.coerceIn(
+                                    0,
+                                    images.lastIndex
                                 )
+                            ) ?: return@clickable
+                            saving = true
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) {
+                                    mediaRepository.saveImageToGallery(
+                                        item.imageUrlOrLocalPath,
+                                        item.filename
+                                    )
+                                }
+                                saving = false
+                                if (saved != null) {
+                                    showToast(
+                                        context,
+                                        context.getString(
+                                            R.string.ui_saved_gallery
+                                        )
+                                    )
+                                } else {
+                                    showToast(
+                                        context,
+                                        context.getString(
+                                            R.string.ui_save_failed
+                                        )
+                                    )
+                                }
                             }
-                            saving = false
-                            if (saved != null) {
-                                showToast(
-                                    context,
-                                    context.getString(R.string.ui_saved_gallery)
-                                )
-                            } else {
-                                showToast(context, context.getString(R.string.ui_save_failed))
-                            }
-                        }
-                    },
-                    enabled = !saving
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     if (saving) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
+                            modifier = Modifier.size(22.dp),
                             strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
+                            color = Color.White
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Text(context.getString(R.string.ui_saving))
                     } else {
                         Icon(
                             imageVector = Icons.Filled.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
+                            contentDescription = stringResource(
+                                R.string.ui_save_gallery
+                            ),
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Spacer(Modifier.width(8.dp))
-                        Text(context.getString(R.string.ui_save_gallery))
                     }
                 }
             }
-
-            Text(
-                text = stringResource(R.string.ui_pinch_zoom),
-                color = Color.White.copy(alpha = 0.6f),
-                style = MaterialTheme.typography.labelSmall,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 80.dp)
-            )
         }
     }
 }

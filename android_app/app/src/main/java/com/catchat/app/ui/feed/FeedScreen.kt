@@ -22,9 +22,11 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -66,6 +68,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -84,6 +87,8 @@ import com.catchat.app.ui.common.CompactInputField
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.TagChip
 import com.catchat.app.ui.common.UserAvatar
+import com.catchat.app.ui.common.ViewerImageItem
+import com.catchat.app.ui.common.computeImageThumbnailDp
 import com.catchat.app.ui.common.extractHashtags
 import com.catchat.app.ui.common.formatRelativeTime
 import com.catchat.app.ui.common.formatUnreadCount
@@ -124,7 +129,8 @@ fun FeedScreen(
     var loadingInitial by remember { mutableStateOf(true) }
     var loadingMore by remember { mutableStateOf(false) }
     var hasMore by remember { mutableStateOf(true) }
-    var viewerImage by remember { mutableStateOf<Attachment?>(null) }
+    var viewerImages by remember { mutableStateOf<List<Attachment>>(emptyList()) }
+    var viewerIndex by remember { mutableStateOf(0) }
 
     LaunchedEffect(filter.query, filter.tag) {
         loadingInitial = true
@@ -407,7 +413,10 @@ fun FeedScreen(
                                         container.feedRepository.toggleLike(post.id)
                                     }
                                 },
-                                onOpenImage = { attachment -> viewerImage = attachment }
+                                onOpenImage = { images, index ->
+                                    viewerImages = images
+                                    viewerIndex = index
+                                }
                             )
                         }
                         item(key = "footer") {
@@ -439,15 +448,19 @@ fun FeedScreen(
         }
     }
 
-    viewerImage?.let { attachment ->
-        if (attachment.url.isNotBlank()) {
-            FullscreenImageViewerDialog(
-                imageUrlOrLocalPath = attachment.url,
-                filename = attachment.filename,
-                mediaRepository = container.mediaRepository,
-                onDismiss = { viewerImage = null }
-            )
-        }
+    if (viewerImages.isNotEmpty()) {
+        val safeIndex = viewerIndex.coerceIn(0, viewerImages.lastIndex)
+        FullscreenImageViewerDialog(
+            images = viewerImages.map {
+                ViewerImageItem(it.url, it.filename)
+            },
+            initialIndex = safeIndex,
+            mediaRepository = container.mediaRepository,
+            onDismiss = {
+                viewerImages = emptyList()
+                viewerIndex = 0
+            }
+        )
     }
 }
 
@@ -461,7 +474,7 @@ private fun FeedPostCard(
     onOpenAuthorProfile: () -> Unit,
     onTagClick: (String) -> Unit,
     onToggleLike: () -> Unit,
-    onOpenImage: (Attachment) -> Unit
+    onOpenImage: (List<Attachment>, Int) -> Unit
 ) {
     val attachments = remember(post.attachmentsJson) {
         parseAttachments(post.attachmentsJson).filter { it.url.isNotBlank() }
@@ -640,22 +653,37 @@ private fun FeedPostCard(
 @Composable
 fun FeedImageGrid(
     attachments: List<Attachment>,
-    onImageClick: (Attachment) -> Unit,
+    onImageClick: (List<Attachment>, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val images = attachments.filter { it.url.isNotBlank() }.take(9)
     if (images.isEmpty()) return
     if (images.size == 1) {
         val attachment = images.first()
+        val hasMetadata =
+            (attachment.width ?: 0) > 0 && (attachment.height ?: 0) > 0
+        val (thumbW, thumbH) = computeImageThumbnailDp(
+            attachment.width,
+            attachment.height
+        )
+        val thumbnailModifier = if (hasMetadata) {
+            Modifier
+                .width(thumbW.dp)
+                .height(thumbH.dp)
+        } else {
+            Modifier
+                .widthIn(min = 100.dp, max = 220.dp)
+                .heightIn(min = 80.dp, max = 260.dp)
+        }
         AuthImage(
             model = attachment.url,
-            contentDescription = attachment.filename.ifBlank { stringResource(R.string.feed_image_desc) },
-            modifier = Modifier
-                .fillMaxWidth(0.78f)
-                .aspectRatio(4f / 3f),
+            contentDescription = attachment.filename.ifBlank {
+                stringResource(R.string.feed_image_desc)
+            },
+            modifier = thumbnailModifier,
             shape = RoundedCornerShape(12.dp),
-            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-            onClick = { onImageClick(attachment) }
+            contentScale = ContentScale.Fit,
+            onClick = { onImageClick(images, 0) }
         )
     } else {
         val columns = if (images.size <= 4) 2 else 3
@@ -669,15 +697,18 @@ fun FeedImageGrid(
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     rowItems.forEach { attachment ->
+                        val imageIndex = images.indexOf(attachment)
                         AuthImage(
                             model = attachment.url,
-                            contentDescription = attachment.filename.ifBlank { stringResource(R.string.feed_image_desc) },
+                            contentDescription = attachment.filename.ifBlank {
+                                stringResource(R.string.feed_image_desc)
+                            },
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f),
                             shape = RoundedCornerShape(8.dp),
-                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                            onClick = { onImageClick(attachment) }
+                            contentScale = ContentScale.Crop,
+                            onClick = { onImageClick(images, imageIndex) }
                         )
                     }
                     repeat(columns - rowItems.size) {

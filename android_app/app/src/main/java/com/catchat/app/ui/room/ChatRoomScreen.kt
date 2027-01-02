@@ -109,6 +109,7 @@ import com.catchat.app.ui.common.FriendItem
 import com.catchat.app.ui.common.FullscreenImageViewerDialog
 import com.catchat.app.ui.common.UserAvatar
 import com.catchat.app.ui.common.UnreadJumpState
+import com.catchat.app.ui.common.ViewerImageItem
 import com.catchat.app.ui.common.applyMentionSelection
 import com.catchat.app.ui.common.builtinSlashCommands
 import com.catchat.app.ui.common.computeImageThumbnailDp
@@ -1516,19 +1517,29 @@ fun ChatRoomScreen(
 
     val viewer = viewerMessage
     if (viewer != null) {
-        val attachment = parseSingleAttachment(viewer.attachmentJson)
-        val localFile = viewer.localMediaPath
-            ?.takeIf { it.isNotBlank() }
-            ?.let { File(it) }
-            ?.takeIf { it.isFile }
-        val source = localFile?.absolutePath
-            ?: attachment?.url?.takeIf { it.isNotBlank() }
-                ?.let { container.prefs.resolveUrl(it) }
-            ?: ""
-        if (source.isNotBlank()) {
+        val viewerEntries = remember(messages, container.prefs.serverUrl) {
+            messages
+                .filter {
+                    it.messageType == "image" &&
+                        !it.deletedOnServer &&
+                        !it.hiddenLocally
+                }
+                .sortedWith(
+                    compareBy<MessageEntity>({ it.createdAt }, { it.id })
+                )
+                .mapNotNull { message ->
+                    messageViewerImageItem(container, message)?.let {
+                        message to it
+                    }
+                }
+        }
+        if (viewerEntries.isNotEmpty()) {
+            val initialIndex = viewerEntries
+                .indexOfFirst { it.first.id == viewer.id }
+                .coerceAtLeast(0)
             FullscreenImageViewerDialog(
-                imageUrlOrLocalPath = source,
-                filename = attachment?.filename,
+                images = viewerEntries.map { it.second },
+                initialIndex = initialIndex,
                 mediaRepository = container.mediaRepository,
                 onDismiss = { viewerMessage = null }
             )
@@ -1711,6 +1722,17 @@ private fun ChatMessageItem(
         attachment?.width,
         attachment?.height
     )
+    val hasImageMetadata =
+        (attachment?.width ?: 0) > 0 && (attachment?.height ?: 0) > 0
+    val thumbnailModifier = if (hasImageMetadata) {
+        Modifier
+            .width(thumbWidth.dp)
+            .height(thumbHeight.dp)
+    } else {
+        Modifier
+            .widthIn(min = 100.dp, max = 220.dp)
+            .heightIn(min = 80.dp, max = 260.dp)
+    }
     val pureImage = message.messageType == "image" &&
         message.text.isNullOrBlank()
     val bubbleColor = if (isMine) {
@@ -1853,11 +1875,9 @@ private fun ChatMessageItem(
                         AuthImage(
                             model = imageModel,
                             contentDescription = stringResource(R.string.chat_image_tab),
-                            modifier = Modifier
-                                .width(thumbWidth.dp)
-                                .height(thumbHeight.dp),
+                            modifier = thumbnailModifier,
                             shape = RoundedCornerShape(12.dp),
-                            contentScale = ContentScale.Crop
+                            contentScale = ContentScale.Fit
                         )
                     }
                 }
@@ -1927,11 +1947,9 @@ private fun ChatMessageItem(
                                     AuthImage(
                                         model = imageModel,
                                         contentDescription = stringResource(R.string.chat_image_tab),
-                                        modifier = Modifier
-                                            .width(thumbWidth.dp)
-                                            .height(thumbHeight.dp),
+                                        modifier = thumbnailModifier,
                                         shape = RoundedCornerShape(12.dp),
-                                        contentScale = ContentScale.Crop
+                                        contentScale = ContentScale.Fit
                                     )
                                     val caption = message.text?.trim().orEmpty()
                                     if (caption.isNotEmpty()) {
@@ -2556,4 +2574,27 @@ private fun ChatInputBar(
             }
         }
     }
+}
+
+private fun messageViewerImageItem(
+    container: AppContainer,
+    message: MessageEntity
+): ViewerImageItem? {
+    if (message.messageType != "image" || message.deletedOnServer) {
+        return null
+    }
+    val attachment = parseSingleAttachment(message.attachmentJson)
+    val localFile = message.localMediaPath
+        ?.takeIf { it.isNotBlank() }
+        ?.let { File(it) }
+        ?.takeIf { it.isFile }
+    val source = localFile?.absolutePath
+        ?: attachment?.url?.takeIf { it.isNotBlank() }
+            ?.let { container.prefs.resolveUrl(it) }
+        ?: ""
+    if (source.isBlank()) return null
+    return ViewerImageItem(
+        imageUrlOrLocalPath = source,
+        filename = attachment?.filename
+    )
 }
