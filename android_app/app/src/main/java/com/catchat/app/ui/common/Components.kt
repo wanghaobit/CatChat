@@ -2,9 +2,14 @@ package com.catchat.app.ui.common
 import com.catchat.app.R
 import androidx.compose.ui.res.stringResource
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -24,6 +29,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -52,6 +58,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -73,6 +80,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -83,6 +91,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.catchat.app.AppContainer
@@ -869,6 +881,76 @@ fun FullscreenImageViewerDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val view = LocalView.current
+        val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+        val activityWindow = remember(context) { context.findActivity()?.window }
+        DisposableEffect(dialogWindow, activityWindow) {
+            if (dialogWindow != null) {
+                WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+                dialogWindow.setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT
+                )
+                dialogWindow.setBackgroundDrawable(
+                    ColorDrawable(android.graphics.Color.BLACK)
+                )
+                dialogWindow.setDimAmount(0f)
+                dialogWindow.addFlags(
+                    WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS
+                )
+                @Suppress("DEPRECATION")
+                dialogWindow.clearFlags(
+                    WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                        WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION
+                )
+                @Suppress("DEPRECATION")
+                dialogWindow.statusBarColor = android.graphics.Color.TRANSPARENT
+                @Suppress("DEPRECATION")
+                dialogWindow.navigationBarColor = android.graphics.Color.TRANSPARENT
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = dialogWindow.attributes
+                    lp.layoutInDisplayCutoutMode =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        } else {
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        }
+                    dialogWindow.attributes = lp
+                }
+                val dialogController = WindowCompat.getInsetsController(
+                    dialogWindow,
+                    dialogWindow.decorView
+                )
+                dialogController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                dialogController.hide(WindowInsetsCompat.Type.statusBars())
+                dialogController.isAppearanceLightStatusBars = false
+                dialogController.isAppearanceLightNavigationBars = false
+            }
+            if (activityWindow != null) {
+                val activityController = WindowCompat.getInsetsController(
+                    activityWindow,
+                    activityWindow.decorView
+                )
+                activityController.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                activityController.hide(WindowInsetsCompat.Type.statusBars())
+            }
+            onDispose {
+                if (dialogWindow != null) {
+                    WindowCompat.getInsetsController(
+                        dialogWindow,
+                        dialogWindow.decorView
+                    ).show(WindowInsetsCompat.Type.statusBars())
+                }
+                if (activityWindow != null) {
+                    WindowCompat.getInsetsController(
+                        activityWindow,
+                        activityWindow.decorView
+                    ).show(WindowInsetsCompat.Type.statusBars())
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -1008,8 +1090,9 @@ fun FullscreenImageViewerDialog(
                 onClick = onDismiss,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .displayCutoutPadding()
                     .statusBarsPadding()
-                    .padding(12.dp)
+                    .padding(top = 16.dp, end = 16.dp)
                     .clip(CircleShape)
                     .background(Color.Black.copy(alpha = 0.45f))
             ) {
@@ -1026,8 +1109,9 @@ fun FullscreenImageViewerDialog(
                     color = Color.Black.copy(alpha = 0.45f),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
+                        .displayCutoutPadding()
                         .statusBarsPadding()
-                        .padding(top = 16.dp)
+                        .padding(top = 20.dp)
                 ) {
                     Text(
                         text = (pagerState.currentPage + 1).toString() +
@@ -1047,7 +1131,7 @@ fun FullscreenImageViewerDialog(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 20.dp, bottom = 24.dp),
+                    .padding(end = 20.dp, bottom = 36.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1154,4 +1238,10 @@ fun FullscreenImageViewerDialog(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

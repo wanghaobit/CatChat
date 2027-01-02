@@ -105,9 +105,12 @@ class AppUiPolishTest {
         assertTrue(components.contains("Alignment.BottomEnd"))
         assertTrue(
             components.contains(
-                ".navigationBarsPadding()\n                    .padding(end = 20.dp, bottom = 24.dp)"
+                ".navigationBarsPadding()\n                    .padding(end = 20.dp, bottom = 36.dp)"
             )
         )
+        assertTrue(components.contains("WindowInsetsCompat.Type.statusBars()"))
+        assertTrue(components.contains("WindowManager.LayoutParams.MATCH_PARENT"))
+        assertTrue(components.contains("displayCutoutPadding()"))
         assertTrue(components.contains("CircleShape"))
         assertTrue(components.contains("Icons.Filled.Download"))
         assertTrue(components.contains("onLocate(pagerState.currentPage)"))
@@ -124,6 +127,8 @@ class AppUiPolishTest {
         val feed = source("ui/feed/FeedScreen.kt")
         assertTrue(feed.contains("images = viewerImages.map"))
         assertTrue(feed.contains("initialIndex = safeIndex"))
+        assertFalse(feed.contains("BadgedBox("))
+        assertTrue(feed.contains(".align(Alignment.TopEnd)"))
         val detail = source("ui/feed/FeedDetailScreen.kt")
         assertTrue(detail.contains("images = viewerImages.map"))
         assertTrue(detail.contains("initialIndex = safeIndex"))
