@@ -29,7 +29,7 @@ from .cli_i18n import cli_t, resolve_cli_language
 from .config import RuntimeConfig, load_config, load_dotenv_if_present
 from .trash_manager import list_trashed_bots, purge_expired_trash
 
-DEFAULT_UPDATE_REMOTE = "git@github.com:wanghaobit/CatChat.git"
+DEFAULT_UPDATE_REMOTE = "https://github.com/wanghaobit/CatChat.git"
 DEFAULT_UPDATE_BRANCH = "main"
 
 
@@ -1561,10 +1561,11 @@ def _parse_update_args(args: Sequence[str]) -> dict[str, Any]:
     options: dict[str, Any] = {
         "check": False,
         "no_restart": False,
-        "branch": DEFAULT_UPDATE_BRANCH,
+        "branch": None,
         "remote": None,
         "help": False,
     }
+    branch_explicit = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -1583,10 +1584,12 @@ def _parse_update_args(args: Sequence[str]) -> dict[str, Any]:
             if index + 1 >= len(args):
                 raise LauncherError("--branch 需要一个分支名")
             options["branch"] = args[index + 1].strip()
+            branch_explicit = True
             index += 2
             continue
         if arg.startswith("--branch="):
             options["branch"] = arg.split("=", 1)[1].strip()
+            branch_explicit = True
             index += 1
             continue
         if arg == "--remote":
@@ -1604,7 +1607,7 @@ def _parse_update_args(args: Sequence[str]) -> dict[str, Any]:
             "用法：catchat update [--check] [--no-restart] "
             "[--branch <branch>] [--remote <url>]"
         )
-    if not options["branch"]:
+    if branch_explicit and not options["branch"]:
         raise LauncherError("--branch 不能为空")
     return options
 
@@ -1818,7 +1821,13 @@ def _handle_update(home: Path, args: Sequence[str]) -> int:
                 ).strip()
                 or DEFAULT_UPDATE_REMOTE
             )
-    branch = str(options["branch"] or DEFAULT_UPDATE_BRANCH)
+    branch = str(options["branch"] or "").strip()
+    if not branch:
+        current_branch = _git(home, "symbolic-ref", "--short", "-q", "HEAD")
+        if current_branch.returncode == 0 and current_branch.stdout.strip():
+            branch = current_branch.stdout.strip()
+        else:
+            branch = DEFAULT_UPDATE_BRANCH
     was_running = _gateway_is_running(home)
     old_head = _git(home, "rev-parse", "--short", "HEAD")
     if old_head.returncode != 0 or not old_head.stdout.strip():
