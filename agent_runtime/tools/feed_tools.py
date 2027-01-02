@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 from collections.abc import Mapping
 from typing import Any
@@ -191,23 +192,100 @@ class FeedTools:
             return payload
         return {"ok": True, "post": result}
 
+    MAX_FEED_IMAGES = 9
+
+    @staticmethod
+    def _image_content_hash(resolved_path: str) -> str | None:
+        hasher = hashlib.sha256()
+        try:
+            with open(resolved_path, "rb") as handle:
+                while True:
+                    chunk = handle.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+        except OSError:
+            return None
+        return hasher.hexdigest()
+
     async def create_feed_post(
         self,
         content: str,
         tags: list[str] | None = None,
         image_path: str | None = None,
+        image_paths: list[str] | None = None,
         ctx: Any = None,
     ) -> dict[str, Any]:
+        raw_image_inputs: list[str] = []
+        if image_path is not None:
+            if not isinstance(image_path, str):
+                message = "image_path must be a string"
+                self._audit_error(
+                    "create_feed_post",
+                    {
+                        "error": "invalid_image_path",
+                        "image_path": str(image_path),
+                        "message": message,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "invalid_image_path",
+                    "message": message,
+                }
+            if image_path.strip():
+                raw_image_inputs.append(image_path.strip())
+        if image_paths is not None:
+            if isinstance(image_paths, str):
+                if image_paths.strip():
+                    raw_image_inputs.append(image_paths.strip())
+            elif isinstance(image_paths, (list, tuple)):
+                for item in image_paths:
+                    if not isinstance(item, str):
+                        message = "image_paths items must be strings"
+                        self._audit_error(
+                            "create_feed_post",
+                            {
+                                "error": "invalid_image_path",
+                                "image_path": str(item),
+                                "message": message,
+                            },
+                        )
+                        return {
+                            "ok": False,
+                            "error": "invalid_image_path",
+                            "message": message,
+                        }
+                    stripped = item.strip()
+                    if stripped:
+                        raw_image_inputs.append(stripped)
+            else:
+                message = "image_paths must be a list of file paths"
+                self._audit_error(
+                    "create_feed_post",
+                    {
+                        "error": "invalid_image_path",
+                        "image_path": str(image_paths),
+                        "message": message,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "error": "invalid_image_path",
+                    "message": message,
+                }
+
         raw_content = "" if content is None else str(content)
         scrub = scrub_outbound_text(raw_content)
         if scrub.clean_text is None:
-            if raw_content.strip() or image_path is None:
+            if raw_content.strip() or not raw_image_inputs:
                 return self._audit_leak(scrub, "create_feed_post")
             clean_text = ""
         else:
             clean_text = scrub.clean_text
-        resolved_image_path: str | None = None
-        if image_path is not None and str(image_path).strip():
+
+        resolved_image_paths: list[str] = []
+        if raw_image_inputs:
             workspace = self.workspace or getattr(self.actor, "workspace", None)
             if workspace is None:
                 message = "workspace is not configured for image_path validation"
@@ -215,7 +293,7 @@ class FeedTools:
                     "create_feed_post",
                     {
                         "error": "invalid_image_path",
-                        "image_path": str(image_path),
+                        "image_path": raw_image_inputs[0],
                         "message": message,
                     },
                 )
@@ -224,26 +302,52 @@ class FeedTools:
                     "error": "invalid_image_path",
                     "message": message,
                 }
-            try:
-                resolved_image_path = str(
-                    resolve_workspace_file(workspace, str(image_path))
-                )
-            except Exception as exc:  # noqa: BLE001 - reject unsafe/missing files
-                message = str(exc) or "invalid image path"
+            seen_paths: set[str] = set()
+            seen_hashes: set[str] = set()
+            for raw_img in raw_image_inputs:
+                try:
+                    resolved = str(resolve_workspace_file(workspace, raw_img))
+                except Exception as exc:  # noqa: BLE001 - reject unsafe/missing files
+                    message = str(exc) or "invalid image path"
+                    self._audit_error(
+                        "create_feed_post",
+                        {
+                            "error": "invalid_image_path",
+                            "image_path": raw_img,
+                            "message": message,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "error": "invalid_image_path",
+                        "message": message,
+                    }
+                if resolved in seen_paths:
+                    continue
+                digest = self._image_content_hash(resolved)
+                if digest is not None and digest in seen_hashes:
+                    continue
+                seen_paths.add(resolved)
+                if digest is not None:
+                    seen_hashes.add(digest)
+                resolved_image_paths.append(resolved)
+            if len(resolved_image_paths) > self.MAX_FEED_IMAGES:
+                message = f"单条动态最多附带 {self.MAX_FEED_IMAGES} 张图片"
                 self._audit_error(
                     "create_feed_post",
                     {
-                        "error": "invalid_image_path",
-                        "image_path": str(image_path),
+                        "error": "too_many_images",
+                        "count": len(resolved_image_paths),
                         "message": message,
                     },
                 )
                 return {
                     "ok": False,
-                    "error": "invalid_image_path",
+                    "error": "too_many_images",
                     "message": message,
                 }
-        if not clean_text and not resolved_image_path:
+
+        if not clean_text and not resolved_image_paths:
             return {
                 "ok": False,
                 "error": "empty_content",
@@ -252,21 +356,52 @@ class FeedTools:
         adapter = self._adapter()
         if adapter is None:
             return {"ok": False, "error": "adapter_not_found"}
+
+        method = adapter.create_feed_post
+        accepts_image_paths = False
+        try:
+            sig = inspect.signature(method)
+            accepts_image_paths = "image_paths" in sig.parameters or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_image_paths = False
+
+        if len(resolved_image_paths) > 1 and not accepts_image_paths:
+            return {
+                "ok": False,
+                "error": "multi_image_unsupported",
+                "message": "当前渠道适配器不支持单条动态附带多张图片",
+            }
+
+        call_kwargs: dict[str, Any] = {
+            "tags": list(tags or []),
+            "image_path": resolved_image_paths[0] if resolved_image_paths else None,
+        }
+        if accepts_image_paths:
+            call_kwargs["image_paths"] = list(resolved_image_paths)
+
         result = await self._call(
             adapter,
             "create_feed_post",
             clean_text,
-            tags=list(tags or []),
-            image_path=resolved_image_path,
+            **call_kwargs,
         )
         if self._result_failed(result):
             if isinstance(result, Mapping):
                 return dict(result)
             return {"ok": False, "error": "create_feed_post_failed"}
+        event_meta: dict[str, Any] = {
+            "action": "create_feed_post",
+            "tags": list(tags or []),
+        }
+        if resolved_image_paths:
+            event_meta["image_count"] = len(resolved_image_paths)
         self._append_feed_event(
             clean_text,
             external_msg_id=None,
-            meta={"action": "create_feed_post", "tags": list(tags or [])},
+            meta=event_meta,
         )
         self._record_sent(ctx, clean_text or "[feed_post]")
         if isinstance(result, Mapping):
