@@ -43,7 +43,6 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -216,24 +215,24 @@ fun FeedScreen(
                     }
                 },
                 actions = {
-                    IconButton(onClick = onOpenNotifications) {
-                        BadgedBox(
-                            badge = {
-                                if (unreadNotifications > 0) {
-                                    Badge {
-                                        Text(
-                                            formatUnreadCount(
-                                                unreadNotifications
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        IconButton(onClick = onOpenNotifications) {
                             Icon(
                                 imageVector = Icons.Filled.Notifications,
                                 contentDescription = stringResource(R.string.feed_notifications)
                             )
+                        }
+                        if (unreadNotifications > 0) {
+                            Badge(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 2.dp)
+                            ) {
+                                Text(
+                                    formatUnreadCount(unreadNotifications),
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                     IconButton(onClick = onComposePost) {
